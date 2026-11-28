@@ -1276,6 +1276,9 @@ func (a *TaskAdaptor) ConvertToOpenAIVideo(task *model.Task) ([]byte, error) {
 	rendered["progress"] = host.Progress
 	rendered["created_at"] = host.CreatedAt
 	rendered["model"] = host.Model
+	if task.Status == model.TaskStatusFailure {
+		rendered["error"] = dto.OpenAIVideoError{Code: "task_failed", Message: view.FailReason}
+	}
 	if host.CompletedAt != 0 {
 		rendered["completed_at"] = host.CompletedAt
 	} else {

@@ -116,14 +116,7 @@ func serveTaskPluginImageProtocol(c *gin.Context, pinned pluginruntime.PinnedEnd
 		}
 	}
 	if task.Status == model.TaskStatusFailure {
-		reason := strings.TrimSpace(task.FailReason)
-		if reason == "" {
-			reason = "image generation failed"
-		}
-		// The fail reason comes from the upstream, so mask the channel address in it.
-		taskErr = service.TaskErrorWrapper(errors.New(reason), "image_generation_failed", http.StatusBadRequest, common.UpstreamAddresses(c)...)
-		taskErr.LocalError = true
-		respondTaskPluginImageError(c, taskErr)
+		respondPluginProtocolError(c, http.StatusBadRequest, "image_generation_failed", service.PublicTaskFailureMessage(task.FailReason))
 		return
 	}
 	view, err := service.BuildTaskPluginView(task)
@@ -247,32 +240,21 @@ func taskPluginImageResponseFormat(request pluginruntime.ProtocolRequestContext)
 
 // respondTaskPluginImageError writes an OpenAI error envelope for the Images
 // API. DashScope failure bodies arrive as JSON {code, message}; their message
-// is surfaced so a client sees the vendor reason instead of raw JSON.
+// is classified before its message reaches the client.
 func respondTaskPluginImageError(c *gin.Context, taskErr *dto.TaskError) {
 	service.RecordRequestPolicyTermination(c, taskSubmissionAPIError(taskErr))
+	public := publicTaskError(c, taskErr)
 	status := http.StatusInternalServerError
-	if taskErr.StatusCode >= 400 && taskErr.StatusCode <= 599 {
-		status = taskErr.StatusCode
-	}
-	code := taskErr.Code
-	message := taskErr.Message
-	var upstream struct {
-		Code    string `json:"code"`
-		Message string `json:"message"`
-	}
-	if common.UnmarshalJsonStr(message, &upstream) == nil && strings.TrimSpace(upstream.Message) != "" {
-		message = upstream.Message
-		if strings.TrimSpace(upstream.Code) != "" {
-			code = upstream.Code
-		}
+	if public.StatusCode >= 400 && public.StatusCode <= 599 {
+		status = public.StatusCode
 	}
 	errorType := "new_api_error"
 	if status < http.StatusInternalServerError {
 		errorType = "invalid_request_error"
 	}
 	c.JSON(status, gin.H{"error": gin.H{
-		"message": common.MessageWithRequestId(message, c.GetString(common.RequestIdKey)),
+		"message": common.MessageWithRequestId(public.Message, c.GetString(common.RequestIdKey)),
 		"type":    errorType,
-		"code":    code,
+		"code":    public.Code,
 	}})
 }

@@ -113,6 +113,8 @@ type NewAPIError struct {
 	errorCode       ErrorCode
 	StatusCode      int
 	Metadata        json.RawMessage
+	publicError     *OpenAIError
+	publicStatus    int
 }
 
 // Unwrap enables errors.Is / errors.As to work with NewAPIError by exposing the underlying error.
@@ -193,9 +195,26 @@ func (e *NewAPIError) SetMessage(message string) {
 	e.Err = errors.New(message)
 }
 
+// SetPublicError sets the client response without changing the error used for routing and logs.
+func (e *NewAPIError) SetPublicError(statusCode int, publicError OpenAIError) {
+	publicError.Metadata = nil
+	e.publicError = &publicError
+	e.publicStatus = statusCode
+}
+
+func (e *NewAPIError) PublicStatusCode() int {
+	if e.publicStatus != 0 {
+		return e.publicStatus
+	}
+	return e.StatusCode
+}
+
 // ToOpenAIError masks the upstream addresses in the message; pass those of the
 // channel that produced the error, or none when no channel did.
 func (e *NewAPIError) ToOpenAIError(upstreamURLs ...string) OpenAIError {
+	if e.publicError != nil {
+		return *e.publicError
+	}
 	var result OpenAIError
 	switch e.errorType {
 	case ErrorTypeOpenAIError:
@@ -236,6 +255,20 @@ func (e *NewAPIError) ToOpenAIError(upstreamURLs ...string) OpenAIError {
 
 // ToClaudeError masks the upstream addresses like ToOpenAIError.
 func (e *NewAPIError) ToClaudeError(upstreamURLs ...string) ClaudeError {
+	if e.publicError != nil {
+		errorType := e.publicError.Type
+		switch e.publicStatus {
+		case http.StatusServiceUnavailable:
+			errorType = "overloaded_error"
+		case http.StatusNotFound:
+			errorType = "not_found_error"
+		default:
+			if e.publicStatus >= http.StatusInternalServerError {
+				errorType = "api_error"
+			}
+		}
+		return ClaudeError{Message: e.publicError.Message, Type: errorType}
+	}
 	var result ClaudeError
 	switch e.errorType {
 	case ErrorTypeOpenAIError:

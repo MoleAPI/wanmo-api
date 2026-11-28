@@ -933,6 +933,8 @@ func TestProcessChannelErrorRoutesModelFaults(t *testing.T) {
 			ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
 			ctx.Set("original_model", "model-a")
 			ctx.Set(common.RequestIdKey, "req-"+tc.name)
+			require.True(t, service.SetPublicUpstreamError(tc.err))
+			assert.NotEqual(t, tc.err.Error(), tc.err.ToOpenAIError().Message)
 			processChannelError(ctx, *relaytypes.NewChannelError(channel.Id, channel.Type, channel.Name, false, "", true), tc.err, nil)
 
 			require.Eventually(t, func() bool {

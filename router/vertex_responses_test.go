@@ -18,7 +18,6 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
-	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/aimark"
 	"github.com/QuantumNous/new-api/relaykit/dto"
@@ -255,11 +254,11 @@ func TestVertexImagenReplyFormats(t *testing.T) {
 						assert.NotContains(t, out.body, "private reason")
 						if result.charged == 0 {
 							assert.Zero(t, out.log.Id)
-							messageKey := i18n.MsgRelayImagenEmpty
+							publicCode := "upstream_unavailable"
 							if result.name == "filtered" {
-								messageKey = i18n.MsgRelayImagenFiltered
+								publicCode = "invalid_request"
 							}
-							assert.Contains(t, gjson.Get(out.body, "error.message").String(), i18n.Translate("", messageKey))
+							assert.Equal(t, publicCode, gjson.Get(out.body, "error.code").String())
 							assert.Contains(t, out.header.Get("Content-Type"), "application/json")
 							return
 						}

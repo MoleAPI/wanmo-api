@@ -22,6 +22,7 @@ import type {
   RedemptionRequest,
   PaymentRequest,
   AmountRequest,
+  LanTuCheckout,
   AffiliateTransferRequest,
   ApiResponse,
   TopupInfoResponse,
@@ -91,6 +92,34 @@ export async function calculateAmount(
 /**
  * Calculate payment amount for Stripe payment
  */
+export async function calculateLanTuAmount(
+  request: AmountRequest
+): Promise<AmountResponse> {
+  const res = await api.post('/api/user/lantu/amount', request, {
+    skipBusinessError: true,
+  } as Record<string, unknown>)
+  return res.data
+}
+
+export async function requestLanTuPayment(
+  amount: number,
+  client: 'native' | 'h5'
+): Promise<ApiResponse<LanTuCheckout>> {
+  const res = await api.post('/api/user/lantu/pay', { amount, client }, {
+    skipBusinessError: true,
+  } as Record<string, unknown>)
+  return res.data
+}
+
+export async function getLanTuOrderStatus(
+  tradeNo: string
+): Promise<ApiResponse<{ status: string }>> {
+  const res = await api.get('/api/user/lantu/status', {
+    params: { trade_no: tradeNo },
+  })
+  return res.data
+}
+
 export async function calculateStripeAmount(
   request: AmountRequest
 ): Promise<AmountResponse> {
@@ -123,7 +152,8 @@ export async function requestPayment(
   } as Record<string, unknown>)
   return {
     ...res.data,
-    url: res.data.url || (res as unknown as { url?: string }).url,
+    data: res.data.data?.params ?? res.data.data,
+    url: res.data.data?.url ?? res.data.url,
   }
 }
 

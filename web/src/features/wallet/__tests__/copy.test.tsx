@@ -16,12 +16,15 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { act, render, screen } from '@testing-library/react'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { act, render, screen, waitFor } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
 import { createInstance } from 'i18next'
 import { I18nextProvider, initReactI18next } from 'react-i18next'
 import { beforeEach, expect, it, vi } from 'vitest'
 
 import { BillingHistoryDialog } from '@/features/wallet/components/dialogs/billing-history-dialog'
+import { LanTuPaymentDialog } from '@/features/wallet/components/dialogs/lantu-payment-dialog'
 import en from '@/i18n/locales/en.json'
 import zh from '@/i18n/locales/zh.json'
 import { api } from '@/lib/api'
@@ -38,6 +41,60 @@ beforeEach(async () => {
     resources: { en, zh },
     interpolation: { escapeValue: false },
   })
+})
+
+it('refreshes the wallet after a pending Lantu QR payment succeeds', async () => {
+  const get = vi
+    .spyOn(api, 'get')
+    .mockResolvedValueOnce({
+      data: { message: 'success', data: { status: 'pending' } },
+    })
+    .mockResolvedValueOnce({
+      data: { message: 'success', data: { status: 'success' } },
+    })
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  })
+  const onPaid = vi.fn()
+  const onClose = vi.fn()
+  const user = userEvent.setup()
+  try {
+    render(
+      <I18nextProvider i18n={i18n}>
+        <QueryClientProvider client={client}>
+          <LanTuPaymentDialog
+            checkout={{
+              trade_no: 'test-order',
+              pay_link: 'https://checkout.example/qr',
+              pay_link_kind: 'qr_image',
+              pay_money: '14.60',
+            }}
+            onClose={onClose}
+            onPaid={onPaid}
+          />
+        </QueryClientProvider>
+      </I18nextProvider>
+    )
+    expect(
+      screen.getByRole('img', { name: i18n.t('Scan QR Code') })
+    ).toBeVisible()
+    expect(screen.getByText(/CNY/)).toBeVisible()
+    const refresh = screen.getByRole('button', { name: i18n.t('Refresh') })
+    await waitFor(() => expect(refresh).toBeEnabled())
+    await user.click(refresh)
+    expect(await screen.findByText(i18n.t('Payment completed'))).toBeVisible()
+    expect(onPaid).toHaveBeenCalledTimes(1)
+    expect(get).toHaveBeenLastCalledWith('/api/user/lantu/status', {
+      params: { trade_no: 'test-order' },
+    })
+    await user.click(
+      screen.getByRole('button', { name: i18n.t('Close') })
+    )
+    expect(onClose).toHaveBeenCalledTimes(1)
+  } finally {
+    client.clear()
+    get.mockRestore()
+  }
 })
 
 it('translates billing history statuses and updates them when the language changes', async () => {

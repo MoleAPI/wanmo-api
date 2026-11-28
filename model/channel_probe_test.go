@@ -1,6 +1,7 @@
 package model
 
 import (
+	"context"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
@@ -213,6 +214,18 @@ func TestAbilityRecomputationKeepsBlockedModels(t *testing.T) {
 	require.NoError(t, DB.Model(&Channel{}).Where("id = ?", channel.Id).Update("status", common.ChannelStatusAutoDisabled).Error)
 	require.NoError(t, UpdateAbilityStatus(channel.Id, true))
 	assert.Equal(t, disabled, abilityEnabled(t, channel.Id))
+
+	// A scheduled re-enable puts the channel back into the routing cache,
+	// still without its paused model.
+	InitChannelCache()
+	require.Empty(t, routedModels(channel.Id))
+	_, err = UpdateScheduledChannelLocked(context.Background(), channel.Id, func(stored *Channel) error {
+		stored.Status = common.ChannelStatusEnabled
+		return nil
+	})
+	require.NoError(t, err)
+	assert.Equal(t, onlyModelBRouted, routedModels(channel.Id))
+	assert.Equal(t, blocked, abilityEnabled(t, channel.Id))
 }
 
 func TestCacheSetChannelModelBlocked(t *testing.T) {

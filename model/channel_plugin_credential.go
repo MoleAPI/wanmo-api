@@ -393,7 +393,7 @@ func SetScheduledChannelKeyStatus(channel *Channel, keyIndex, status int, reason
 		return false
 	}
 	if channel.ChannelInfo.IsMultiKey {
-		handlerMultiKeyUpdate(channel, keys[keyIndex], status, reason)
+		handlerMultiKeyUpdate(channel, keys[keyIndex], status, reason, "")
 		if status == common.ChannelStatusEnabled {
 			delete(channel.ChannelInfo.MultiKeyDisabledReason, keyIndex)
 			delete(channel.ChannelInfo.MultiKeyDisabledTime, keyIndex)

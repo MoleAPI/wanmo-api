@@ -805,7 +805,26 @@ func WithPluginCredentialRefreshLock(ctx context.Context, channelID int, refresh
 // another refresh of the channel longer than it may.
 var ErrPluginRefreshLockTimeout = errors.New("timed out waiting for another credential refresh of the channel")
 
-func handlerMultiKeyUpdate(channel *Channel, usingKey string, status int, reason string) {
+// isAutomaticChannelStatusChange reports a status change no operator asked
+// for: a request failure, a scheduled probe, a balance check, model health or
+// another system job. Only an operator may lift a manual disable. A change
+// with no trigger counts as automatic when it names the key it used, since a
+// status set by hand names none.
+func isAutomaticChannelStatusChange(trigger, usingKey string) bool {
+	switch trigger {
+	case ChannelStatusTriggerManual, ChannelStatusTriggerByTag:
+		return false
+	case "":
+		return usingKey != ""
+	default:
+		return true
+	}
+}
+
+// handlerMultiKeyUpdate applies status to the key usingKey names, or to the
+// whole channel when it names none. It reports false when it left the channel
+// as it was: an automatic enable never brings back a key an operator disabled.
+func handlerMultiKeyUpdate(channel *Channel, usingKey string, status int, reason string, trigger string) bool {
 	keys := channel.GetKeys()
 	if len(keys) == 0 {
 		channel.Status = status
@@ -820,17 +839,21 @@ func handlerMultiKeyUpdate(channel *Channel, usingKey string, status int, reason
 		if keyIndex < 0 {
 			if usingKey != "" {
 				common.SysLog(common.LogText("failed to update multi-key status: channel_id=%d, using key not found", channel.Id))
-				return
+				return false
 			}
 			channel.Status = status
 			info := channel.GetOtherInfo()
 			info["status_reason"] = reason
 			info["status_time"] = common.GetTimestamp()
 			channel.SetOtherInfo(info)
-			return
+			return true
 		}
 		if channel.ChannelInfo.MultiKeyStatusList == nil {
 			channel.ChannelInfo.MultiKeyStatusList = make(map[int]int)
+		}
+		if status == common.ChannelStatusEnabled && isAutomaticChannelStatusChange(trigger, usingKey) &&
+			channel.ChannelInfo.MultiKeyStatusList[keyIndex] == common.ChannelStatusManuallyDisabled {
+			return false
 		}
 		if status == common.ChannelStatusEnabled {
 			delete(channel.ChannelInfo.MultiKeyStatusList, keyIndex)
@@ -855,6 +878,7 @@ func handlerMultiKeyUpdate(channel *Channel, usingKey string, status int, reason
 			channel.Status = common.ChannelStatusEnabled
 		}
 	}
+	return true
 }
 
 func hasEnabledMultiKey(keys []string, statusList map[int]int) bool {
@@ -933,6 +957,7 @@ func UpdateChannelStatus(channelId int, usingKey string, status int, reason stri
 	// periodic channel sync: the keys of busy channels change status often, and
 	// each bump reloads the whole channel cache on every node.
 	bump := usingKey == "" && status != common.ChannelStatusAutoDisabled
+	automatic := isAutomaticChannelStatusChange(meta.triggerSource, usingKey)
 	// Runs after the ability update deferred below.
 	defer func() {
 		if changed && bump {
@@ -951,8 +976,9 @@ func UpdateChannelStatus(channelId int, usingKey string, status int, reason stri
 	pollingLock.Lock()
 	defer pollingLock.Unlock()
 
+	var channelCache *Channel
 	if common.MemoryCacheEnabled {
-		channelCache, _ := CacheGetChannel(channelId)
+		channelCache, _ = CacheGetChannel(channelId)
 		if channelCache == nil {
 			return false
 		}
@@ -961,10 +987,16 @@ func UpdateChannelStatus(channelId int, usingKey string, status int, reason stri
 		if status == common.ChannelStatusAutoDisabled && channelCache.Status == common.ChannelStatusManuallyDisabled {
 			return false
 		}
+		// Nor may an automatic recovery lift it.
+		if status == common.ChannelStatusEnabled && automatic && channelCache.Status == common.ChannelStatusManuallyDisabled {
+			return false
+		}
 		if channelCache.ChannelInfo.IsMultiKey {
 			beforeStatus := channelCache.Status
 			// 如果是多Key模式，更新缓存中的状态
-			handlerMultiKeyUpdate(channelCache, usingKey, status, reason)
+			if !handlerMultiKeyUpdate(channelCache, usingKey, status, reason, meta.triggerSource) {
+				return false
+			}
 			if beforeStatus != channelCache.Status {
 				CacheUpdateChannelStatus(channelId, channelCache.Status)
 			}
@@ -991,13 +1023,19 @@ func UpdateChannelStatus(channelId int, usingKey string, status int, reason stri
 	}()
 	var alreadyInStatus, statusChanged bool
 	var fromStatus int
-	var diagChannel *Channel
+	var diagChannel, refusedEnable *Channel
 	// The status, the key statuses and the status reason are written from the
 	// stored row, keeping what another writer stores in other_info meanwhile.
 	written, err := UpdateChannelOtherInfo(channelId, func(channel *Channel) (map[string]any, error) {
-		shouldUpdateAbilities, alreadyInStatus, statusChanged = false, false, false
+		shouldUpdateAbilities, alreadyInStatus, statusChanged, refusedEnable = false, false, false, nil
 		// Check the stored row too, since this node's cache may be stale.
 		if status == common.ChannelStatusAutoDisabled && channel.Status == common.ChannelStatusManuallyDisabled {
+			return nil, nil
+		}
+		// An automatic enable decided from an earlier read, such as a probe
+		// that started before an admin disabled the channel, loses here.
+		if status == common.ChannelStatusEnabled && automatic && channel.Status == common.ChannelStatusManuallyDisabled {
+			refusedEnable = channel
 			return nil, nil
 		}
 		// The master runs a plugin's scheduled hook when a key is disabled
@@ -1018,7 +1056,12 @@ func UpdateChannelStatus(channelId int, usingKey string, status int, reason stri
 		fromStatus = channel.Status
 		if channel.ChannelInfo.IsMultiKey {
 			beforeStatus := channel.Status
-			handlerMultiKeyUpdate(channel, usingKey, status, reason)
+			if !handlerMultiKeyUpdate(channel, usingKey, status, reason, meta.triggerSource) {
+				if status == common.ChannelStatusEnabled {
+					refusedEnable = channel
+				}
+				return nil, nil
+			}
 			statusChanged = beforeStatus != channel.Status
 			shouldUpdateAbilities = statusChanged
 		} else {
@@ -1038,6 +1081,15 @@ func UpdateChannelStatus(channelId int, usingKey string, status int, reason stri
 		return updates, nil
 	})
 	shouldUpdateAbilities = shouldUpdateAbilities && written
+	// The stale cache already took the refused enable; put back what is stored.
+	if refusedEnable != nil && channelCache != nil {
+		if channelCache.ChannelInfo.IsMultiKey {
+			channelCache.ChannelInfo.MultiKeyStatusList = refusedEnable.ChannelInfo.MultiKeyStatusList
+			channelCache.ChannelInfo.MultiKeyDisabledReason = refusedEnable.ChannelInfo.MultiKeyDisabledReason
+			channelCache.ChannelInfo.MultiKeyDisabledTime = refusedEnable.ChannelInfo.MultiKeyDisabledTime
+		}
+		CacheUpdateChannelStatus(channelId, refusedEnable.Status)
+	}
 	// Already in the target status, but abilities can still disagree (a partial
 	// earlier write). Routing reads abilities, so reconcile them anyway.
 	if alreadyInStatus && err == nil {

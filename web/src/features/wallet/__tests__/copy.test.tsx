@@ -17,6 +17,13 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import {
+  createMemoryHistory,
+  createRootRoute,
+  createRoute,
+  createRouter,
+  RouterProvider,
+} from '@tanstack/react-router'
 import { act, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { createInstance } from 'i18next'
@@ -87,9 +94,7 @@ it('refreshes the wallet after a pending Lantu QR payment succeeds', async () =>
     expect(get).toHaveBeenLastCalledWith('/api/user/lantu/status', {
       params: { trade_no: 'test-order' },
     })
-    await user.click(
-      screen.getByRole('button', { name: i18n.t('Close') })
-    )
+    await user.click(screen.getByRole('button', { name: i18n.t('Close') }))
     expect(onClose).toHaveBeenCalledTimes(1)
   } finally {
     client.clear()
@@ -104,7 +109,7 @@ it('translates billing history statuses and updates them when the language chang
       data: {
         total: 3,
         items: ['success', 'pending', 'expired'].map((status, id) => ({
-          id,
+          id: id + 1,
           status,
           amount: 10,
           money: 10,
@@ -115,15 +120,31 @@ it('translates billing history statuses and updates them when the language chang
       },
     },
   })
+  const root = createRootRoute({
+    component: () => <BillingHistoryDialog open onOpenChange={vi.fn()} />,
+  })
+  const invoice = createRoute({
+    getParentRoute: () => root,
+    path: '/invoice/$invoiceId',
+  })
+  const router = createRouter({
+    routeTree: root.addChildren([invoice]),
+    history: createMemoryHistory({ initialEntries: ['/'] }),
+  })
   render(
     <I18nextProvider i18n={i18n}>
-      <BillingHistoryDialog open onOpenChange={vi.fn()} />
+      <RouterProvider router={router} />
     </I18nextProvider>
   )
   await screen.findByText('order-0')
   for (const label of ['成功', '待确认', '已过期']) {
     expect(screen.getByText(label)).toBeVisible()
   }
+  expect(screen.getAllByRole('link')).toHaveLength(1)
+  expect(screen.getByRole('link', { name: '查看收据' })).toHaveAttribute(
+    'href',
+    '/invoice/1'
+  )
   await act(() => i18n.changeLanguage('en'))
   for (const label of ['Success', 'Pending', 'Expired']) {
     expect(screen.getByText(label)).toBeVisible()

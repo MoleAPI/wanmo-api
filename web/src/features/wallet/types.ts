@@ -352,6 +352,7 @@ export interface TopupRecord {
   trade_no: string
   /** Payment method type */
   payment_method: string
+  payment_provider?: string
   /** Creation timestamp */
   create_time: number
   /** Completion timestamp */
@@ -373,4 +374,39 @@ export interface BillingHistoryResponse {
  */
 export interface CompleteOrderRequest {
   trade_no: string
+}
+
+export interface TopUpInvoiceDetails {
+  name: string
+  email: string
+  company: string
+  tax_id: string
+  address: string
+  city: string
+  state: string
+  postal_code: string
+  country: string
+}
+
+export interface TopUpInvoice {
+  system_name: string
+  invoice_no: string
+  invoice_url?: string
+  invoice_details: TopUpInvoiceDetails
+  customer_name: string
+  customer_email: string
+  customer_company: string
+  customer_tax_id: string
+  customer_address: string
+  trade_no: string
+  gateway_trade_no: string
+  payment_method: string
+  payment_provider: string
+  top_up_amount: string
+  credited_quota: string
+  paid_amount: string
+  created_at: string
+  completed_at: string
+  issued_at: string
+  can_edit: boolean
 }

@@ -158,9 +158,14 @@ func TestFromOpenAIChatResolvesFieldConflictsWithDiagnostics(t *testing.T) {
 		assert.Equal(t, []string{"explicit_fields_conflict"}, diagnosticCodes(diagnostics))
 	})
 
-	t.Run("unknown effort value is still rejected", func(t *testing.T) {
+	t.Run("client aliases leave model modifier validation strict", func(t *testing.T) {
 		t.Parallel()
-		_, _, err := FromOpenAIChat(&dto.GeneralOpenAIRequest{ReasoningEffort: "ultra"})
+		for raw, want := range map[string]Effort{"off": EffortNone, "extra-high": EffortXHigh, "ultra": EffortMax, "vendor-specific": EffortMedium, "default": ""} {
+			intent, _, err := FromOpenAIChat(&dto.GeneralOpenAIRequest{ReasoningEffort: raw})
+			require.NoError(t, err)
+			assert.Equal(t, want, EffectiveEffort(intent))
+		}
+		_, err := ParseEffort("ultra")
 		require.ErrorIs(t, err, ErrUnsupportedEffort)
 	})
 }

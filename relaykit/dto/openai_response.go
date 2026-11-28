@@ -90,6 +90,8 @@ type ChatCompletionsStreamResponseChoiceDelta struct {
 	Content          *string            `json:"content,omitempty"`
 	ReasoningContent *string            `json:"reasoning_content,omitempty"`
 	Reasoning        *string            `json:"reasoning,omitempty"`
+	ReasoningText    *string            `json:"reasoning_text,omitempty"`
+	ReasoningDetails json.RawMessage    `json:"reasoning_details,omitempty"`
 	Role             string             `json:"role,omitempty"`
 	ToolCalls        []ToolCallResponse `json:"tool_calls,omitempty"`
 	// Annotations is an OpenAI-compatible streaming extension supported by
@@ -110,13 +112,12 @@ func (c *ChatCompletionsStreamResponseChoiceDelta) GetContentString() string {
 }
 
 func (c *ChatCompletionsStreamResponseChoiceDelta) GetReasoningContent() string {
-	if c.ReasoningContent == nil && c.Reasoning == nil {
-		return ""
+	for _, text := range []*string{c.ReasoningContent, c.Reasoning, c.ReasoningText} {
+		if text != nil && *text != "" {
+			return *text
+		}
 	}
-	if c.ReasoningContent != nil {
-		return *c.ReasoningContent
-	}
-	return *c.Reasoning
+	return ""
 }
 
 func (c *ChatCompletionsStreamResponseChoiceDelta) SetReasoningContent(s string) {

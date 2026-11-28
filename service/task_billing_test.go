@@ -882,7 +882,7 @@ func TestRefundMidjourneyQuotaUsesLegacyChannelFallbackWithoutTokenAdjustment(t 
 // RefundTaskQuota tests
 // ===========================================================================
 
-func TestRefundTaskQuota_Wallet(t *testing.T) {
+func TestRefundTaskQuota_WalletSanitizesFailureLog(t *testing.T) {
 	truncate(t)
 	ctx := context.Background()
 
@@ -898,7 +898,8 @@ func TestRefundTaskQuota_Wallet(t *testing.T) {
 	task := makeTask(userID, channelID, preConsumed, tokenID, BillingSourceWallet, 0)
 	require.NoError(t, model.DB.Create(task).Error)
 
-	assert.True(t, RefundTaskQuota(ctx, task, "task failed: upstream error"))
+	const reason = "task failed at https://provider.internal/?token=sk-private"
+	assert.True(t, RefundTaskQuota(ctx, task, reason))
 
 	// User quota should increase by preConsumed
 	assert.Equal(t, initQuota+preConsumed, getUserQuota(t, userID))
@@ -917,6 +918,10 @@ func TestRefundTaskQuota_Wallet(t *testing.T) {
 	assert.Equal(t, model.LogTypeRefund, log.Type)
 	assert.Equal(t, preConsumed, log.Quota)
 	assert.Equal(t, "test-model", log.ModelName)
+	other, err := common.StrToMap(log.Other)
+	require.NoError(t, err)
+	assert.Equal(t, "The task failed. Please check the request and try again.", other["reason"])
+	assert.Equal(t, reason, other["admin_info"].(map[string]any)["upstream_message"])
 	assert.Zero(t, task.Quota)
 	assert.Zero(t, getTaskQuota(t, task.ID))
 }

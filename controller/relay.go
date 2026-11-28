@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"math/rand"
 	"net/http"
 	"strconv"
@@ -233,51 +232,25 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			service.RecordRequestPolicyTermination(c, newAPIError)
 			logger.LogError(c, fmt.Sprintf("relay error: %s", common.LocalLogPreview(newAPIError.Error())))
 			recordQuotaRejection(c, newAPIError)
-			// Say it in our own words. Upstreams write their errors for their own
-			// users: a Chinese content filter answers with the model apologising in
-			// Chinese, and the customer cannot tell a filter fired at all. Applied
-			// after both log writers above, so the upstream's exact text is still what
-			// triage reads.
-			upstreamClass := service.ClassifyUpstreamError(newAPIError)
-			if userMessage, ok := service.UpstreamUserMessage(newAPIError); ok {
-				newAPIError.SetMessage(userMessage)
+			service.SetPublicUpstreamError(newAPIError)
+			upstreamURLs := common.UpstreamAddresses(c)
+			publicStatus := newAPIError.PublicStatusCode()
+			if publicStatus == http.StatusBadGateway {
+				// Cloudflare replaces the body of a 502 from the origin.
+				publicStatus = http.StatusServiceUnavailable
 			}
-			// An upstream that refuses with an empty body left the client a message
-			// that was only our request id.
-			if strings.TrimSpace(newAPIError.Error()) == "" {
-				if newAPIError.StatusCode == http.StatusTooManyRequests {
-					newAPIError.SetMessage("Every provider for this model is busy right now. Nothing is used up on your side. Try again in a moment or switch models.")
-				} else {
-					newAPIError.SetMessage(fmt.Sprintf("The provider failed with status %d and gave no reason. Nothing is used up on your side. Try again or switch models.", newAPIError.StatusCode))
-				}
-			}
-			// A 402 from an upstream is that lane's billing problem. Clients render
-			// 402 as the customer being out of credits, so it leaves as a 503.
-			if newAPIError.StatusCode == http.StatusPaymentRequired && newAPIError.GetErrorType() != types.ErrorTypeNewAPIError {
-				newAPIError.StatusCode = http.StatusServiceUnavailable
-			}
-			// Cloudflare replaces any 502 body from the origin with its own "Bad
-			// gateway" page, so the customer saw that instead of the reason; a 503
-			// passes through intact.
-			if newAPIError.StatusCode == http.StatusBadGateway {
-				newAPIError.StatusCode = http.StatusServiceUnavailable
-			}
-			// A quota that refills on the clock is a rate limit whatever status the
-			// upstream picked: a marketplace sends its per minute cap as a 404, which
-			// clients render as "model not found".
-			if upstreamClass.Window > 0 && newAPIError.StatusCode < http.StatusInternalServerError {
-				newAPIError.StatusCode = http.StatusTooManyRequests
-			}
+			public := newAPIError.ToOpenAIError(upstreamURLs...)
+			public.Message = common.MessageWithRequestId(public.Message, requestId)
+			claude := newAPIError.ToClaudeError(upstreamURLs...)
+			claude.Message = common.MessageWithRequestId(claude.Message, requestId)
 			// Response already streamed to the client. A JSON body would corrupt the
 			// committed stream, so it stays skipped, but returning nothing ends the
 			// SSE with no [DONE] and no error and every client then reports only that
 			// the stream stopped ("response ended without a finish reason") while the
 			// real cause lives in our logs alone. An error event IS legal mid-SSE, so
-			// send the masked one; masked because this path reaches the user, where
-			// the uncommitted path below can afford the raw text.
+			// send the public error in an SSE event.
 			if c.Writer.Written() {
 				if isCommittedSSE(c, relayFormat) {
-					newAPIError.SetMessage(common.MessageWithRequestId(newAPIError.MaskSensitiveErrorWithStatusCode(), requestId))
 					// Shaped as a chunk, as OpenRouter sends it: clients that read
 					// choices on every event (JanitorAI) crashed on a bare error object
 					// and showed "[object Object]".
@@ -287,42 +260,39 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 						"created": time.Now().Unix(),
 						"model":   common.GetContextKeyString(c, constant.ContextKeyOriginalModel),
 						"choices": []gin.H{{"index": 0, "delta": gin.H{}, "finish_reason": "error"}},
-						"error":   newAPIError.ToOpenAIError(),
+						"error":   public,
 					})
 					helper.Done(c)
 				}
 				// Keepalive padding already committed a 200; the error still goes out as
 				// the JSON body, or the client would parse whitespace as an empty reply.
 				if helper.OnlyJSONKeepaliveWritten(c) {
-					newAPIError.SetMessage(common.MessageWithRequestId(newAPIError.MaskSensitiveErrorWithStatusCode(), requestId))
-					body := gin.H{"error": newAPIError.ToOpenAIError()}
+					body := gin.H{"error": public}
 					if relayFormat == types.RelayFormatClaude {
-						body = gin.H{"type": "error", "error": newAPIError.ToClaudeError()}
+						body = gin.H{"type": "error", "error": claude}
 					}
-					c.Status(newAPIError.StatusCode)
+					c.Status(publicStatus)
 					if data, err := common.Marshal(body); err == nil {
 						_, _ = c.Writer.Write(data)
 					}
 				}
 				return
 			}
-			newAPIError.SetMessage(common.MessageWithRequestId(newAPIError.Error(), requestId))
 			// Nothing was streamed, so this is a plain JSON error; the SSE headers set
 			// ahead of the upstream call would otherwise label it text/event-stream and
 			// clients that branch on content type show "network error" for it.
 			helper.ResetEventStreamHeaders(c)
-			upstreamURLs := common.UpstreamAddresses(c)
 			switch relayFormat {
 			case types.RelayFormatOpenAIRealtime:
-				helper.WssError(c, ws, newAPIError.ToOpenAIError(upstreamURLs...))
+				helper.WssError(c, ws, public)
 			case types.RelayFormatClaude:
-				c.JSON(newAPIError.StatusCode, gin.H{
+				c.JSON(publicStatus, gin.H{
 					"type":  "error",
-					"error": newAPIError.ToClaudeError(upstreamURLs...),
+					"error": claude,
 				})
 			default:
-				c.JSON(newAPIError.StatusCode, gin.H{
-					"error": newAPIError.ToOpenAIError(upstreamURLs...),
+				c.JSON(publicStatus, gin.H{
+					"error": public,
 				})
 			}
 		}
@@ -1331,9 +1301,7 @@ func processChannelError(c *gin.Context, channelError types.ChannelError, err *t
 		if c.Request != nil && c.Request.URL != nil {
 			other.SetPublic("request_path", c.Request.URL.Path)
 		}
-		other.SetPublic("error_type", err.GetErrorType())
-		other.SetPublic("error_code", err.GetErrorCode())
-		other.SetPublic("status_code", err.StatusCode)
+		content := service.RelayErrorLogContent(c, err, other)
 		service.AppendRelayLogAdminInfo(c, relayInfo, other)
 		service.AppendRequestPluginRecord(relayInfo, other)
 		// A generic upstream 400 names no field, so without this the log says only
@@ -1365,13 +1333,6 @@ func processChannelError(c *gin.Context, channelError types.ChannelError, err *t
 		if promptTokens <= 0 {
 			promptTokens = tokenkit.Count(modelName, relaycommon.ExtractPromptText(c))
 		}
-		// Users read their own error logs, so the row says what the client was told;
-		// the upstream's own wording stays with admins for triage.
-		content := err.MaskSensitiveErrorWithStatusCode()
-		if userMessage, ok := service.UpstreamUserMessage(err); ok {
-			other.SetAdmin("upstream_message", content)
-			content = fmt.Sprintf("status_code=%d, %s", err.StatusCode, userMessage)
-		}
 		model.RecordErrorLog(c, userId, channelError.ChannelId, modelName, tokenName, content, tokenId, useTimeSeconds, common.GetContextKeyBool(c, constant.ContextKeyIsStream), userGroup, promptTokens, other)
 	}
 }
@@ -1393,8 +1354,9 @@ func RelayMidjourney(c *gin.Context) {
 	relayInfo, err := relaycommon.GenRelayInfo(c, types.RelayFormatMjProxy, nil, nil)
 
 	if err != nil {
+		logger.LogError(c, "failed to generate Midjourney relay info: "+err.Error())
 		c.JSON(http.StatusInternalServerError, gin.H{
-			"description": fmt.Sprintf("failed to generate relay info: %s", err.Error()),
+			"description": "The request could not be processed. Please try again later.",
 			"type":        "upstream_error",
 			"code":        4,
 		})
@@ -1428,23 +1390,21 @@ func RelayMidjourney(c *gin.Context) {
 			mjErr = relay.RelayMidjourneySubmit(c, relayInfo)
 		}
 	}
-	//err = relayMidjourneySubmit(c, relayMode)
-	log.Println(mjErr)
 	if mjErr != nil {
 		policy.Successful = false
 		statusCode := http.StatusBadRequest
 		if mjErr.Code == 30 {
-			mjErr.Result = i18n.T(c, i18n.MsgRelayGroupSaturated)
 			statusCode = http.StatusTooManyRequests
 		}
-		reportErr = types.NewErrorWithStatusCode(fmt.Errorf("%s %s", mjErr.Description, mjErr.Result), types.ErrorCodeBadResponseStatusCode, statusCode)
-		c.JSON(statusCode, gin.H{
-			"description": fmt.Sprintf("%s %s", mjErr.Description, mjErr.Result),
+		raw := strings.TrimSpace(mjErr.Description + " " + mjErr.Result)
+		reportErr = types.NewOpenAIError(errors.New(raw), types.ErrorCodeBadResponseStatusCode, statusCode)
+		service.SetPublicUpstreamError(reportErr)
+		c.JSON(reportErr.PublicStatusCode(), gin.H{
+			"description": reportErr.ToOpenAIError().Message,
 			"type":        "upstream_error",
 			"code":        mjErr.Code,
 		})
-		channelId := c.GetInt("channel_id")
-		logger.LogError(c, common.LogText("relay error (channel #%d, status code %d): %s", channelId, statusCode, fmt.Sprintf("%s %s", mjErr.Description, mjErr.Result)))
+		logger.LogError(c, common.LogText("relay error (channel #%d, status code %d): %s", c.GetInt("channel_id"), statusCode, raw))
 	}
 }
 
@@ -1531,11 +1491,7 @@ func RelayTaskPluginEndpoint(c *gin.Context, fallback gin.HandlerFunc) {
 func RelayTaskFetch(c *gin.Context) {
 	relayInfo, err := relaycommon.GenRelayInfo(c, types.RelayFormatTask, nil, nil)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, &taskdto.TaskError{
-			Code:       "gen_relay_info_failed",
-			Message:    err.Error(),
-			StatusCode: http.StatusInternalServerError,
-		})
+		respondTaskError(c, service.TaskErrorWrapper(err, "gen_relay_info_failed", http.StatusInternalServerError))
 		return
 	}
 	if taskErr := relay.RelayTaskFetch(c, relayInfo.RelayMode); taskErr != nil {
@@ -1598,7 +1554,12 @@ func taskReportError(taskErr *taskdto.TaskError) *types.NewAPIError {
 	if err == nil {
 		err = errors.New(taskErr.Message)
 	}
-	return types.NewErrorWithStatusCode(err, types.ErrorCode(taskErr.Code), taskErr.StatusCode)
+	if taskErr.LocalError {
+		return types.NewErrorWithStatusCode(err, types.ErrorCode(taskErr.Code), taskErr.StatusCode)
+	}
+	apiErr := types.NewOpenAIError(errors.New(err.Error()), types.ErrorCode(taskErr.Code), taskErr.StatusCode)
+	service.SetPublicUpstreamError(apiErr)
+	return apiErr
 }
 
 // executeTaskSubmission owns the retry, billing, and persistence lifecycle.
@@ -1996,18 +1957,30 @@ func respondTaskSubmissionError(c *gin.Context, taskErr *taskdto.TaskError) {
 	if c.Writer.Written() {
 		return
 	}
-	if middleware.RespondTaskPluginError(c, taskErr) {
+	public := publicTaskError(c, taskErr)
+	if middleware.RespondTaskPluginError(c, &public) {
 		return
 	}
-	respondTaskError(c, taskErr)
+	c.JSON(public.StatusCode, public)
 }
 
-// respondTaskError 统一输出 Task 错误响应（含 429 限流提示改写）
 func respondTaskError(c *gin.Context, taskErr *taskdto.TaskError) {
-	if taskErr.StatusCode == http.StatusTooManyRequests {
-		taskErr.Message = i18n.T(c, i18n.MsgRelayGroupUpstreamSaturated)
+	public := publicTaskError(c, taskErr)
+	c.JSON(public.StatusCode, public)
+}
+
+func publicTaskError(c *gin.Context, taskErr *taskdto.TaskError) taskdto.TaskError {
+	public := *taskErr
+	if !taskErr.LocalError {
+		apiErr := taskReportError(taskErr)
+		logger.LogError(c, common.LogText("task error (status code %d): %s", taskErr.StatusCode, apiErr.Error()))
+		status, detail := apiErr.PublicStatusCode(), apiErr.ToOpenAIError()
+		public.StatusCode, public.Message, public.Code = status, detail.Message, fmt.Sprint(detail.Code)
+		public.Data, public.Error = nil, nil
+	} else if taskErr.StatusCode == http.StatusTooManyRequests {
+		public.Message = i18n.T(c, i18n.MsgRelayGroupUpstreamSaturated)
 	}
-	c.JSON(taskErr.StatusCode, taskErr)
+	return public
 }
 
 // taskSubmissionAPIError adapts a task error for the shared relay error paths.

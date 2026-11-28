@@ -53,6 +53,8 @@ func GetTask(c *gin.Context) {
 	failReason := task.FailReason
 	if task.Status == model.TaskStatusSuccess && taskFailReasonIsLegacyResultURL(task.FailReason) {
 		failReason = ""
+	} else if task.Status == model.TaskStatusFailure && c.GetInt("role") < common.RoleAdminUser {
+		failReason = service.PublicTaskFailureMessage(task.FailReason)
 	}
 	c.JSON(http.StatusOK, gin.H{
 		"task_id":     task.TaskID,
@@ -489,6 +491,10 @@ func tasksToDto(tasks []*model.Task, fillUser bool, viewerRole int) []*dto.TaskD
 			}
 		}
 		if viewerRole >= common.RoleAdminUser {
+			if task.Status == model.TaskStatusFailure {
+				item.FailReason = task.FailReason
+				item.Data = task.Data
+			}
 			adminInfo := &dto.TaskAdminInfo{}
 			if execution := task.PrivateData.Execution; execution != nil {
 				adminInfo.RequestID = execution.RequestID

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -16,6 +17,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/logger"
+	"github.com/QuantumNous/new-api/pkg/channelprobe"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
@@ -1531,4 +1533,171 @@ func CountChannelsGroupByType() (map[int64]int64, error) {
 		counts[r.Type] = r.Count
 	}
 	return counts, nil
+}
+
+// ProbeStateSource says who changes a channel's probe state.
+type ProbeStateSource int
+
+const (
+	// ProbeStateAutomatic is the model breaker or a scheduled probe. It never
+	// changes a manually disabled model, nor anything on a manually disabled
+	// channel.
+	ProbeStateAutomatic ProbeStateSource = iota
+	// ProbeStateManual is an operator's action, the only source that may set
+	// or clear a manual disable.
+	ProbeStateManual
+)
+
+// ErrProbeStateDiscarded reports an automatic probe state change that left
+// nothing to write: every change it made touched a manually disabled model,
+// or the channel itself is manually disabled.
+var ErrProbeStateDiscarded = errors.New("automatic probe state change discarded by a manual disable")
+
+// errProbeStateRaced is an other_info write that lost to another writer.
+var errProbeStateRaced = errors.New("channel other_info changed during the probe state write")
+
+// SaveProbeState applies update to the stored probe state of a channel and
+// saves the result together with its routing effect: in one transaction the
+// channel row is locked and read, update runs on the state stored there,
+// other_info is written only while it is still the one read, and the
+// abilities follow (syncChannelAbilityStatus). The routing cache is then
+// adjusted model by model and the pricing cache invalidated.
+//
+// update may run more than once and must not wait on the network. A probe
+// writer compares the model's Rev in the state it is given with the Rev it
+// read before probing, and leaves the state alone when it moved on.
+//
+// An automatic source is held to the manual disables, checked on the locked
+// row: on a manually disabled channel nothing is written, and the changes to
+// a manually disabled model, or that set a manual disable, are dropped while
+// the rest are saved. ErrProbeStateDiscarded reports that nothing was left.
+func SaveProbeState(channelID int, source ProbeStateSource, update func(state *channelprobe.State) error) (channelprobe.State, error) {
+	if common.UsingMainDatabase(common.DatabaseTypeSQLite) {
+		lock := sqliteChannelKeyLock(channelID)
+		lock.Lock()
+		defer lock.Unlock()
+	}
+	var before, after channelprobe.State
+	var status int
+	var raw string
+	written, raced := false, false
+	for range channelOtherInfoAttempts {
+		written, raced = false, false
+		err := DB.Transaction(func(tx *gorm.DB) error {
+			var current Channel
+			if err := lockForUpdate(tx).Select("id", "status", "other_info").First(&current, channelID).Error; err != nil {
+				return err
+			}
+			status = current.Status
+			if source == ProbeStateAutomatic && current.Status == common.ChannelStatusManuallyDisabled {
+				return ErrProbeStateDiscarded
+			}
+			// Parsed twice so that update cannot reach before through shared maps.
+			before = channelprobe.StateFromOtherInfo(current.OtherInfo)
+			after = channelprobe.StateFromOtherInfo(current.OtherInfo)
+			if err := update(&after); err != nil {
+				return err
+			}
+			discarded := false
+			if source == ProbeStateAutomatic {
+				for modelName, next := range after.Models {
+					previous, existed := before.Models[modelName]
+					if next.ManualDisabled == previous.ManualDisabled && !previous.ManualDisabled {
+						continue
+					}
+					if reflect.DeepEqual(next, previous) {
+						continue
+					}
+					discarded = true
+					if existed {
+						after.Models[modelName] = previous
+					} else {
+						delete(after.Models, modelName)
+					}
+				}
+				for modelName, previous := range before.Models {
+					if _, kept := after.Models[modelName]; previous.ManualDisabled && !kept {
+						if after.Models == nil {
+							after.Models = make(map[string]channelprobe.ModelState)
+						}
+						after.Models[modelName] = previous
+						discarded = true
+					}
+				}
+			}
+			if reflect.DeepEqual(before.Models, after.Models) {
+				if discarded {
+					return ErrProbeStateDiscarded
+				}
+				return nil
+			}
+			next, err := channelprobe.StateIntoOtherInfo(current.OtherInfo, after)
+			if err != nil {
+				return err
+			}
+			query := tx.Model(&Channel{}).Where("id = ?", channelID)
+			if current.OtherInfo == "" {
+				query = query.Where("(other_info IS NULL OR other_info = ?)", "")
+			} else {
+				query = query.Where("other_info = ?", current.OtherInfo)
+			}
+			result := query.Update("other_info", next)
+			if result.Error != nil {
+				return result.Error
+			}
+			if result.RowsAffected == 0 {
+				return errProbeStateRaced
+			}
+			if err := syncChannelAbilityStatus(tx, &current, after); err != nil {
+				return err
+			}
+			raw, written = next, true
+			return nil
+		})
+		if errors.Is(err, errProbeStateRaced) {
+			raced = true
+			continue
+		}
+		if err != nil {
+			return before, err
+		}
+		break
+	}
+	if raced {
+		return before, ErrChannelOtherInfoBusy
+	}
+	if !written {
+		return after, nil
+	}
+
+	if common.MemoryCacheEnabled {
+		channelSyncLock.Lock()
+		if cached, ok := channelsIDM[channelID]; ok {
+			updated := *cached
+			updated.OtherInfo = raw
+			channelsIDM[channelID] = &updated
+		}
+		channelSyncLock.Unlock()
+	}
+	changedModels := make(map[string]bool)
+	for modelName := range before.Models {
+		changedModels[modelName] = true
+	}
+	for modelName := range after.Models {
+		changedModels[modelName] = true
+	}
+	for modelName := range changedModels {
+		blocked := after.IsBlocked(modelName)
+		if blocked == before.IsBlocked(modelName) {
+			continue
+		}
+		if blocked || status == common.ChannelStatusEnabled {
+			CacheSetChannelModelBlocked(channelID, modelName, blocked)
+		}
+	}
+	InvalidatePricingCache()
+	if source == ProbeStateManual {
+		BumpSyncTopic(SyncTopicChannels)
+	}
+	return after, nil
 }

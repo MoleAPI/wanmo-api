@@ -104,6 +104,7 @@ import {
 } from '@/components/ui/sheet'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Switch } from '@/components/ui/switch'
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Textarea } from '@/components/ui/textarea'
 import { SecureVerificationDialog } from '@/features/auth/secure-verification'
 import { PluginIcon } from '@/features/task-plugins/components/plugin-icon'
@@ -244,6 +245,7 @@ import {
   ChannelConfiguration,
   ChannelConfigurationStatusIndicator,
 } from './channel-configuration'
+import { ChannelModelHealthPanel } from './channel-model-health'
 import { ChannelPluginConfigFields } from './channel-plugin-config-fields'
 import { ChannelProviderPicker } from './channel-provider-picker'
 import { ChannelRequestPluginsField } from './channel-request-plugins-field'
@@ -516,6 +518,8 @@ export function ChannelMutateDrawer({
     setDrawerSide(requestedSide)
   }
   const channelId = currentRow?.id ?? null
+  const [drawerTab, setDrawerTab] = useState('configuration')
+  const showHealth = isEditing && drawerTab === 'health'
   const sensitiveLocked = isEditing && !canEditSensitive
   const [providerTarget, setProviderTarget] =
     useState<ChannelProviderTarget | null>(null)
@@ -1942,6 +1946,7 @@ export function ChannelMutateDrawer({
       }
       onOpenChange(v)
       if (!v) {
+        setDrawerTab('configuration')
         form.reset(CHANNEL_FORM_DEFAULT_VALUES)
         setClipboardConnectionInfo(null)
       }
@@ -5125,8 +5130,10 @@ export function ChannelMutateDrawer({
   return (
     <>
       <Sheet open={open} onOpenChange={handleOpenChange}>
-        <SheetContent
-          side={drawerSide}
+        <Tabs
+          value={showHealth ? 'health' : 'configuration'}
+          onValueChange={setDrawerTab}
+          render={<SheetContent side={drawerSide} data-slot='sheet-content' />}
           className={sideDrawerContentClassName('sm:max-w-7xl')}
         >
           <SheetHeader className={sideDrawerHeaderClassName('pr-12 sm:pr-14')}>
@@ -5141,7 +5148,7 @@ export function ChannelMutateDrawer({
                       {isEditing ? t('Edit Channel') : t('Create Channel')}
                     </span>
                   </SheetTitle>
-                  {(!showProviderPicker || providerTarget) && (
+                  {!showHealth && (!showProviderPicker || providerTarget) && (
                     <Button
                       ref={providerControlRef}
                       type='button'
@@ -5225,10 +5232,11 @@ export function ChannelMutateDrawer({
                         : undefined
                     }
                   >
-                    {description}
+                    {showHealth ? currentRow?.name : description}
                   </SheetDescription>
                 </div>
                 {viewportWide &&
+                  !showHealth &&
                   !showProviderPicker &&
                   !channelError &&
                   !isChannelDetailLoading && (
@@ -5246,148 +5254,180 @@ export function ChannelMutateDrawer({
                   )}
               </div>
             </div>
+            {isEditing && (
+              <TabsList className='mt-2'>
+                <TabsTrigger value='configuration' disabled={isSubmitting}>
+                  {t('Configuration')}
+                </TabsTrigger>
+                <TabsTrigger
+                  value='health'
+                  disabled={isSubmitting || showProviderPicker}
+                >
+                  {t('Model Health')}
+                </TabsTrigger>
+              </TabsList>
+            )}
           </SheetHeader>
 
-          {showProviderPicker && (
-            <ChannelProviderPicker
-              isCreating={!isEditing}
-              plugins={taskPluginOptionsQuery.data ?? []}
-              currentProvider={providerTarget}
-              canBindPlugin={canBindTaskPlugin}
-              loading={taskPluginOptionsQuery.isLoading}
-              failed={taskPluginOptionsQuery.isError}
-              disabled={isSubmitting || !canEditSensitive}
-              onRetry={() => {
-                void taskPluginOptionsQuery.refetch()
-              }}
-              onSelect={selectProvider}
-            />
-          )}
+          <TabsContent
+            value='configuration'
+            keepMounted
+            className='contents data-hidden:hidden'
+          >
+            {showProviderPicker && (
+              <ChannelProviderPicker
+                isCreating={!isEditing}
+                plugins={taskPluginOptionsQuery.data ?? []}
+                currentProvider={providerTarget}
+                canBindPlugin={canBindTaskPlugin}
+                loading={taskPluginOptionsQuery.isLoading}
+                failed={taskPluginOptionsQuery.isError}
+                disabled={isSubmitting || !canEditSensitive}
+                onRetry={() => {
+                  void taskPluginOptionsQuery.refetch()
+                }}
+                onSelect={selectProvider}
+              />
+            )}
 
-          {sensitiveLocked && (
-            <Alert className='border-amber-200 bg-amber-50 text-amber-900 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-50'>
-              <AlertDescription>
-                {t(
-                  'Sensitive channel settings are read-only for your account.'
-                )}{' '}
-                {t(
-                  'You can still edit non-sensitive operations fields such as models, groups, priority, and weight.'
+            {sensitiveLocked && (
+              <Alert className='border-amber-200 bg-amber-50 text-amber-900 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-50'>
+                <AlertDescription>
+                  {t(
+                    'Sensitive channel settings are read-only for your account.'
+                  )}{' '}
+                  {t(
+                    'You can still edit non-sensitive operations fields such as models, groups, priority, and weight.'
+                  )}
+                </AlertDescription>
+              </Alert>
+            )}
+
+            {!isEditing && !showProviderPicker && clipboardConnectionInfo && (
+              <Alert>
+                <AlertDescription className='flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between'>
+                  <span>{t('Connection info detected in clipboard')}</span>
+                  <span className='flex shrink-0 gap-2'>
+                    <Button
+                      type='button'
+                      size='sm'
+                      onClick={() =>
+                        applyConnectionInfo(clipboardConnectionInfo)
+                      }
+                    >
+                      {t('Fill in')}
+                    </Button>
+                    <Button
+                      type='button'
+                      variant='ghost'
+                      size='sm'
+                      onClick={() => setClipboardConnectionInfo(null)}
+                    >
+                      {t('Ignore')}
+                    </Button>
+                  </span>
+                </AlertDescription>
+              </Alert>
+            )}
+
+            <Form {...form}>
+              <form
+                id='channel-form'
+                ref={channelFormRef}
+                onSubmit={form.handleSubmit(onSubmit, onInvalid)}
+                className={sideDrawerFormClassName(
+                  cn(
+                    'gap-5',
+                    (!isEditing ||
+                      (!isChannelDetailLoading && channelData?.data)) &&
+                      'overflow-hidden',
+                    showProviderPicker && 'hidden'
+                  )
                 )}
-              </AlertDescription>
-            </Alert>
-          )}
+                hidden={showProviderPicker}
+              >
+                {formContent}
+              </form>
+            </Form>
 
-          {!isEditing && !showProviderPicker && clipboardConnectionInfo && (
-            <Alert>
-              <AlertDescription className='flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between'>
-                <span>{t('Connection info detected in clipboard')}</span>
-                <span className='flex shrink-0 gap-2'>
-                  <Button
-                    type='button'
-                    size='sm'
-                    onClick={() => applyConnectionInfo(clipboardConnectionInfo)}
-                  >
-                    {t('Fill in')}
-                  </Button>
-                  <Button
-                    type='button'
-                    variant='ghost'
-                    size='sm'
-                    onClick={() => setClipboardConnectionInfo(null)}
-                  >
-                    {t('Ignore')}
-                  </Button>
-                </span>
-              </AlertDescription>
-            </Alert>
-          )}
-
-          <Form {...form}>
-            <form
-              id='channel-form'
-              ref={channelFormRef}
-              onSubmit={form.handleSubmit(onSubmit, onInvalid)}
-              className={sideDrawerFormClassName(
-                cn(
-                  'gap-5',
-                  (!isEditing ||
-                    (!isChannelDetailLoading && channelData?.data)) &&
-                    'overflow-hidden',
-                  showProviderPicker && 'hidden'
-                )
+            <SheetFooter className={sideDrawerFooterClassName()}>
+              {showProviderPicker && providerTarget ? (
+                <Button
+                  type='button'
+                  variant='outline'
+                  disabled={isSubmitting}
+                  onClick={() => setChoosingProvider(false)}
+                >
+                  {t('Cancel')}
+                </Button>
+              ) : (
+                <SheetClose
+                  render={<Button variant='outline' disabled={isSubmitting} />}
+                >
+                  {t('Cancel')}
+                </SheetClose>
               )}
-              hidden={showProviderPicker}
-            >
-              {formContent}
-            </form>
-          </Form>
-
-          <SheetFooter className={sideDrawerFooterClassName()}>
-            {showProviderPicker && providerTarget ? (
-              <Button
-                type='button'
-                variant='outline'
-                disabled={isSubmitting}
-                onClick={() => setChoosingProvider(false)}
-              >
-                {t('Cancel')}
-              </Button>
-            ) : (
-              <SheetClose
-                render={<Button variant='outline' disabled={isSubmitting} />}
-              >
-                {t('Cancel')}
-              </SheetClose>
-            )}
-            {!showProviderPicker && (
-              <Button
-                form='channel-form'
-                type='submit'
-                disabled={
-                  isSubmitting ||
-                  (!isEditing && !canEditSensitive) ||
-                  (isEditing && !channelData?.data)
+              {!showProviderPicker && (
+                <Button
+                  form='channel-form'
+                  type='submit'
+                  disabled={
+                    isSubmitting ||
+                    (!isEditing && !canEditSensitive) ||
+                    (isEditing && !channelData?.data)
+                  }
+                >
+                  {isSubmitting && (
+                    <Loader2 className='mr-2 h-4 w-4 animate-spin' />
+                  )}
+                  {submitLabel}
+                </Button>
+              )}
+            </SheetFooter>
+            {redirectPanelActive && redirectPanelPlacement && (
+              <ModelRedirectPanel
+                defaultPosition={{
+                  x: redirectPanelPlacement.x,
+                  y: redirectPanelPlacement.y,
+                }}
+                width={redirectPanelPlacement.width}
+                onClose={closeRedirectPanel}
+                mappingCount={mappingCount}
+                mappingValue={formValues.model_mapping || ''}
+                onMappingChange={handlePanelMappingChange}
+                onMappingCommit={handlePanelMappingCommit}
+                onBatchAdd={() =>
+                  setBatchMapping({
+                    source: batchMappingSource,
+                  })
                 }
-              >
-                {isSubmitting && (
-                  <Loader2 className='mr-2 h-4 w-4 animate-spin' />
-                )}
-                {submitLabel}
-              </Button>
+                syncModels={redirectSyncModels}
+                onSyncModelsChange={setRedirectSyncModels}
+                sourceModelOptions={modelOptions.map((option) => option.value)}
+                targetModelOptions={[
+                  ...new Set([
+                    ...upstreamModelList,
+                    ...modelOptions.map((option) => option.value),
+                  ]),
+                ]}
+                draftRequest={mappingDraftRequest}
+                onDraftRequestHandled={() => setMappingDraftRequest(null)}
+                disabled={isSubmitting}
+              />
             )}
-          </SheetFooter>
-          {redirectPanelActive && redirectPanelPlacement && (
-            <ModelRedirectPanel
-              defaultPosition={{
-                x: redirectPanelPlacement.x,
-                y: redirectPanelPlacement.y,
-              }}
-              width={redirectPanelPlacement.width}
-              onClose={closeRedirectPanel}
-              mappingCount={mappingCount}
-              mappingValue={formValues.model_mapping || ''}
-              onMappingChange={handlePanelMappingChange}
-              onMappingCommit={handlePanelMappingCommit}
-              onBatchAdd={() =>
-                setBatchMapping({
-                  source: batchMappingSource,
-                })
-              }
-              syncModels={redirectSyncModels}
-              onSyncModelsChange={setRedirectSyncModels}
-              sourceModelOptions={modelOptions.map((option) => option.value)}
-              targetModelOptions={[
-                ...new Set([
-                  ...upstreamModelList,
-                  ...modelOptions.map((option) => option.value),
-                ]),
-              ]}
-              draftRequest={mappingDraftRequest}
-              onDraftRequestHandled={() => setMappingDraftRequest(null)}
-              disabled={isSubmitting}
-            />
+          </TabsContent>
+          {channelId !== null && (
+            <TabsContent value='health' className={sideDrawerFormClassName()}>
+              {open && showHealth && (
+                <ChannelModelHealthPanel
+                  key={channelId}
+                  channelId={channelId}
+                  canOperate={canOperateChannel}
+                />
+              )}
+            </TabsContent>
           )}
-        </SheetContent>
+        </Tabs>
       </Sheet>
 
       {open && modelConfiguration && (

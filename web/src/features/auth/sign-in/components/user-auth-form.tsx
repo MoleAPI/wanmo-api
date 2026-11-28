@@ -42,6 +42,7 @@ import { Label } from '@/components/ui/label'
 import { login, wechatLoginByCode } from '@/features/auth/api'
 import { LegalConsent } from '@/features/auth/components/legal-consent'
 import { OAuthProviders } from '@/features/auth/components/oauth-providers'
+import { TurnstileStatus } from '@/features/auth/components/turnstile-status'
 import { loginFormSchema } from '@/features/auth/constants'
 import { useAuthRedirect } from '@/features/auth/hooks/use-auth-redirect'
 import { useTurnstile } from '@/features/auth/hooks/use-turnstile'
@@ -100,6 +101,7 @@ export function UserAuthForm({
     turnstileSiteKey,
     turnstileToken,
     setTurnstileToken,
+    clearTurnstileToken,
     validateTurnstile,
   } = useTurnstile()
   const { handleLoginResult } = useAuthRedirect()
@@ -339,8 +341,9 @@ export function UserAuthForm({
             key={turnstileWidgetKey}
             siteKey={turnstileSiteKey}
             onVerify={setTurnstileToken}
-            onExpire={() => setTurnstileToken('')}
+            onExpire={clearTurnstileToken}
           />
+          <TurnstileStatus verified={Boolean(turnstileToken)} />
         </div>
       )}
 
@@ -422,7 +425,6 @@ export function UserAuthForm({
               {isLoading ? <Loader2 className='animate-spin' /> : <LogIn />}
               {t('Sign in')}
             </Button>
-
           </>
         )}
 

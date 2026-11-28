@@ -56,6 +56,7 @@ import { ChannelMutateDrawer } from '../drawers/channel-mutate-drawer'
 const originalAuth = useAuthStore.getState().auth
 let client: QueryClient
 let editingChannel: Channel
+let healthStatus: { auto_paused: boolean; manual_disabled: boolean }
 let pluginOptions: TaskPluginOption[]
 let requestPluginInstances: RequestPluginInstance[]
 const plugins: TaskPluginOption[] = [
@@ -133,6 +134,7 @@ function ConfigurationHarness(props: {
 }
 
 beforeEach(() => {
+  healthStatus = { auto_paused: true, manual_disabled: false }
   pluginOptions = plugins
   requestPluginInstances = []
   editingChannel = channelSchema.parse({
@@ -159,6 +161,31 @@ beforeEach(() => {
     },
   })
   vi.spyOn(api, 'get').mockImplementation(async (url) => {
+    if (url === '/api/channel/42/model-health') {
+      return {
+        data: {
+          success: true,
+          data: {
+            history_available: true,
+            models: [
+              {
+                model: 'custom-model',
+                status: 'degraded',
+                ...healthStatus,
+                probe_mode: 'auto',
+                next_probe_at: 1,
+                strikes: 2,
+                today: { failures: 4 },
+                last_failure: {
+                  status_code: 503,
+                  error_code: 'model_unavailable',
+                },
+              },
+            ],
+          },
+        },
+      }
+    }
     if (url === '/api/channel/42') {
       return { data: { success: true, data: editingChannel } }
     }
@@ -197,6 +224,59 @@ beforeEach(() => {
     }
     throw new Error(`Unexpected GET ${url}`)
   })
+})
+
+test('opens the model health tab and refreshes state after confirmed disable', async () => {
+  const post = vi.spyOn(api, 'post').mockImplementation(async () => {
+    healthStatus = { auto_paused: true, manual_disabled: true }
+    return { data: { success: true } }
+  })
+  render(<ConfigurationHarness currentRow={editingChannel} />)
+  const user = userEvent.setup()
+  const tab = await screen.findByRole('tab', { name: 'Model Health' })
+  expect(api.get).not.toHaveBeenCalledWith(
+    '/api/channel/42/model-health',
+    expect.anything()
+  )
+  tab.focus()
+  await user.keyboard('{Enter}')
+  expect(tab).toHaveAttribute('aria-selected', 'true')
+  const panel = screen.getByRole('tabpanel', { name: 'Model Health' })
+  expect(await within(panel).findByText('Circuit open')).toBeVisible()
+  expect(within(panel).getByText('Probe due')).toBeVisible()
+  expect(within(panel).getByText('Failures today: 4')).toBeVisible()
+  expect(within(panel).getByText(/HTTP 503/)).toBeVisible()
+  await user.click(
+    within(panel).getByRole('button', { name: 'Manually disable' })
+  )
+  const confirm = await screen.findByRole('alertdialog')
+  expect(post).not.toHaveBeenCalled()
+  await user.click(
+    within(confirm).getByRole('button', { name: 'Manually disable' })
+  )
+  expect(await within(panel).findByText('Manually disabled')).toBeVisible()
+  expect(post).toHaveBeenCalledWith(
+    '/api/channel/42/model/status',
+    {
+      model: 'custom-model',
+      action: 'manual_disable',
+    },
+    expect.anything()
+  )
+})
+
+test('shows model health without mutation controls for a read-only channel operator', async () => {
+  useAuthStore.getState().auth.setUser({
+    id: 2,
+    username: 'viewer',
+    role: ROLE.ADMIN,
+    permissions: { admin_permissions: { channel: { read: true } } },
+  })
+  render(<ConfigurationHarness currentRow={editingChannel} />)
+  await userEvent.click(screen.getByRole('tab', { name: 'Model Health' }))
+  const panel = screen.getByRole('tabpanel', { name: 'Model Health' })
+  expect(await within(panel).findByText('Circuit open')).toBeVisible()
+  expect(within(panel).queryAllByRole('button')).toHaveLength(0)
 })
 
 afterEach(() => {
@@ -1424,7 +1504,8 @@ test('editing opens the shared configuration and omits an unchanged key on updat
   expect(await screen.findByDisplayValue('Existing channel')).toBeVisible()
   expect(screen.queryByLabelText('Type *')).not.toBeInTheDocument()
   expect(screen.getByRole('button', { name: 'Change provider' })).toBeVisible()
-  expect(screen.getAllByRole('tab')).toHaveLength(4)
+  const config = screen.getByRole('tabpanel', { name: 'Configuration' })
+  expect(within(config).getAllByRole('tab')).toHaveLength(4)
   expect(
     screen.getByRole('tab', { name: /Connection & Models/ })
   ).toHaveAccessibleName(/Ready/)

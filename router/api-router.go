@@ -173,6 +173,7 @@ func SetApiRouter(router *gin.Engine, engine *fuego.Engine) {
 
 		userPaymentPublic := dto.NewRouter(engine, userGroup, "Payment", secPublic())
 		userPaymentPublic.GinPost("/epay/notify", controller.EpayNotify, dto.GinResp[dto.MessageResponse]())
+		userPaymentPublic.GinPost("/lantu/notify", controller.LanTuPayNotify)
 		userPaymentPublic.GinGet("/epay/notify", controller.EpayNotify, dto.GinResp[dto.MessageResponse]())
 
 		// Self routes (UserAuth)
@@ -235,6 +236,7 @@ func SetApiRouter(router *gin.Engine, engine *fuego.Engine) {
 		dto.GetP(selfTopUp, "/topup/self", controller.GetUserTopUps, dto.PageParams())
 		dto.PostB(selfTopUp, "/amount", controller.RequestAmount)
 		dto.PostB(selfTopUp, "/stripe/amount", controller.RequestStripeAmount)
+		dto.PostB(selfTopUp, "/lantu/amount", controller.RequestLanTuAmount)
 		dto.PostB(selfTopUp, "/nowpayments/amount", controller.RequestNowPaymentsAmount)
 		dto.PostB(selfTopUp, "/delopay/amount", controller.RequestDeloPayAmount)
 		dto.PostB(selfTopUp, "/freemius/amount", controller.RequestFreemiusAmount)
@@ -271,6 +273,8 @@ func SetApiRouter(router *gin.Engine, engine *fuego.Engine) {
 		selfCritical := dto.NewRouter(engine, selfGroup.Group("", middleware.CriticalRateLimit(), middleware.RequireScope("checkout:create")), "TopUp", secDashboard())
 		dto.PostB(selfCritical, "/topup", controller.TopUp)
 		dto.PostB(selfCritical, "/pay", controller.RequestEpay)
+		selfCritical.GinPost("/lantu/pay", controller.RequestLanTuPay, dto.GinResp[dto.ApiResponse]())
+		selfTopUp.GinGet("/lantu/status", controller.GetLanTuOrderStatus, option.Query("trade_no", "Lantu order number"), dto.GinResp[dto.ApiResponse]())
 		dto.PostB(selfCritical, "/stripe/pay", controller.RequestStripePay)
 		dto.PostB(selfCritical, "/creem/pay", controller.RequestCreemPay)
 		dto.PostB(selfCritical, "/nowpayments/pay", controller.RequestNowPaymentsPay)

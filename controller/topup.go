@@ -41,6 +41,9 @@ func GetTopUpInfo(c fuego.ContextNoBody) (*dto.Response[dto.TopUpInfoData], erro
 	filteredMethods := make([]map[string]string, 0, len(payMethods))
 	hasStripe := false
 	for _, method := range payMethods {
+		if method["type"] == model.PaymentMethodLanTu {
+			continue
+		}
 		if method["type"] == "stripe" {
 			if !stripeEnabled {
 				continue
@@ -50,6 +53,13 @@ func GetTopUpInfo(c fuego.ContextNoBody) (*dto.Response[dto.TopUpInfoData], erro
 		filteredMethods = append(filteredMethods, method)
 	}
 	payMethods = filteredMethods
+	enableLanTu := isLanTuTopUpEnabled()
+	if enableLanTu {
+		payMethods = append(payMethods, map[string]string{
+			"name": "Lantu (WeChat Pay)", "type": model.PaymentMethodLanTu,
+			"color": "#07C160", "min_topup": strconv.Itoa(setting.LantuMinTopUp),
+		})
+	}
 
 	if stripeEnabled && !hasStripe {
 		stripeMethod := map[string]string{
@@ -193,6 +203,7 @@ func GetTopUpInfo(c fuego.ContextNoBody) (*dto.Response[dto.TopUpInfoData], erro
 		EnableOnlineTopup:             isEpayTopUpEnabled(),
 		EnableStripeTopup:             isStripeTopUpEnabled(),
 		EnableCreemTopup:              isCreemTopUpEnabled(),
+		EnableLanTuTopup:              enableLanTu,
 		EnableWaffoTopup:              enableWaffo,
 		EnableWaffoPancakeTopup:       enableWaffoPancake,
 		EnableNowPaymentsTopup:        enableNowPayments,
@@ -215,6 +226,7 @@ func GetTopUpInfo(c fuego.ContextNoBody) (*dto.Response[dto.TopUpInfoData], erro
 		PayMethods:                    payMethods,
 		MinTopup:                      operation_setting.MinTopUp,
 		StripeMinTopup:                setting.StripeMinTopUp,
+		LanTuMinTopup:                 setting.LantuMinTopUp,
 		WaffoMinTopup:                 setting.WaffoMinTopUp,
 		WaffoPancakeMinTopup:          setting.WaffoPancakeMinTopUp,
 		NowPaymentsMinTopup:           setting.NowPaymentsMinTopUp,
@@ -325,7 +337,10 @@ func getPayMoney(amount int64, group string) float64 {
 }
 
 func getMinTopup() int64 {
-	minTopup := operation_setting.MinTopUp
+	return getConfiguredMinTopUp(operation_setting.MinTopUp)
+}
+
+func getConfiguredMinTopUp(minTopup int) int64 {
 	if operation_setting.GetQuotaDisplayType() == operation_setting.QuotaDisplayTypeTokens {
 		dMinTopup := decimal.NewFromInt(int64(minTopup))
 		dQuotaPerUnit := decimal.NewFromFloat(common.QuotaPerUnit)
@@ -444,7 +459,7 @@ func RequestEpay(c fuego.ContextWithBody[dto.EpayRequest]) (*dto.Response[dto.Ep
 		return dto.Fail[dto.EpayPayResponse]("Top-up amount is too low")
 	}
 
-	if !operation_setting.ContainsPayMethod(req.PaymentMethod) {
+	if req.PaymentMethod == model.PaymentMethodLanTu || !operation_setting.ContainsPayMethod(req.PaymentMethod) {
 		return dto.Fail[dto.EpayPayResponse]("Payment method does not exist")
 	}
 

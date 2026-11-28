@@ -11,6 +11,10 @@ func isPaymentComplianceConfirmed() bool {
 	return operation_setting.IsPaymentComplianceConfirmed()
 }
 
+func isLanTuTopUpEnabled() bool {
+	return isPaymentComplianceConfirmed() && setting.LantuEnabled && getLanTuConfig() != nil
+}
+
 func isStripeTopUpEnabled() bool {
 	if !isPaymentComplianceConfirmed() {
 		return false

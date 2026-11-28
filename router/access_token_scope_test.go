@@ -78,6 +78,7 @@ var accessTokenExemptRoutes = []string{
 	"POST /api/freemius/webhook",
 	"POST /api/digistore/webhook",
 	"GET /api/user/epay/notify",
+	"POST /api/user/lantu/notify",
 	"POST /api/user/epay/notify",
 	"GET /api/subscription/epay/notify",
 	"POST /api/subscription/epay/notify",

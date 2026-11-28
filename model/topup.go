@@ -56,6 +56,7 @@ const (
 	PaymentMethodBalance      = "balance"
 	PaymentMethodStripe       = "stripe"
 	PaymentMethodCreem        = "creem"
+	PaymentMethodLanTu        = "lantu"
 	PaymentMethodWaffo        = "waffo"
 	PaymentMethodWaffoPancake = "waffo_pancake"
 	PaymentMethodNowPayments  = "nowpayments"
@@ -69,6 +70,7 @@ const (
 	PaymentProviderBalance      = "balance"
 	PaymentProviderStripe       = "stripe"
 	PaymentProviderCreem        = "creem"
+	PaymentProviderLanTu        = "lantu"
 	PaymentProviderWaffo        = "waffo"
 	PaymentProviderWaffoPancake = "waffo_pancake"
 	PaymentProviderNowPayments  = "nowpayments"
@@ -332,6 +334,18 @@ func UpdatePendingTopUpStatus(tradeNo string, expectedPaymentProvider string, ta
 // alreadyDone=true 表示订单此前已完成，本次为幂等重复回调。
 // 进程内的 LockOrder 只是优化，正确性由本函数的数据库行锁保证。
 func RechargeEpay(tradeNo string, actualPaymentMethod string, callerIp string) (alreadyDone bool, err error) {
+	return rechargeAmountTopUp(tradeNo, PaymentProviderEpay, actualPaymentMethod, "", callerIp)
+}
+
+func RechargeLanTu(tradeNo string, providerPaymentID string, callerIP string) error {
+	if providerPaymentID == "" || len(providerPaymentID) > 64 {
+		return errors.New("invalid Lantu payment identifier")
+	}
+	_, err := rechargeAmountTopUp(tradeNo, PaymentProviderLanTu, PaymentMethodLanTu, providerPaymentID, callerIP)
+	return err
+}
+
+func rechargeAmountTopUp(tradeNo, provider, actualPaymentMethod, providerPaymentID, callerIP string) (alreadyDone bool, err error) {
 	if tradeNo == "" {
 		return false, errors.New("payment order number not provided")
 	}
@@ -348,10 +362,13 @@ func RechargeEpay(tradeNo string, actualPaymentMethod string, callerIp string) (
 		if err := lockForUpdate(tx).Where(refCol+" = ?", tradeNo).First(topUp).Error; err != nil {
 			return ErrTopUpNotFound
 		}
-		if topUp.PaymentProvider != PaymentProviderEpay {
+		if topUp.PaymentProvider != provider {
 			return ErrPaymentMethodMismatch
 		}
 		if topUp.Status == common.TopUpStatusSuccess {
+			if providerPaymentID != "" && topUp.ProviderPaymentId != "" && topUp.ProviderPaymentId != providerPaymentID {
+				return ErrPaymentMethodMismatch
+			}
 			alreadyDone = true
 			return nil
 		}
@@ -360,6 +377,10 @@ func RechargeEpay(tradeNo string, actualPaymentMethod string, callerIp string) (
 		}
 		if actualPaymentMethod != "" && topUp.PaymentMethod != actualPaymentMethod {
 			topUp.PaymentMethod = actualPaymentMethod
+		}
+		if providerPaymentID != "" {
+			topUp.ProviderPaymentId = providerPaymentID
+			topUp.PaidAmount = topUp.Money
 		}
 		var quotaErr error
 		quotaToAdd, quotaErr = common.WalletQuotaFromDecimalStrict(
@@ -378,17 +399,16 @@ func RechargeEpay(tradeNo string, actualPaymentMethod string, callerIp string) (
 	})
 	if err != nil {
 		if !errors.Is(err, ErrTopUpNotFound) && !errors.Is(err, ErrPaymentMethodMismatch) && !errors.Is(err, ErrTopUpStatusInvalid) {
-			common.SysError(common.LogText("epay topup failed: %s", err.Error()))
+			common.SysError(fmt.Sprintf("%s top-up settlement failed: %s", provider, err.Error()))
 		}
 		return false, err
 	}
 	if alreadyDone {
 		return true, nil
 	}
-	syncCreditUserQuotaCache(topUp.UserId, quotaToAdd, common.LogText("epay topup"))
+	syncCreditUserQuotaCache(topUp.UserId, quotaToAdd, provider+" topup")
 
-	common.SysLog(common.LogText("Epay top-up succeeded trade_no=%s user_id=%d quota_to_add=%d money=%.2f", topUp.TradeNo, topUp.UserId, quotaToAdd, topUp.Money))
-	RecordTopupLog(topUp.UserId, withTopUpBonus(common.NewMessage("Online top-up succeeded, amount added: {{quota}}, payment amount: {{amount}}", map[string]any{"quota": logger.FormatQuota(quotaToAdd), "amount": fmt.Sprintf("%f", topUp.Money)}), bonusPercent), callerIp, topUp.PaymentMethod, PaymentProviderEpay)
+	RecordTopupLog(topUp.UserId, withTopUpBonus(common.NewMessage("Online top-up succeeded, amount added: {{quota}}, payment amount: {{amount}}", map[string]any{"quota": logger.FormatQuota(quotaToAdd), "amount": fmt.Sprintf("%f", topUp.Money)}), bonusPercent), callerIP, topUp.PaymentMethod, provider)
 	return false, nil
 }
 

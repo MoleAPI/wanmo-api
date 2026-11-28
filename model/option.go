@@ -103,6 +103,10 @@ func InitOptionMap() {
 	common.OptionMap["CustomCallbackAddress"] = ""
 	common.OptionMap["EpayId"] = ""
 	common.OptionMap["EpayKey"] = ""
+	common.OptionMap["LantuEnabled"] = strconv.FormatBool(setting.LantuEnabled)
+	common.OptionMap["LantuMchId"] = setting.LantuMchID
+	common.OptionMap["LantuSecretKey"] = setting.LantuSecretKey
+	common.OptionMap["LantuMinTopUp"] = strconv.Itoa(setting.LantuMinTopUp)
 	common.OptionMap["Price"] = strconv.FormatFloat(operation_setting.Price, 'f', -1, 64)
 	common.OptionMap["USDExchangeRate"] = strconv.FormatFloat(operation_setting.USDExchangeRate, 'f', -1, 64)
 	common.OptionMap["MinTopUp"] = strconv.Itoa(operation_setting.MinTopUp)
@@ -721,6 +725,16 @@ func updateOptionMap(key string, value string) (err error) {
 		operation_setting.EpayId = value
 	case "EpayKey":
 		operation_setting.EpayKey = value
+	case "LantuEnabled":
+		setting.LantuEnabled = value == "true"
+	case "LantuMchId":
+		setting.LantuMchID = value
+	case "LantuSecretKey":
+		setting.LantuSecretKey = value
+	case "LantuMinTopUp":
+		if minimum, err := strconv.Atoi(value); err == nil && minimum > 0 {
+			setting.LantuMinTopUp = minimum
+		}
 	case "Price":
 		operation_setting.Price, _ = strconv.ParseFloat(value, 64)
 	case "USDExchangeRate":

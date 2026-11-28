@@ -55,6 +55,12 @@ type Adaptor struct {
 }
 
 func (a *Adaptor) ConvertGeminiRequest(c *gin.Context, info *relaycommon.RelayInfo, request *dto.GeminiChatRequest) (any, error) {
+	if a.RequestMode == RequestModeClaude || a.RequestMode == RequestModeOpenSource {
+		return a.convertTextRequest(c, info, request)
+	}
+	if strings.HasPrefix(info.UpstreamModelName, "imagen") {
+		return nil, unsupportedEndpoint("Vertex AI generateContent endpoints require a Gemini model")
+	}
 	// Vertex AI's generateContent schema does not expose the Gemini API's
 	// function-call identity fields. Strip both sides at this provider boundary.
 	if model_setting.GetGeminiSettings().RemoveFunctionResponseIdEnabled {
@@ -94,6 +100,9 @@ func removeFunctionCallIDs(request *dto.GeminiChatRequest) {
 }
 
 func (a *Adaptor) ConvertClaudeRequest(c *gin.Context, info *relaycommon.RelayInfo, request *dto.ClaudeRequest) (any, error) {
+	if a.RequestMode != RequestModeClaude {
+		return a.convertTextRequest(c, info, request)
+	}
 	claudeAdaptor := claude.Adaptor{}
 	if _, err := claudeAdaptor.ConvertClaudeRequest(c, info, request); err != nil {
 		return nil, err
@@ -108,11 +117,13 @@ func (a *Adaptor) ConvertClaudeRequest(c *gin.Context, info *relaycommon.RelayIn
 }
 
 func (a *Adaptor) ConvertAudioRequest(c *gin.Context, info *relaycommon.RelayInfo, request dto.AudioRequest) (io.Reader, error) {
-	//TODO implement me
-	return nil, errors.New("not implemented")
+	return nil, unsupportedEndpoint("Vertex AI does not support OpenAI audio endpoints")
 }
 
 func (a *Adaptor) ConvertImageRequest(c *gin.Context, info *relaycommon.RelayInfo, request dto.ImageRequest) (any, error) {
+	if !strings.HasPrefix(info.UpstreamModelName, "imagen") {
+		return nil, unsupportedEndpoint("Vertex AI image endpoints require an Imagen model; use generateContent for Gemini image models")
+	}
 	geminiAdaptor := gemini.Adaptor{}
 	return geminiAdaptor.ConvertImageRequest(c, info, request)
 }
@@ -186,6 +197,11 @@ func (a *Adaptor) getRequestUrl(info *relaycommon.RelayInfo, modelName, suffix s
 }
 
 func (a *Adaptor) GetRequestURL(info *relaycommon.RelayInfo) (string, error) {
+	path, _, _ := strings.Cut(info.RequestURLPath, "?")
+	if strings.HasSuffix(path, ":embedContent") || strings.HasSuffix(path, ":batchEmbedContents") {
+		// Vertex embeddings use predict with a different request schema.
+		return "", unsupportedEndpoint("Vertex AI embeddings are not implemented")
+	}
 	suffix := ""
 	if a.RequestMode == RequestModeGemini {
 		if info.IsStream {
@@ -291,51 +307,64 @@ func (a *Adaptor) ConvertOpenAIRequest(c *gin.Context, info *relaycommon.RelayIn
 		c.Set("request_model", request.Model)
 		return a.ConvertImageRequest(c, info, imgReq)
 	}
-	if a.RequestMode == RequestModeClaude {
-		result, err := service.ConvertRequest(c, info, types.RelayFormatClaude, request)
-		if err != nil {
-			return nil, err
-		}
-		claudeReq, ok := result.Value.(*dto.ClaudeRequest)
-		if !ok {
-			return nil, fmt.Errorf("expected Anthropic Messages request, got %T", result.Value)
-		}
-		vertexClaudeReq := copyRequest(claudeReq, anthropicVersion)
-		c.Set("request_model", claudeReq.Model)
-		info.UpstreamModelName = claudeReq.Model
-		return vertexClaudeReq, nil
-	} else if a.RequestMode == RequestModeGemini {
-		result, err := service.ConvertRequest(c, info, types.RelayFormatGemini, request)
-		if err != nil {
-			return nil, err
-		}
-		geminiRequest, ok := result.Value.(*dto.GeminiChatRequest)
-		if !ok {
-			return nil, fmt.Errorf("expected Gemini generateContent request, got %T", result.Value)
-		}
-		if model_setting.GetGeminiSettings().RemoveFunctionResponseIdEnabled {
-			removeFunctionCallIDs(geminiRequest)
-		}
-		c.Set("request_model", request.Model)
-		return geminiRequest, nil
-	} else if a.RequestMode == RequestModeOpenSource {
+	if a.RequestMode == RequestModeOpenSource {
 		return request, nil
 	}
-	return nil, errors.New("unsupported request mode")
+	c.Set("request_model", request.Model)
+	return a.convertTextRequest(c, info, request)
 }
 
 func (a *Adaptor) ConvertRerankRequest(c *gin.Context, relayMode int, request dto.RerankRequest) (any, error) {
-	return nil, nil
+	return nil, unsupportedEndpoint("Vertex AI reranking is not implemented")
 }
 
 func (a *Adaptor) ConvertEmbeddingRequest(c *gin.Context, info *relaycommon.RelayInfo, request dto.EmbeddingRequest) (any, error) {
-	//TODO implement me
-	return nil, errors.New("not implemented")
+	return nil, unsupportedEndpoint("Vertex AI embeddings are not implemented")
 }
 
 func (a *Adaptor) ConvertOpenAIResponsesRequest(c *gin.Context, info *relaycommon.RelayInfo, request dto.OpenAIResponsesRequest) (any, error) {
-	// TODO implement me
-	return nil, errors.New("not implemented")
+	return a.convertTextRequest(c, info, &request)
+}
+
+func (a *Adaptor) convertTextRequest(c *gin.Context, info *relaycommon.RelayInfo, request any) (any, error) {
+	var target types.RelayFormat
+	switch a.RequestMode {
+	case RequestModeGemini:
+		if strings.HasPrefix(info.UpstreamModelName, "imagen") {
+			return nil, unsupportedEndpoint("Vertex AI Imagen models require an image generation endpoint")
+		}
+		target = types.RelayFormatGemini
+	case RequestModeClaude:
+		target = types.RelayFormatClaude
+	case RequestModeOpenSource:
+		target = types.RelayFormatOpenAI
+	default:
+		return nil, errors.New("unsupported request mode")
+	}
+	result, err := service.ConvertRequest(c, info, target, request)
+	if err != nil {
+		return nil, err
+	}
+	if format, ok := relaycommon.GuessRelayFormatFromRequest(result.Value); !ok || format != target {
+		return nil, fmt.Errorf("expected %s request, got %T", target, result.Value)
+	}
+	switch converted := result.Value.(type) {
+	case *dto.ClaudeRequest:
+		info.UpstreamModelName = converted.Model
+		if c != nil {
+			c.Set("request_model", converted.Model)
+		}
+		return copyRequest(converted, anthropicVersion), nil
+	case *dto.GeminiChatRequest:
+		if model_setting.GetGeminiSettings().RemoveFunctionResponseIdEnabled {
+			removeFunctionCallIDs(converted)
+		}
+	}
+	return result.Value, nil
+}
+
+func unsupportedEndpoint(message string) *types.NewAPIError {
+	return types.NewErrorWithStatusCode(errors.New(message), types.ErrorCodeInvalidRequest, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
 }
 
 func (a *Adaptor) DoRequest(c *gin.Context, info *relaycommon.RelayInfo, requestBody io.Reader) (any, error) {
@@ -343,6 +372,10 @@ func (a *Adaptor) DoRequest(c *gin.Context, info *relaycommon.RelayInfo, request
 }
 
 func (a *Adaptor) DoResponse(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo) (usage any, err *types.NewAPIError) {
+	if a.RequestMode == RequestModeGemini && info.RelayMode == constant.RelayModeResponses {
+		geminiAdaptor := gemini.Adaptor{}
+		return geminiAdaptor.DoResponse(c, resp, info)
+	}
 	claudeAdaptor := claude.Adaptor{}
 	if info.IsStream {
 		switch a.RequestMode {
@@ -355,6 +388,9 @@ func (a *Adaptor) DoResponse(c *gin.Context, resp *http.Response, info *relaycom
 				return gemini.GeminiChatStreamHandler(c, info, resp)
 			}
 		case RequestModeOpenSource:
+			if info.RelayMode == constant.RelayModeResponses {
+				return openai.OaiChatToResponsesStreamHandler(c, info, resp)
+			}
 			return openai.OaiStreamHandler(c, info, resp)
 		}
 	} else {
@@ -371,6 +407,9 @@ func (a *Adaptor) DoResponse(c *gin.Context, resp *http.Response, info *relaycom
 				return gemini.GeminiChatHandler(c, info, resp)
 			}
 		case RequestModeOpenSource:
+			if info.RelayMode == constant.RelayModeResponses {
+				return openai.OaiChatToResponsesHandler(c, info, resp)
+			}
 			return openai.OpenaiHandler(c, info, resp)
 		}
 	}

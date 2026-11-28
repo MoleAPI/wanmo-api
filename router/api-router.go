@@ -5,6 +5,7 @@ import (
 	"github.com/QuantumNous/new-api/controller"
 	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/middleware"
+	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service/authz"
 
 	// Import oauth package to register providers via init()
@@ -235,6 +236,12 @@ func SetApiRouter(router *gin.Engine, engine *fuego.Engine) {
 
 		selfTopUp := self.WithTag("TopUp")
 		dto.GetP(selfTopUp, "/topup/self", controller.GetUserTopUps, dto.PageParams())
+		selfTopUp.GinGet("/topup/:id/invoice", controller.GetTopUpInvoice, option.Path("id", "Top-up ID"),
+			option.Query("format", "Receipt format (html, json or pdf)"), option.Query("download", "Set to 1 to download the PDF"))
+		invoiceWrites := dto.NewRouter(engine, selfGroup.Group("", middleware.SessionOnly(),
+			middleware.SessionCookieOriginGuard(), middleware.CriticalRateLimit()), "TopUp", secDashboard())
+		invoiceWrites.GinPut("/topup/:id/invoice", controller.UpdateTopUpInvoice, option.Path("id", "Top-up ID"),
+			dto.GinBody[model.TopUpInvoiceDetails]())
 		dto.PostB(selfTopUp, "/amount", controller.RequestAmount)
 		dto.PostB(selfTopUp, "/stripe/amount", controller.RequestStripeAmount)
 		dto.PostB(selfTopUp, "/lantu/amount", controller.RequestLanTuAmount)

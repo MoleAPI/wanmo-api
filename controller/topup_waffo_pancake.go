@@ -501,6 +501,11 @@ func WaffoPancakeWebhook(c *gin.Context) {
 			c.String(http.StatusInternalServerError, "retry")
 			return
 		}
+		if err := model.RecordWaffoPancakeInvoiceURL(tradeNo, event.Data.InvoiceURL, true); err != nil {
+			logger.LogError(c.Request.Context(), fmt.Sprintf("Waffo Pancake could not save subscription invoice trade_no=%s", tradeNo))
+			c.String(http.StatusInternalServerError, "retry")
+			return
+		}
 		logger.LogInfo(c.Request.Context(), fmt.Sprintf("Waffo Pancake subscription completed trade_no=%s event_id=%s order_id=%s client_ip=%s", tradeNo, event.ID, event.Data.OrderID, c.ClientIP()))
 		c.String(http.StatusOK, "OK")
 		return
@@ -524,6 +529,11 @@ func WaffoPancakeWebhook(c *gin.Context) {
 
 	if err := model.RechargeWaffoPancake(tradeNo); err != nil {
 		logger.LogError(c.Request.Context(), fmt.Sprintf("Waffo Pancake top-up processing failed trade_no=%s event_id=%s order_id=%s client_ip=%s error=%q", tradeNo, event.ID, event.Data.OrderID, c.ClientIP(), err.Error()))
+		c.String(http.StatusInternalServerError, "retry")
+		return
+	}
+	if err := model.RecordWaffoPancakeInvoiceURL(tradeNo, event.Data.InvoiceURL, false); err != nil {
+		logger.LogError(c.Request.Context(), fmt.Sprintf("Waffo Pancake could not save top-up invoice trade_no=%s", tradeNo))
 		c.String(http.StatusInternalServerError, "retry")
 		return
 	}

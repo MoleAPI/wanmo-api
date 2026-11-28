@@ -564,12 +564,6 @@ func videoFetchByIDRespBodyBuilder(c *gin.Context) (respBody []byte, taskResp *d
 
 	// OpenAI Video API 格式: 走各 adaptor 的 ConvertToOpenAIVideo
 	if isOpenAIVideoAPI {
-		if originTask.Status == model.TaskStatusFailure {
-			video := originTask.ToOpenAIVideo()
-			video.Error = &dto.OpenAIVideoError{Code: "task_failed", Message: service.PublicTaskFailureMessage(originTask.FailReason)}
-			respBody, _ = common.Marshal(video)
-			return
-		}
 		adaptor := GetTaskAdaptor(originTask.Platform)
 		if adaptor == nil {
 			taskResp = service.TaskErrorWrapperLocal(fmt.Errorf("invalid channel id: %d", originTask.ChannelId), "invalid_channel_id", http.StatusBadRequest)

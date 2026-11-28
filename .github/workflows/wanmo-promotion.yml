@@ -1,0 +1,17 @@
+name: Production source
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, reopened, synchronize, edited, ready_for_review]
+permissions: {}
+jobs:
+  promotion:
+    name: Verify promotion source
+    runs-on: ubuntu-latest
+    env:
+      SOURCE_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+      SOURCE_BRANCH: ${{ github.head_ref }}
+      TARGET_REPO: ${{ github.repository }}
+    steps:
+      - name: Require this repository's dev branch
+        run: test "$SOURCE_REPO" = "$TARGET_REPO" && test "$SOURCE_BRANCH" = dev

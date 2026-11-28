@@ -187,3 +187,5 @@ Rules:
 - After reading, follow every rule in `AGENTS.md` for the rest of the work.
 - If the task touches `web/`, also Read `web/AGENTS.md` before editing frontend files.
 - If the task touches billing as defined under **Billing rules (mandatory read gate)** in `AGENTS.md`, also Read `.agents/rules/billing.md` in full before planning or editing. Tasks outside that definition may skip it.
+
+For Wanmo branches, upstream sync, testing or production promotion, read [.agents/skills/wanmo-release/SKILL.md](.agents/skills/wanmo-release/SKILL.md).

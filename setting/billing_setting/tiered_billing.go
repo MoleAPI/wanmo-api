@@ -205,6 +205,43 @@ func SmokeTestExpr(exprStr string) error {
 	return smokeTestExpr(exprStr)
 }
 
+// smokeTokenVectors are the token counts every chat billing expression is
+// evaluated at before it is saved.
+var smokeTokenVectors = []billingexpr.TokenParams{
+	{P: 0, C: 0, Len: 0},
+	{P: 1000, C: 1000, Len: 1000},
+	{P: 100000, C: 100000, Len: 100000},
+	{P: 1000000, C: 1000000, Len: 1000000},
+	{P: 300, C: 100, Len: 1000, CR: 100, Img: 400, ImgCR: 200},
+	{P: 800, C: 50, Len: 1000, AI: 200, AO: 50},
+	{Len: math.MaxInt32, ImgCR: math.MaxInt32},
+}
+
+// ExprChargesNothing reports whether a chat billing expression prices every
+// smoke vector and request at zero, as the expression of a ":free" model
+// must. An expression reading task usage facts cannot be checked without
+// its plugin schema and reports false.
+func ExprChargesNothing(exprStr string) (bool, error) {
+	if _, err := billingexpr.CompileFromCache(exprStr); err != nil {
+		return false, err
+	}
+	if len(billingexpr.UsedUsageKeys(exprStr)) > 0 {
+		return false, nil
+	}
+	for _, v := range smokeTokenVectors {
+		for _, request := range billingExprSmokeRequests() {
+			result, _, err := billingexpr.RunExprWithRequest(exprStr, v, request)
+			if err != nil {
+				return false, err
+			}
+			if result != 0 {
+				return false, nil
+			}
+		}
+	}
+	return true, nil
+}
+
 func smokeTestExpr(exprStr string) error {
 	if _, err := billingexpr.CompileFromCache(exprStr); err != nil {
 		return err
@@ -219,17 +256,7 @@ func smokeTestExpr(exprStr string) error {
 		return fmt.Errorf("expression references usage keys %v but the model has no task plugin usage schema", sortedKeys)
 	}
 
-	vectors := []billingexpr.TokenParams{
-		{P: 0, C: 0, Len: 0},
-		{P: 1000, C: 1000, Len: 1000},
-		{P: 100000, C: 100000, Len: 100000},
-		{P: 1000000, C: 1000000, Len: 1000000},
-		{P: 300, C: 100, Len: 1000, CR: 100, Img: 400, ImgCR: 200},
-		{P: 800, C: 50, Len: 1000, AI: 200, AO: 50},
-		{Len: math.MaxInt32, ImgCR: math.MaxInt32},
-	}
-
-	for _, v := range vectors {
+	for _, v := range smokeTokenVectors {
 		for _, request := range billingExprSmokeRequests() {
 			result, _, err := billingexpr.RunExprWithRequest(exprStr, v, request)
 			if err != nil {

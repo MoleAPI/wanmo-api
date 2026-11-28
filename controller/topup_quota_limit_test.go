@@ -163,24 +163,15 @@ func TestValidateCreditedQuotaRejectsOverflow(t *testing.T) {
 	require.EqualError(t, err, "top-up quota exceeds the representable range")
 }
 
-func TestStripeCreditedQuotaIncludesGroupRatio(t *testing.T) {
-	oldQuotaPerUnit := common.QuotaPerUnit
-	oldTopupGroupRatio := common.TopupGroupRatio2JSONString()
-	common.QuotaPerUnit = 500000
-	require.NoError(t, common.UpdateTopupGroupRatioByJSONString(`{"vip":2}`))
+func TestStripeQuoteAppliesGroupRatioToPaymentAmount(t *testing.T) {
+	oldRatios := common.TopupGroupRatio2JSONString()
 	t.Cleanup(func() {
-		common.QuotaPerUnit = oldQuotaPerUnit
-		require.NoError(t, common.UpdateTopupGroupRatioByJSONString(oldTopupGroupRatio))
+		require.NoError(t, common.UpdateTopupGroupRatioByJSONString(oldRatios))
 	})
-
-	// The group ratio multiplies the credited quota, so the ceiling is reached
-	// at half the amount a ratio-1 group could buy.
-	maxVipAmount := maxSettleableTopUpAmount() / 2
-	_, err := validateCreditedQuota(getStripeCreditedQuota(maxVipAmount, "vip"))
+	require.NoError(t, common.UpdateTopupGroupRatioByJSONString(`{"vip":2}`))
+	standard, err := stripeTopUpSubtotal(10, 10, "standard", "usd")
 	require.NoError(t, err)
-	_, err = validateCreditedQuota(getStripeCreditedQuota(maxVipAmount+1, "vip"))
-	require.Error(t, err)
-
-	require.NoError(t, common.UpdateTopupGroupRatioByJSONString(`{"free":0}`))
-	assert.True(t, decimal.NewFromInt(500000).Equal(getStripeCreditedQuota(1, "free")))
+	vip, err := stripeTopUpSubtotal(10, 10, "vip", "usd")
+	require.NoError(t, err)
+	assert.Equal(t, 2*standard, vip)
 }

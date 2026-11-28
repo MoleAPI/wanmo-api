@@ -381,9 +381,14 @@ func ResetRecoveryProbePasses(channelId int) {
 // first hit so the count self-expires, and returns the new value. Falls back to an
 // in-process fixed window when Redis is unavailable.
 func bumpWindowCounter(key string, fallback *sync.Map, id any) int {
+	return bumpWindowCounterFor(key, fallback, id, emptyResponseCounterTTL)
+}
+
+// bumpWindowCounterFor is bumpWindowCounter over a window of ttl.
+func bumpWindowCounterFor(key string, fallback *sync.Map, id any, ttl time.Duration) int {
 	if common.RedisEnabled {
 		ctx := context.Background()
-		n, err := common.RedisIncrExpire(ctx, key, emptyResponseCounterTTL)
+		n, err := common.RedisIncrExpire(ctx, key, ttl)
 		if err == nil {
 			return int(n)
 		}
@@ -393,7 +398,7 @@ func bumpWindowCounter(key string, fallback *sync.Map, id any) int {
 	next := emptyResponseWindow{count: 1, start: now}
 	if v, ok := fallback.Load(id); ok {
 		prev := v.(emptyResponseWindow)
-		if now.Sub(prev.start) < emptyResponseCounterTTL {
+		if now.Sub(prev.start) < ttl {
 			next = emptyResponseWindow{count: prev.count + 1, start: prev.start}
 		}
 	}
@@ -404,6 +409,11 @@ func bumpWindowCounter(key string, fallback *sync.Map, id any) int {
 // readWindowCounter returns the current value of a fixed-window counter without
 // mutating it (Redis GET, or the live in-process window).
 func readWindowCounter(key string, fallback *sync.Map, id any) int {
+	return readWindowCounterFor(key, fallback, id, emptyResponseCounterTTL)
+}
+
+// readWindowCounterFor is readWindowCounter over a window of ttl.
+func readWindowCounterFor(key string, fallback *sync.Map, id any, ttl time.Duration) int {
 	if common.RedisEnabled {
 		ctx := context.Background()
 		n, err := common.RDB.Get(ctx, key).Int()
@@ -414,7 +424,7 @@ func readWindowCounter(key string, fallback *sync.Map, id any) int {
 	}
 	if v, ok := fallback.Load(id); ok {
 		w := v.(emptyResponseWindow)
-		if time.Since(w.start) < emptyResponseCounterTTL {
+		if time.Since(w.start) < ttl {
 			return w.count
 		}
 	}

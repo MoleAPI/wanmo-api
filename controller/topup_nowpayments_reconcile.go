@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -58,7 +59,7 @@ func runNowPaymentsReconcileOnce() {
 		return
 	}
 	defer nowPaymentsReconcileRunning.Store(false)
-	if !setting.NowPaymentsEnabled || setting.NowPaymentsApiKey == "" {
+	if setting.NowPaymentsApiKey == "" {
 		return
 	}
 	ctx := context.Background()
@@ -89,25 +90,12 @@ func runNowPaymentsReconcileOnce() {
 			logger.LogWarn(ctx, fmt.Sprintf("NowPayments reconcile lookup failed trade_no=%s payment_id=%s error=%q", order.tradeNo, order.paymentId, err.Error()))
 			continue
 		}
-		if event.OrderId == "" {
-			event.OrderId = order.tradeNo
-		}
 		if event.OrderId != order.tradeNo {
-			logger.LogWarn(ctx, fmt.Sprintf("NowPayments reconcile payment belongs to another order trade_no=%s payment_id=%s returned_order_id=%s", order.tradeNo, order.paymentId, event.OrderId))
+			logger.LogWarn(ctx, fmt.Sprintf("NowPayments reconcile payment belongs to another order trade_no=%s payment_id=%s", order.tradeNo, order.paymentId))
 			continue
 		}
-		switch event.PaymentStatus {
-		case "finished", "partially_paid", "failed", "expired", "refunded":
-			settleNowPaymentsEvent(ctx, event, "source=reconcile")
+		if status := settleNowPaymentsEvent(ctx, event, "source=reconcile"); status == http.StatusOK && event.PaymentStatus == "finished" {
 			settled++
-		default:
-			// Still in flight or never paid: the IPN or the next tick decides.
-			// Keep the paid figure current so a stalled order stays telling.
-			if event.ActuallyPaid > 0 {
-				if err := model.SetTopUpPaidAmount(order.tradeNo, event.ActuallyPaid); err != nil {
-					logger.LogError(ctx, fmt.Sprintf("NowPayments reconcile failed to record paid amount trade_no=%s actually_paid=%v error=%q", order.tradeNo, event.ActuallyPaid, err.Error()))
-				}
-			}
 		}
 	}
 	if settled > 0 {

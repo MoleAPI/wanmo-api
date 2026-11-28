@@ -27,15 +27,18 @@ import { Button } from '@/components/ui/button'
 import { useStatus } from '@/hooks/use-status'
 import dayjs from '@/lib/dayjs'
 import { handleServerError } from '@/lib/handle-server-error'
+import { ROLE } from '@/lib/roles'
+import { useAuthStore } from '@/stores/auth-store'
 
 import { exportLogs } from '../../api'
+import { LOG_TYPE_FILTERS } from '../../constants'
 import {
   downloadCsv,
   getLogCsvHeader,
   getLogCsvRow,
   toCsvLine,
 } from '../../lib/export'
-import { buildApiParams, getDefaultTimeRange } from '../../lib/utils'
+import { buildApiParams } from '../../lib/utils'
 import { CompactDateTimeRangePicker } from '../compact-date-time-range-picker'
 import { useLogsViewScope } from '../usage-logs-provider'
 
@@ -48,45 +51,65 @@ const DEFAULT_MAX_RANGE_DAYS = 365
  * downloads the logs of the current view with the page's other filters as a
  * CSV file. Administrators in the all-users view export every user's logs.
  */
-export function ExportLogsDialog() {
+export function LogExportDialog() {
   const { t } = useTranslation()
   const searchParams = route.useSearch()
-  const { canManageScope, isAdminView } = useLogsViewScope()
+  const { isAdminView } = useLogsViewScope()
+  const role = useAuthStore((state) => state.auth.user?.role ?? ROLE.GUEST)
+  const {
+    p: _page,
+    page_size: _pageSize,
+    ...applied
+  } = buildApiParams({
+    page: 1,
+    pageSize: 1,
+    searchParams,
+    isAdmin: isAdminView,
+  })
   const { status } = useStatus()
   const [open, setOpen] = useState(false)
   const [range, setRange] = useState<{ start?: Date; end?: Date }>({})
   const [exportedCount, setExportedCount] = useState<number | null>(null)
   const abortRef = useRef<AbortController | null>(null)
 
-  if (!canManageScope && status?.log_export_enabled === false) return null
+  if (
+    !isAdminView &&
+    role < ROLE.ADMIN &&
+    status?.log_export_enabled === false
+  ) {
+    return null
+  }
 
   const maxDays = status?.log_max_range_days || DEFAULT_MAX_RANGE_DAYS
   const startMs = range.start?.getTime()
   const endMs = range.end?.getTime()
   let rangeError: string | null = null
-  if (startMs !== undefined && endMs !== undefined) {
-    if (endMs < startMs) {
+  if (startMs !== undefined) {
+    if (endMs !== undefined && endMs < startMs) {
       rangeError = t('End time must be after start time')
-    } else if (Math.min(endMs, Date.now()) - startMs > maxDays * DAY_MS) {
+    } else if (
+      Math.min(endMs ?? Date.now(), Date.now()) - startMs >
+      maxDays * DAY_MS
+    ) {
       rangeError = t('The time range cannot exceed {{days}} days', {
         days: maxDays,
       })
     }
   }
   const exporting = exportedCount !== null
-  const canExport =
-    startMs !== undefined && endMs !== undefined && !rangeError && !exporting
+  const canExport = !rangeError && !exporting
 
   const handleOpenChange = (nextOpen: boolean) => {
     if (nextOpen) {
-      const defaults = getDefaultTimeRange()
       setRange({
-        start: searchParams.startTime
-          ? new Date(searchParams.startTime)
-          : defaults.start,
-        end: searchParams.endTime
-          ? new Date(searchParams.endTime)
-          : defaults.end,
+        start:
+          applied.start_timestamp === undefined
+            ? undefined
+            : new Date(applied.start_timestamp * 1000),
+        end:
+          applied.end_timestamp === undefined
+            ? undefined
+            : new Date(applied.end_timestamp * 1000),
       })
     } else {
       abortRef.current?.abort()
@@ -95,7 +118,7 @@ export function ExportLogsDialog() {
   }
 
   const handleExport = async () => {
-    if (!range.start || !range.end) return
+    if (!canExport || abortRef.current) return
     const controller = new AbortController()
     abortRef.current = controller
     const lines = [toCsvLine(getLogCsvHeader(isAdminView, t))]
@@ -103,16 +126,11 @@ export function ExportLogsDialog() {
     try {
       const count = await exportLogs(
         {
-          ...buildApiParams({
-            page: 1,
-            pageSize: 1,
-            searchParams,
-            isAdmin: isAdminView,
-          }),
-          p: undefined,
-          page_size: undefined,
-          start_timestamp: Math.floor(range.start.getTime() / 1000),
-          end_timestamp: Math.floor(range.end.getTime() / 1000),
+          ...applied,
+          start_timestamp:
+            startMs === undefined ? undefined : Math.floor(startMs / 1000),
+          end_timestamp:
+            endMs === undefined ? undefined : Math.floor(endMs / 1000),
         },
         isAdminView,
         {
@@ -123,14 +141,14 @@ export function ExportLogsDialog() {
           },
         }
       )
-      downloadCsv(
-        `usage-logs-${dayjs(range.start).format('YYYYMMDD')}-${dayjs(range.end).format('YYYYMMDD')}.csv`,
-        lines
-      )
+      if (controller.signal.aborted) return
+      downloadCsv(`usage-logs-${dayjs().format('YYYYMMDD-HHmmss')}.csv`, lines)
       toast.success(t('Exported {{count}} logs', { count }))
       setOpen(false)
     } catch (error) {
-      handleServerError(error, t('Failed to export logs'))
+      if (!controller.signal.aborted) {
+        handleServerError(error, t('Failed to export logs'))
+      }
     } finally {
       abortRef.current = null
       setExportedCount(null)
@@ -174,6 +192,34 @@ export function ExportLogsDialog() {
       }
     >
       <div className='space-y-2'>
+        <dl className='grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-sm'>
+          {[
+            [
+              t('Type'),
+              t(
+                LOG_TYPE_FILTERS.find(
+                  (type) => Number(type.value) === applied.type
+                )?.label ?? 'All Types'
+              ),
+            ],
+            [t('Model'), applied.model_name],
+            [t('Token'), applied.token_name],
+            [t('Group'), applied.group],
+            [t('Subscription Plan'), applied.subscription_plan],
+            [t('Request ID'), applied.request_id],
+            [t('Upstream Request ID'), applied.upstream_request_id],
+            [t('User'), applied.username],
+            [t('Discord ID'), applied.discord_id],
+            [t('Channel'), applied.channel],
+          ]
+            .filter(([, value]) => Boolean(value))
+            .map(([label, value]) => (
+              <div key={label} className='contents'>
+                <dt className='text-muted-foreground'>{label}</dt>
+                <dd className='min-w-0 wrap-anywhere'>{value}</dd>
+              </div>
+            ))}
+        </dl>
         <CompactDateTimeRangePicker
           start={range.start}
           end={range.end}

@@ -88,7 +88,7 @@ func GetOptions(c fuego.ContextNoBody) (*dto.Response[[]*model.Option], error) {
 	optionValues := make(map[string]string)
 	common.OptionMapRWMutex.Lock()
 	for k, v := range common.OptionMap {
-		if k == "theme.frontend" || k == "billing_setting.billing_mode" || k == "billing_setting.billing_expr" || k == "ResendKeyConfigured" {
+		if k == "theme.frontend" || k == "billing_setting.billing_mode" || k == "billing_setting.billing_expr" || k == "ResendKeyConfigured" || k == "GentleMailKeyConfigured" {
 			continue
 		}
 		value := common.Interface2String(v)
@@ -114,6 +114,8 @@ func GetOptions(c fuego.ContextNoBody) (*dto.Response[[]*model.Option], error) {
 	}
 	options = append(options, &model.Option{
 		Key: "ResendKeyConfigured", Value: strconv.FormatBool(strings.TrimSpace(common.OptionMap["ResendApiKey"]) != ""),
+	}, &model.Option{
+		Key: "GentleMailKeyConfigured", Value: strconv.FormatBool(strings.TrimSpace(common.OptionMap["GentleMailApiKey"]) != ""),
 	})
 	common.OptionMapRWMutex.Unlock()
 	// Display the same effective expressions used by pricing and settlement,
@@ -297,6 +299,11 @@ func UpdateOption(c fuego.ContextWithBody[dto.OptionUpdateRequest]) (dto.Message
 		}
 	case "GroupRatio":
 		err = ratio_setting.CheckGroupRatio(option.Value.(string))
+		if err != nil {
+			return dto.FailMsg(err.Error())
+		}
+	case ratio_setting.GroupTierOptionKey:
+		err = ratio_setting.CheckGroupTiers(option.Value.(string), option.ExpectedVersion)
 		if err != nil {
 			return dto.FailMsg(err.Error())
 		}

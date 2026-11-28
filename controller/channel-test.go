@@ -1237,6 +1237,12 @@ type channelTestSummary struct {
 	Failed    int `json:"failed"`
 	Disabled  int `json:"disabled"`
 	Enabled   int `json:"enabled"`
+	// Paused models of the cycle's model health run: probed, recovered,
+	// skipped as passive (no cheap probe), and settled after probation.
+	ModelTested    int `json:"model_tested,omitempty"`
+	ModelRecovered int `json:"model_recovered,omitempty"`
+	ModelPassive   int `json:"model_passive,omitempty"`
+	ModelSettled   int `json:"model_settled,omitempty"`
 }
 
 // channelProbeTimeout bounds a single probe. Reasoning models and congested
@@ -1531,12 +1537,26 @@ func runChannelTestTask(ctx context.Context, mode string, notify, manual bool, r
 	concurrency := channelTestConcurrency(operation_setting.GetMonitorSetting().ChannelTestConcurrency)
 	cycleStart := time.Now()
 	summary := performChannelTests(ctx, selected, testUserID, allowDisable, concurrency, report)
+	// Paused models come back through their own probes, after the channels:
+	// reloaded, so a channel the cycle just changed is judged as it is now.
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if common.IsMasterNode && ctx.Err() == nil && modelHealthChecksDue(service.ModelBreakerNow()) {
+		if fresh, err := model.GetAllChannels(0, 0, true, false); err != nil {
+			common.SysError("model health: failed to load channels: " + err.Error())
+		} else {
+			modelSummary := runModelAutoHealthChecks(ctx, fresh, testUserID)
+			summary.ModelTested, summary.ModelRecovered = modelSummary.ModelTested, modelSummary.ModelRecovered
+			summary.ModelPassive, summary.ModelSettled = modelSummary.ModelPassive, modelSummary.ModelSettled
+		}
+	}
 	// Always-on run summary so recovery throughput is visible without DEBUG. The
 	// duration is what tells us the cycle still fits inside the scheduling tick.
 	common.SysLog(fmt.Sprintf(
-		"channel test: tested=%d succeeded=%d enabled=%d disabled=%d selected=%d concurrency=%d took=%.1fs",
+		"channel test: tested=%d succeeded=%d enabled=%d disabled=%d selected=%d concurrency=%d models tested=%d recovered=%d passive=%d took=%.1fs",
 		summary.Tested, summary.Succeeded, summary.Enabled, summary.Disabled,
-		len(selected), concurrency, time.Since(cycleStart).Seconds()))
+		len(selected), concurrency, summary.ModelTested, summary.ModelRecovered, summary.ModelPassive, time.Since(cycleStart).Seconds()))
 	if notify && (ctx == nil || ctx.Err() == nil) {
 		service.NotifyChannelWatchers(relaydto.NotifyTypeChannelTest, func(lang string) (string, string) {
 			return i18n.Translate(lang, i18n.MsgChannelTestCompletedSubject), i18n.Translate(lang, i18n.MsgChannelTestCompletedContent)

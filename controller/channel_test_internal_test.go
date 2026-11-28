@@ -6,16 +6,22 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
+	"github.com/QuantumNous/new-api/pkg/channelprobe"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relaydto "github.com/QuantumNous/new-api/relaykit/dto"
+	relaytypes "github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/types"
@@ -23,6 +29,7 @@ import (
 	"github.com/go-fuego/fuego"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
 func TestGetChannelDefaultBaseURLsUsesBuiltInDefaults(t *testing.T) {
@@ -558,4 +565,390 @@ func TestTestAllChannelsRejectsExistingActiveTask(t *testing.T) {
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "already running or pending")
 	require.NotEmpty(t, existing.TaskID)
+}
+
+// modelHealthFixture serves the model health routes over the IMS test
+// database, on the master node, with a fake clock and the model probe behind
+// an httptest upstream that counts the requests per model.
+type modelHealthFixture struct {
+	db       *gorm.DB
+	engine   *gin.Engine
+	now      int64
+	hits     sync.Map // model -> *atomic.Int32
+	failures sync.Map // model -> bool: the upstream fails this model
+}
+
+func (f *modelHealthFixture) hitCount(modelName string) int32 {
+	value, ok := f.hits.Load(modelName)
+	if !ok {
+		return 0
+	}
+	return value.(*atomic.Int32).Load()
+}
+
+func setupModelHealthTest(t *testing.T, breakerEnabled bool) *modelHealthFixture {
+	t.Helper()
+	database, engine, _ := setupIMSIntegrationTest(t, nil)
+	require.NoError(t, database.AutoMigrate(&model.ChannelDiagnostic{}))
+	require.NoError(t, database.Exec("DELETE FROM channel_diagnostics").Error)
+	suffix := filepath.Base(t.TempDir())
+	root := &model.User{Username: "model-health-root-" + suffix, AffCode: "mh-" + suffix, Role: common.RoleRootUser, Status: common.UserStatusEnabled}
+	require.NoError(t, database.Create(root).Error)
+	t.Cleanup(func() { require.NoError(t, database.Unscoped().Delete(root).Error) })
+	common.IsMasterNode = true
+	previousAutoDisable := common.AutomaticDisableChannelEnabled
+	common.AutomaticDisableChannelEnabled = true
+	monitor := operation_setting.GetMonitorSetting()
+	previousMonitor := *monitor
+	monitor.ModelBreakerEnabled = breakerEnabled
+	monitor.ChannelStatusNotifyEnabled = false
+	monitor.ModelReenableProbePasses = 2
+	monitor.ModelProbationSeconds = 900
+	monitor.ModelProbeBaseSeconds = 300
+	monitor.ModelProbeMaxSeconds = 21600
+	monitor.ModelProbeBudgetPerCycle = 20
+
+	fixture := &modelHealthFixture{db: database, engine: engine, now: 1_800_000_000}
+	restoreClock := service.SetModelBreakerClock(func() int64 { return fixture.now })
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		modelName := r.URL.Query().Get("model")
+		counter, _ := fixture.hits.LoadOrStore(modelName, &atomic.Int32{})
+		counter.(*atomic.Int32).Add(1)
+		if failing, _ := fixture.failures.Load(modelName); failing == true {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	previousProbe := testModelAvailability
+	testModelAvailability = func(ctx context.Context, channel *model.Channel, testUserID int, modelName string) testResult {
+		request, err := http.NewRequestWithContext(ctx, http.MethodPost, upstream.URL+"/v1/chat/completions?model="+modelName, nil)
+		if err != nil {
+			return testResult{localErr: err}
+		}
+		response, err := upstream.Client().Do(request)
+		if err != nil {
+			return testResult{localErr: err}
+		}
+		_ = response.Body.Close()
+		if response.StatusCode != http.StatusOK {
+			apiErr := relaytypes.WithOpenAIError(relaytypes.OpenAIError{Message: "upstream failed", Type: "upstream_error"}, response.StatusCode)
+			return testResult{localErr: apiErr, newAPIError: apiErr}
+		}
+		return testResult{}
+	}
+	t.Cleanup(func() {
+		testModelAvailability = previousProbe
+		upstream.Close()
+		restoreClock()
+		*monitor = previousMonitor
+		common.AutomaticDisableChannelEnabled = previousAutoDisable
+	})
+
+	engine.GET("/api/channel/:id/model-health", fuegoNoBody(GetChannelModelHealth))
+	engine.GET("/api/channel/health/summary", fuegoWithParams(GetChannelHealthSummary))
+	engine.POST("/api/channel/:id/model/retest", fuegoWithBody(RetestChannelModel))
+	engine.POST("/api/channel/:id/model/status", fuegoWithBody(SetChannelModelStatus))
+	return fixture
+}
+
+// modelHealthChannelSeq gives every channel of these tests its own id, so
+// the breaker's in-process windows and locks never carry over between cases.
+var modelHealthChannelSeq atomic.Int32
+
+func modelHealthChannel(t *testing.T, name string, models string, group string, tag string) *model.Channel {
+	t.Helper()
+	baseURL := "https://" + name + ".example"
+	ban := 1
+	channel := &model.Channel{Id: 80_000 + int(modelHealthChannelSeq.Add(1)), Name: name, Type: 1, Key: "sk-" + name, Status: common.ChannelStatusEnabled, Models: models, Group: group, BaseURL: &baseURL, AutoBan: &ban}
+	if tag != "" {
+		channel.Tag = &tag
+	}
+	require.NoError(t, channel.Insert())
+	return channel
+}
+
+func pauseModelAt(t *testing.T, channelID int, modelName string, at int64) channelprobe.ModelState {
+	t.Helper()
+	var paused channelprobe.ModelState
+	_, err := model.SaveProbeState(channelID, model.ProbeStateAutomatic, func(state *channelprobe.State) error {
+		paused = state.Pause(modelName, "confirmed", at, channelprobe.Failure{OccurredAt: at, StatusCode: http.StatusInternalServerError}, service.ModelProbePolicy())
+		return nil
+	})
+	require.NoError(t, err)
+	return paused
+}
+
+func storedModelState(t *testing.T, channelID int, modelName string) channelprobe.ModelState {
+	t.Helper()
+	channel, err := model.GetChannelById(channelID, true)
+	require.NoError(t, err)
+	return channelprobe.StateFromOtherInfo(channel.OtherInfo).Models[modelName]
+}
+
+func loadAllChannels(t *testing.T) []*model.Channel {
+	t.Helper()
+	channels, err := model.GetAllChannels(0, 0, true, false)
+	require.NoError(t, err)
+	return channels
+}
+
+func modelAbilityEnabled(t *testing.T, db *gorm.DB, channelID int, modelName string) bool {
+	t.Helper()
+	var ability model.Ability
+	require.NoError(t, db.Where("channel_id = ? AND model = ?", channelID, modelName).First(&ability).Error)
+	return ability.Enabled
+}
+
+// T3-14, T3-20 and R4: a paused model comes back after two passing probes
+// at its due times and enters probation, which then settles; a paid image
+// model is never probed (passive recovery) and a manually disabled model is
+// never picked.
+func TestModelAutoHealthChecksRecovery(t *testing.T) {
+	fixture := setupModelHealthTest(t, true)
+	text := modelHealthChannel(t, "text-lane", "model-a,model-b", "default", "")
+	image := modelHealthChannel(t, "image-lane", "gpt-image-1", "default", "")
+	manual := modelHealthChannel(t, "manual-lane", "model-x", "default", "")
+
+	paused := pauseModelAt(t, text.Id, "model-a", fixture.now)
+	// Paused long before, so both are due at every run below.
+	pauseModelAt(t, image.Id, "gpt-image-1", fixture.now-3600)
+	pauseModelAt(t, manual.Id, "model-x", fixture.now-3600)
+	_, err := model.SaveProbeState(manual.Id, model.ProbeStateManual, func(state *channelprobe.State) error {
+		state.ManualDisable("model-x", "vendor recall", 1, fixture.now)
+		return nil
+	})
+	require.NoError(t, err)
+	require.False(t, modelAbilityEnabled(t, fixture.db, text.Id, "model-a"))
+
+	// model-a is not due yet: nothing is probed.
+	summary := runModelAutoHealthChecks(context.Background(), loadAllChannels(t), 0)
+	assert.Equal(t, 0, summary.ModelTested)
+	assert.Equal(t, 1, summary.ModelPassive)
+
+	fixture.now = paused.NextProbeAt
+	summary = runModelAutoHealthChecks(context.Background(), loadAllChannels(t), 0)
+	assert.Equal(t, 1, summary.ModelTested)
+	assert.Equal(t, 1, summary.ModelPassive)
+	first := storedModelState(t, text.Id, "model-a")
+	assert.True(t, first.AutoPaused, "one pass is not enough")
+	assert.Equal(t, 1, first.PassStreak)
+	assert.Greater(t, first.NextProbeAt, fixture.now)
+
+	fixture.now = first.NextProbeAt
+	summary = runModelAutoHealthChecks(context.Background(), loadAllChannels(t), 0)
+	assert.Equal(t, 1, summary.ModelRecovered)
+	recovered := storedModelState(t, text.Id, "model-a")
+	assert.False(t, recovered.AutoPaused)
+	assert.Equal(t, channelprobe.StatusRecovering, recovered.Status)
+	assert.Equal(t, fixture.now+900, recovered.ProbationUntil)
+	assert.Equal(t, 1, recovered.Strikes, "strikes stay through probation")
+	assert.True(t, modelAbilityEnabled(t, fixture.db, text.Id, "model-a"))
+
+	fixture.now = recovered.ProbationUntil
+	summary = runModelAutoHealthChecks(context.Background(), loadAllChannels(t), 0)
+	assert.Equal(t, 1, summary.ModelSettled)
+	settled := storedModelState(t, text.Id, "model-a")
+	assert.Equal(t, channelprobe.StatusHealthy, settled.Status)
+	assert.Equal(t, 0, settled.Strikes)
+
+	assert.Equal(t, int32(2), fixture.hitCount("model-a"))
+	assert.Equal(t, int32(0), fixture.hitCount("gpt-image-1"), "a paid image model is never probed")
+	assert.Equal(t, int32(0), fixture.hitCount("model-x"), "a manually disabled model is never probed")
+	assert.True(t, storedModelState(t, image.Id, "gpt-image-1").AutoPaused)
+	assert.True(t, storedModelState(t, manual.Id, "model-x").ManualDisabled)
+
+	var audits int64
+	require.NoError(t, fixture.db.Model(&model.AuditLog{}).Where("action = ?", "channel.model_auto_recover").Count(&audits).Error)
+	assert.Equal(t, int64(1), audits)
+
+	response := serveIMSRequest(t, fixture.engine, http.MethodGet, fmt.Sprintf("/api/channel/%d/model-health", image.Id), nil)
+	require.Equal(t, true, response["success"], response)
+	models := response["data"].(map[string]any)["models"].([]any)
+	require.Len(t, models, 1)
+	item := models[0].(map[string]any)
+	assert.Equal(t, "passive_recovery", item["probe_mode"])
+	assert.Equal(t, true, item["auto_paused"])
+	assert.Equal(t, float64(1), item["strikes"])
+	for _, key := range []string{"pass_streak", "probation_until", "manual_disabled", "last_failure", "today", "days"} {
+		assert.Contains(t, item, key)
+	}
+	assert.Len(t, item["days"], 7)
+}
+
+// A probe result whose model changed while the probe ran is dropped: an
+// operator's manual disable in the meantime wins over a passing probe.
+func TestModelAutoHealthChecksDropStaleResults(t *testing.T) {
+	fixture := setupModelHealthTest(t, true)
+	channel := modelHealthChannel(t, "race-lane", "model-a,model-b", "default", "")
+	paused := pauseModelAt(t, channel.Id, "model-a", fixture.now)
+	fixture.now = paused.NextProbeAt
+	snapshot := loadAllChannels(t)
+
+	_, err := model.SaveProbeState(channel.Id, model.ProbeStateManual, func(state *channelprobe.State) error {
+		state.ManualDisable("model-a", "operator", 1, fixture.now)
+		return nil
+	})
+	require.NoError(t, err)
+	monitor := operation_setting.GetMonitorSetting()
+	monitor.ModelReenableProbePasses = 1
+	runModelAutoHealthChecks(context.Background(), snapshot, 0)
+
+	state := storedModelState(t, channel.Id, "model-a")
+	assert.True(t, state.ManualDisabled)
+	assert.Equal(t, channelprobe.StatusManualDisabled, state.Status)
+	assert.False(t, modelAbilityEnabled(t, fixture.db, channel.Id, "model-a"))
+}
+
+// The operator routes: manual_disable holds until manual_enable, clear_auto
+// drops a pause, a retest pass recovers a paused model but never a manually
+// disabled one, a retest failure pauses, and every change is audited.
+func TestChannelModelStatusRoutes(t *testing.T) {
+	fixture := setupModelHealthTest(t, true)
+	channel := modelHealthChannel(t, "ops-lane", "model-a,model-b", "default", "")
+	post := func(path string, body any) map[string]any {
+		return serveIMSRequest(t, fixture.engine, http.MethodPost, fmt.Sprintf("/api/channel/%d%s", channel.Id, path), body)
+	}
+
+	for _, tc := range []struct {
+		name string
+		body map[string]any
+	}{
+		{name: "unknown action", body: map[string]any{"model": "model-a", "action": "pause"}},
+		{name: "undeclared model", body: map[string]any{"model": "model-z", "action": "manual_disable"}},
+		{name: "reason too long", body: map[string]any{"model": "model-a", "action": "manual_disable", "reason": strings.Repeat("x", 201)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, false, post("/model/status", tc.body)["success"])
+		})
+	}
+
+	response := post("/model/status", map[string]any{"model": "model-a", "action": "manual_disable", "reason": "vendor recall"})
+	require.Equal(t, true, response["success"], response)
+	assert.False(t, modelAbilityEnabled(t, fixture.db, channel.Id, "model-a"))
+	assert.True(t, modelAbilityEnabled(t, fixture.db, channel.Id, "model-b"))
+
+	// A passing retest leaves the manual disable alone.
+	response = post("/model/retest", map[string]any{"model": "model-a"})
+	require.Equal(t, true, response["success"], response)
+	assert.True(t, storedModelState(t, channel.Id, "model-a").ManualDisabled)
+
+	response = post("/model/status", map[string]any{"model": "model-a", "action": "manual_enable"})
+	require.Equal(t, true, response["success"], response)
+	assert.True(t, modelAbilityEnabled(t, fixture.db, channel.Id, "model-a"))
+	assert.Equal(t, channelprobe.StatusHealthy, storedModelState(t, channel.Id, "model-a").Status)
+
+	// A failing retest pauses; clear_auto brings it back.
+	fixture.failures.Store("model-b", true)
+	response = post("/model/retest", map[string]any{"model": "model-b"})
+	require.Equal(t, true, response["success"], response)
+	assert.True(t, storedModelState(t, channel.Id, "model-b").AutoPaused)
+	assert.False(t, modelAbilityEnabled(t, fixture.db, channel.Id, "model-b"))
+	response = post("/model/status", map[string]any{"model": "model-b", "action": "clear_auto"})
+	require.Equal(t, true, response["success"], response)
+	assert.False(t, storedModelState(t, channel.Id, "model-b").AutoPaused)
+	assert.True(t, modelAbilityEnabled(t, fixture.db, channel.Id, "model-b"))
+
+	// A passing retest recovers a paused model at once.
+	fixture.failures.Store("model-b", false)
+	pauseModelAt(t, channel.Id, "model-b", fixture.now)
+	response = post("/model/retest", map[string]any{"model": "model-b"})
+	require.Equal(t, true, response["success"], response)
+	assert.Equal(t, channelprobe.StatusHealthy, storedModelState(t, channel.Id, "model-b").Status)
+	assert.True(t, modelAbilityEnabled(t, fixture.db, channel.Id, "model-b"))
+
+	var actions []string
+	require.NoError(t, fixture.db.Model(&model.AuditLog{}).Where("action LIKE ?", "channel.model_%").Order("id").Pluck("action", &actions).Error)
+	assert.Equal(t, []string{
+		"channel.model_manual_disable", "channel.model_manual_retest", "channel.model_manual_enable",
+		"channel.model_manual_retest", "channel.model_clear_auto", "channel.model_manual_retest",
+	}, actions)
+}
+
+// GET /api/channel/health/summary pages through the channels of a tag prefix
+// with their model counts, and caps page_size at 100.
+func TestChannelHealthSummary(t *testing.T) {
+	fixture := setupModelHealthTest(t, true)
+	first := modelHealthChannel(t, "ims-one", "model-a,model-b", "default", "ims-0001")
+	modelHealthChannel(t, "ims-two", "model-c", "default", "ims-0002")
+	modelHealthChannel(t, "other", "model-d", "default", "imsx")
+	pauseModelAt(t, first.Id, "model-a", fixture.now)
+	_, err := model.SaveProbeState(first.Id, model.ProbeStateManual, func(state *channelprobe.State) error {
+		state.ManualDisable("model-b", "", 1, fixture.now)
+		return nil
+	})
+	require.NoError(t, err)
+
+	response := serveIMSRequest(t, fixture.engine, http.MethodGet, "/api/channel/health/summary?tag_prefix=ims-&page=1&page_size=1", nil)
+	require.Equal(t, true, response["success"], response)
+	data := response["data"].(map[string]any)
+	assert.Equal(t, float64(2), data["total"])
+	items := data["items"].([]any)
+	require.Len(t, items, 1)
+	item := items[0].(map[string]any)
+	assert.Equal(t, float64(first.Id), item["channel_id"])
+	assert.Equal(t, "ims-0001", item["tag"])
+	assert.Equal(t, float64(common.ChannelStatusEnabled), item["status"])
+	assert.Equal(t, map[string]any{"total": float64(2), "auto_paused": float64(1), "manual_disabled": float64(1)}, item["models"])
+
+	response = serveIMSRequest(t, fixture.engine, http.MethodGet, "/api/channel/health/summary?page_size=101", nil)
+	assert.Equal(t, false, response["success"])
+}
+
+// T3-6 and T3-7 through the relay: a model fault on a two-model channel
+// pauses that model only and the channel stays enabled while the breaker is
+// on (F4); off, the channel is disabled at once as before.
+func TestProcessChannelErrorRoutesModelFaults(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		enabled    bool
+		err        *relaytypes.NewAPIError
+		wantStatus int
+		wantPaused bool
+	}{
+		{
+			name: "reseller text on 200, breaker on", enabled: true,
+			err:        relaytypes.WithOpenAIError(relaytypes.OpenAIError{Message: "当前分组下未开放或找不到该模型", Type: "upstream_error"}, http.StatusOK),
+			wantStatus: common.ChannelStatusEnabled, wantPaused: true,
+		},
+		{
+			name: "model_not_found 404, breaker on", enabled: true,
+			err:        relaytypes.WithOpenAIError(relaytypes.OpenAIError{Message: "The model `model-a` does not exist", Type: "invalid_request_error", Code: "model_not_found"}, http.StatusNotFound),
+			wantStatus: common.ChannelStatusEnabled, wantPaused: true,
+		},
+		{
+			name: "reseller text on 200, breaker off", enabled: false,
+			err:        relaytypes.WithOpenAIError(relaytypes.OpenAIError{Message: "当前分组下未开放或找不到该模型", Type: "upstream_error"}, http.StatusOK),
+			wantStatus: common.ChannelStatusAutoDisabled,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := setupModelHealthTest(t, tc.enabled)
+			fixture.failures.Store("model-a", true)
+			channel := modelHealthChannel(t, "relay-lane", "model-a,model-b", "default", "")
+			modelHealthChannel(t, "sibling-lane", "model-a", "default", "")
+
+			recorder := httptest.NewRecorder()
+			ctx, _ := gin.CreateTestContext(recorder)
+			ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+			ctx.Set("original_model", "model-a")
+			ctx.Set(common.RequestIdKey, "req-"+tc.name)
+			require.True(t, service.SetPublicUpstreamError(tc.err))
+			assert.NotEqual(t, tc.err.Error(), tc.err.ToOpenAIError().Message)
+			processChannelError(ctx, *relaytypes.NewChannelError(channel.Id, channel.Type, channel.Name, false, "", true), tc.err, nil)
+
+			require.Eventually(t, func() bool {
+				stored, err := model.GetChannelById(channel.Id, true)
+				if err != nil || stored.Status != tc.wantStatus {
+					return false
+				}
+				state := channelprobe.StateFromOtherInfo(stored.OtherInfo)
+				return state.IsAutoPaused("model-a") == tc.wantPaused
+			}, 5*time.Second, 20*time.Millisecond)
+			if tc.wantPaused {
+				assert.True(t, modelAbilityEnabled(t, fixture.db, channel.Id, "model-b"))
+				assert.Equal(t, int32(1), fixture.hitCount("model-a"), "one confirmation probe")
+			}
+		})
+	}
 }

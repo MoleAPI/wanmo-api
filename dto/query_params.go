@@ -18,6 +18,7 @@ type GetChannelDiagnosticsParams struct {
 	ModelName      string `query:"model_name"      description:"Filter by triggering model name"`
 	Keyword        string `query:"keyword"         description:"Search channel name / base url / reason substring"`
 	RowType        string `query:"row_type"        description:"Row type: all (default) | transitions | probe"`
+	Scope          string `query:"scope"           description:"Scope: all (default) | channel | key | model"`
 	StartTimestamp int64  `query:"start_timestamp"`
 	EndTimestamp   int64  `query:"end_timestamp"`
 	SortBy         string `query:"sort_by"         description:"Sort column: created_at|first_seen_at|status_code|occurrence_count|channel_id|seconds_in_prev_status"`

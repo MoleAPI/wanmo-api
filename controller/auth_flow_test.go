@@ -19,6 +19,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/dto"
+	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/oauth"
 	"github.com/QuantumNous/new-api/service"
@@ -135,6 +136,171 @@ func TestSecurityLoginCodeCompletesOnce(t *testing.T) {
 			assert.EqualValues(t, 2, count)
 		})
 	}
+}
+
+func TestPasswordLoginAuditAndTwoFARecovery(t *testing.T) {
+	user, _ := setupSecurityEnrollmentTest(t)
+	previousLogin, previousTurnstile := common.PasswordLoginEnabled, common.TurnstileCheckEnabled
+	common.PasswordLoginEnabled, common.TurnstileCheckEnabled = true, false
+	t.Cleanup(func() {
+		common.PasswordLoginEnabled, common.TurnstileCheckEnabled = previousLogin, previousTurnstile
+	})
+	require.NoError(t, model.DB.Create(&model.TwoFA{UserId: user.Id, Secret: "JBSWY3DPEHPK3PXP", IsEnabled: true}).Error)
+	const recoveryCode = "ABCD-1234"
+	backupHash, err := common.HashBackupCode(recoveryCode)
+	require.NoError(t, err)
+	require.NoError(t, model.DB.Create(&model.TwoFABackupCode{UserId: user.Id, CodeHash: backupHash}).Error)
+
+	router := gin.New()
+	require.NoError(t, router.SetTrustedProxies([]string{"192.0.2.10"}))
+	router.POST("/api/user/login", middleware.AnonymousRequestBodyLimit(), middleware.PasswordLoginAudit(), middleware.TurnstileCheck(), Login)
+	router.POST("/api/user/login/2fa", Verify2FALogin)
+	dto.PostB(dto.NewRouter(nil, router, "test"), "/api/user/reset", ResetPassword)
+	request := func(path string, data map[string]string) *httptest.ResponseRecorder {
+		t.Helper()
+		body, err := common.Marshal(data)
+		require.NoError(t, err)
+		response := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(string(body)))
+		req.Header.Set("Content-Type", "application/json")
+		req.RemoteAddr = "192.0.2.10:4321"
+		req.Header.Set("X-Forwarded-For", "203.0.113.77, 198.51.100.25")
+		req.Header.Set("User-Agent", "untrusted-header")
+		router.ServeHTTP(response, req)
+		return response
+	}
+	login := func(username, password string) *httptest.ResponseRecorder {
+		return request("/api/user/login", map[string]string{"username": username, "password": password, "code": recoveryCode})
+	}
+	const wrongPassword = "wrong-password-for-test"
+	wrong := login(user.Username, wrongPassword)
+	missing := login("unregistered-user", wrongPassword)
+	require.Equal(t, http.StatusOK, wrong.Code)
+	assert.Equal(t, wrong.Code, missing.Code)
+	assert.JSONEq(t, wrong.Body.String(), missing.Body.String())
+	assert.Empty(t, wrong.Header().Values("Set-Cookie"))
+	for range 3 {
+		assert.JSONEq(t, wrong.Body.String(), login(user.Username, wrongPassword).Body.String())
+	}
+
+	common.TurnstileCheckEnabled = true
+	blocked := login(user.Username, "enrollment-password")
+	assert.Contains(t, blocked.Body.String(), "Turnstile verification failed")
+	assert.Empty(t, blocked.Header().Values("Set-Cookie"))
+	common.TurnstileCheckEnabled = false
+
+	const email = "recovery@example.com"
+	const resetToken = "test-password-reset-token"
+	require.NoError(t, model.DB.Model(user).Update("email", email).Error)
+	common.RegisterVerificationCodeWithKey(email, resetToken, common.PasswordResetPurpose)
+	t.Cleanup(func() { common.DeleteKey(email, common.PasswordResetPurpose) })
+	reset := request("/api/user/reset", map[string]string{"email": email, "token": resetToken})
+	var resetResult dto.Response[string]
+	require.NoError(t, common.Unmarshal(reset.Body.Bytes(), &resetResult))
+	require.True(t, resetResult.Success)
+	require.NotEmpty(t, resetResult.Data)
+	assert.Empty(t, reset.Header().Values("Set-Cookie"))
+	assert.Contains(t, request("/api/user/reset", map[string]string{"email": email, "token": resetToken}).Body.String(), "Reset link is invalid or has expired")
+
+	pending := login(user.Username, resetResult.Data)
+	var challenge struct {
+		Success bool                   `json:"success"`
+		Data    service.LoginChallenge `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(pending.Body.Bytes(), &challenge))
+	require.True(t, challenge.Success)
+	require.True(t, challenge.Data.RequireVerification)
+	require.NotEmpty(t, challenge.Data.FlowToken)
+	assert.Empty(t, pending.Header().Values("Set-Cookie"))
+	assert.NotContains(t, pending.Body.String(), "access_token")
+	count, err := model.CountActiveUserSessions(user.Id, time.Now().Unix())
+	require.NoError(t, err)
+	assert.Zero(t, count)
+	assert.JSONEq(t, wrong.Body.String(), login(user.Username, "enrollment-password").Body.String())
+	for range 2 {
+		assert.JSONEq(t, wrong.Body.String(), login(user.Username, wrongPassword).Body.String(), "valid primary credentials clear the pair's failure counter")
+	}
+
+	finish := func(token, code string) *httptest.ResponseRecorder {
+		return request("/api/user/login/2fa", map[string]string{"flow_token": token, "code": code})
+	}
+	assert.Empty(t, finish("", recoveryCode).Header().Values("Set-Cookie"))
+	completed := finish(challenge.Data.FlowToken, recoveryCode)
+	assert.NotEmpty(t, completed.Header().Values("Set-Cookie"))
+	assert.Contains(t, completed.Body.String(), "access_token")
+	assert.Empty(t, finish(challenge.Data.FlowToken, recoveryCode).Header().Values("Set-Cookie"))
+	count, err = model.CountActiveUserSessions(user.Id, time.Now().Unix())
+	require.NoError(t, err)
+	assert.EqualValues(t, 1, count)
+	for range 2 {
+		assert.JSONEq(t, wrong.Body.String(), login(user.Username, wrongPassword).Body.String())
+	}
+	coolingDown := login(user.Username, resetResult.Data)
+	assert.Equal(t, http.StatusTooManyRequests, coolingDown.Code)
+	assert.NotEmpty(t, coolingDown.Header().Get("Retry-After"))
+	assert.Empty(t, coolingDown.Header().Values("Set-Cookie"))
+
+	var failures []model.AuditLog
+	require.NoError(t, model.LOG_DB.Where("action = ?", model.AuditActionPasswordLoginFailed).Find(&failures).Error)
+	require.Len(t, failures, 12)
+	reasons := map[string]int{}
+	accounts := map[string]int{}
+	for _, failure := range failures {
+		assert.False(t, failure.Success)
+		assert.Zero(t, failure.UserId)
+		assert.Zero(t, failure.ActorRole)
+		assert.Equal(t, model.AuditCategoryLogin, failure.Category)
+		assert.Equal(t, "198.51.100.25", failure.Ip)
+		assert.Equal(t, "/api/user/login", failure.Route)
+		require.NotNil(t, failure.Other.Op)
+		encoded, err := common.Marshal(failure.Other.Op.Params)
+		require.NoError(t, err)
+		var params map[string]string
+		require.NoError(t, common.Unmarshal(encoded, &params))
+		reasons[params["failure_reason"]]++
+		accounts[params["account_ref"]]++
+	}
+	assert.Equal(t, map[string]int{"invalid_credentials": 10, "request_rejected": 1, "login_cooldown": 1}, reasons)
+	assert.Len(t, accounts, 3, "invalid credentials correlate by account without retaining the submitted identifier")
+	encoded, err := common.Marshal(failures)
+	require.NoError(t, err)
+	for _, input := range []string{user.Username, "unregistered-user", "enrollment-password", resetResult.Data, resetToken, wrongPassword, recoveryCode, "untrusted-header"} {
+		assert.NotContains(t, string(encoded), input)
+	}
+}
+
+func TestEmailVerificationAndResetUseGenericResponses(t *testing.T) {
+	user, _ := setupSecurityEnrollmentTest(t)
+	const registered = "registered-email@example.com"
+	const unknown = "unknown-email@example.com"
+	require.NoError(t, model.DB.Model(user).Update("email", registered).Error)
+	domainRestriction, aliasRestriction := common.EmailDomainRestrictionEnabled, common.EmailAliasRestrictionEnabled
+	common.EmailDomainRestrictionEnabled, common.EmailAliasRestrictionEnabled = false, false
+	t.Cleanup(func() {
+		common.EmailDomainRestrictionEnabled, common.EmailAliasRestrictionEnabled = domainRestriction, aliasRestriction
+		common.DeleteKey(unknown, common.EmailVerificationPurpose)
+		common.DeleteKey(registered, common.PasswordResetPurpose)
+	})
+
+	configureEmailDelivery(t, map[string]string{"EmailProvider": "resend", "ResendApiKey": "test-key", "ResendFrom": "sender@example.com"})
+	var deliveries int
+	http.DefaultTransport = emailHTTPTransport(func(*http.Request) (*http.Response, error) {
+		deliveries++
+		return &http.Response{StatusCode: http.StatusServiceUnavailable, Body: http.NoBody}, nil
+	})
+	router := gin.New()
+	email := dto.NewRouter(nil, router.Group("", middleware.EmailRecipientRateLimit()), "test")
+	dto.GetP(email, "/verification", SendEmailVerification)
+	dto.GetP(email, "/reset_password", SendPasswordResetEmail)
+	for _, path := range []string{"/verification", "/reset_password"} {
+		for _, address := range []string{registered, unknown} {
+			response := httptest.NewRecorder()
+			router.ServeHTTP(response, httptest.NewRequest(http.MethodGet, path+"?email="+url.QueryEscape(address), nil))
+			assert.Equal(t, http.StatusOK, response.Code)
+			assert.JSONEq(t, `{"success":true,"message":""}`, response.Body.String())
+		}
+	}
+	assert.Equal(t, 2, deliveries)
 }
 
 func TestSecurityLoginRejectsChangedOrExpiredAuthorization(t *testing.T) {

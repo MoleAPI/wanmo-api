@@ -84,9 +84,14 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 	"GET /api/user/aff":                            accessTokenScopeRule("wallet:read"),
 	"GET /api/user/topup/info":                     accessTokenScopeRule("wallet:read"),
 	"GET /api/user/topup/self":                     accessTokenScopeRule("wallet:read"),
+	"GET /api/user/topup/:id/invoice":              accessTokenScopeRule("wallet:read"),
+	"PUT /api/user/topup/:id/invoice":              accessTokenSessionRule,
 	"POST /api/user/topup":                         accessTokenScopeRule("wallet:write"),
 	"POST /api/user/pay":                           accessTokenScopeRule("wallet:write"),
 	"POST /api/user/amount":                        accessTokenScopeRule("wallet:read"),
+	"POST /api/user/lantu/amount":                  accessTokenScopeRule("wallet:read"),
+	"POST /api/user/lantu/pay":                     accessTokenScopeRule("wallet:write"),
+	"GET /api/user/lantu/status":                   accessTokenScopeRule("wallet:read"),
 	"POST /api/user/stripe/pay":                    accessTokenScopeRule("wallet:write"),
 	"POST /api/user/stripe/amount":                 accessTokenScopeRule("wallet:read"),
 	"POST /api/user/creem/pay":                     accessTokenScopeRule("wallet:write"),
@@ -291,6 +296,10 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 	"POST /api/models/":                     accessTokenScopeRule("model:write"),
 	"PUT /api/models/":                      accessTokenScopeRule("model:write"),
 	"DELETE /api/models/:id":                accessTokenScopeRule("model:write"),
+
+	// router/api-router.go: /api/ims/v1, read by IMS with the sync credential
+	"GET /api/ims/v1/capabilities": accessTokenSessionRule,
+	"GET /api/ims/v1/group-tiers":  accessTokenSessionRule,
 
 	// router/api-router.go: /api/deployments
 	"GET /api/deployments/settings":                     accessTokenScopeRule("deployment:read"),

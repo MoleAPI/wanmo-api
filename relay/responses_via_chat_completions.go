@@ -54,6 +54,7 @@ func responsesViaChatCompletions(c *gin.Context, info *relaycommon.RelayInfo, ad
 	}
 	relaycommon.AppendRequestConversionFromRequest(info, convertedRequest)
 
+	relaycommon.NormalizeChatReasoningHistory(convertedRequest, info.ChannelSetting)
 	jsonData, err := common.Marshal(convertedRequest)
 	if err != nil {
 		return nil, types.NewError(err, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())

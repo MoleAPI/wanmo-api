@@ -50,7 +50,7 @@ func SetApiRouter(router *gin.Engine, engine *fuego.Engine) {
 		publicAdminSystem := dto.NewRouter(engine, apiRouter.Group("", middleware.AdminAuth()), "System", secDashboard())
 		dto.Get(publicAdminSystem, "/status/test", controller.TestStatus)
 
-		publicPricing := dto.NewRouter(engine, apiRouter.Group("", middleware.InflightLimit(middleware.InflightPublic), middleware.TryUserAuth(), middleware.PublicCache(60)), "Pricing", secPublic())
+		publicPricing := dto.NewRouter(engine, apiRouter.Group("", middleware.InflightLimit(middleware.InflightPublic), middleware.PublicPricingCache(60), middleware.TryUserAuth()), "Pricing", secPublic())
 		dto.Get(publicPricing, "/pricing", controller.GetPricing)
 		dto.Get(publicPricing, "/pricing/catalog", controller.GetPricingCatalog, dto.CatalogFullQuery(), dto.CatalogVendorQuery(), dto.CatalogEndpointQuery(), dto.CatalogTypeQuery(), dto.CatalogOfflineQuery())
 		dto.Get(publicPricing, "/pricing/vendors", controller.GetPricingVendors)

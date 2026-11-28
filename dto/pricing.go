@@ -4,6 +4,34 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 )
 
+type PublicPriceRates struct {
+	Input      *float64 `json:"input,omitempty"`
+	Output     *float64 `json:"output,omitempty"`
+	CacheRead  *float64 `json:"cache_read,omitempty"`
+	CacheWrite *float64 `json:"cache_write,omitempty"`
+	Fixed      *float64 `json:"fixed,omitempty"`
+}
+
+type PublicPriceComparison struct {
+	Kind            string           `json:"kind" enum:"wanmo_standard,provider_official"`
+	Rates           PublicPriceRates `json:"rates"`
+	SourceURL       string           `json:"source_url,omitempty"`
+	SourceCheckedAt string           `json:"source_checked_at,omitempty"`
+}
+
+type PublicPriceOffer struct {
+	Tier           string                 `json:"tier" enum:"default,discount,relay,temp"`
+	Ratio          float64                `json:"ratio"`
+	Unit           string                 `json:"unit" enum:"usd_per_million_tokens,usd_per_call,usd_per_image"`
+	Rates          PublicPriceRates       `json:"rates"`
+	Comparison     *PublicPriceComparison `json:"comparison,omitempty"`
+	SourceType     string                 `json:"source_type,omitempty"`
+	ProviderLabel  string                 `json:"provider_label,omitempty"`
+	TrainingPolicy string                 `json:"training_policy,omitempty" enum:"no_training,may_train"`
+	PriceUpdatedAt string                 `json:"price_updated_at,omitempty"`
+	EndsAt         string                 `json:"ends_at,omitempty"`
+}
+
 // PricingModel mirrors model.Pricing for OpenAPI schema generation.
 // Defined here to avoid an import cycle (dto → model → relay/common → dto).
 type PricingModel struct {
@@ -34,7 +62,9 @@ type PricingModel struct {
 	// Derived here so callers that only gate on "is this free" (the guest
 	// free-model checks on the chat/image paths) read a flag instead of
 	// re-deriving it from ratios, model_price and the group map.
-	IsFree bool `json:"is_free"`
+	IsFree       bool               `json:"is_free"`
+	PublicPrice  *PublicPriceOffer  `json:"public_price,omitempty"`
+	PublicOffers []PublicPriceOffer `json:"public_offers,omitempty"`
 }
 
 // PricingCatalogModel is the row a model PICKER needs: enough to list, group,
@@ -55,7 +85,9 @@ type PricingCatalogModel struct {
 	IsFree    bool  `json:"is_free"`
 	// False when every channel serving the model is disabled. Callers picking a
 	// default model must not land a user on one nothing can route.
-	Online bool `json:"online"`
+	Online       bool               `json:"online"`
+	PublicPrice  *PublicPriceOffer  `json:"public_price,omitempty"`
+	PublicOffers []PublicPriceOffer `json:"public_offers,omitempty"`
 
 	// Display prices in USD per million tokens, already multiplied by the
 	// cheapest servable group ratio. Derived here because the inputs (ratios,

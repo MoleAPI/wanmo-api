@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"reflect"
 	"slices"
 	"sort"
 	"strings"
@@ -747,6 +748,7 @@ func mutateModelPricingOptions(mutate func(*gorm.DB, map[string]map[string]any) 
 	modelPricingMutationMu.Lock()
 	defer modelPricingMutationMu.Unlock()
 	var committed map[string]map[string]any
+	var updatedAt string
 	err := DB.Transaction(func(tx *gorm.DB) error {
 		values, existing, duplicated, err := readModelPricingMaps(lockForUpdate(tx))
 		if err != nil {
@@ -756,7 +758,9 @@ func mutateModelPricingOptions(mutate func(*gorm.DB, map[string]map[string]any) 
 			common.SysError(common.LogText("options table has duplicate pricing keys [%s]; the table is missing a primary key", strings.Join(duplicated, ", ")))
 		}
 		defaults := defaultPricingMaps()
+		previous := make(map[string]map[string]any, len(values))
 		for _, key := range modelPricingOptionKeys {
+			previous[key] = maps.Clone(values[key])
 			if existing[key] {
 				continue
 			}
@@ -781,6 +785,12 @@ func mutateModelPricingOptions(mutate func(*gorm.DB, map[string]map[string]any) 
 				return err
 			}
 		}
+		if !reflect.DeepEqual(previous, values) {
+			updatedAt, err = recordPublicPriceUpdate(tx)
+			if err != nil {
+				return err
+			}
+		}
 		committed = values
 		return nil
 	})
@@ -796,5 +806,8 @@ func mutateModelPricingOptions(mutate func(*gorm.DB, map[string]map[string]any) 
 	}
 	RefreshPricing()
 	ratio_setting.InvalidateExposedDataCache()
+	if updatedAt != "" {
+		return updateOptionMap(publicPriceUpdatedAtKey, updatedAt)
+	}
 	return nil
 }

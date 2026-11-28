@@ -3,6 +3,7 @@ package model
 import (
 	"errors"
 	"maps"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -288,6 +289,8 @@ func LoadOptionsFromDatabase() error {
 	defer requestPolicyOptionMutex.Unlock()
 	passkeyOptionMutex.Lock()
 	defer passkeyOptionMutex.Unlock()
+	modelPricingMutationMu.Lock()
+	defer modelPricingMutationMu.Unlock()
 	options, err := AllOption()
 	if err != nil {
 		return err
@@ -298,7 +301,12 @@ func LoadOptionsFromDatabase() error {
 		}
 	}()
 	passkeyOptions := make(map[string]string)
+	publicPriceUpdatedAt := ""
 	for _, option := range options {
+		if option.Key == publicPriceUpdatedAtKey {
+			publicPriceUpdatedAt = option.Value
+			continue
+		}
 		if IsPasskeyDomainOption(option.Key) {
 			passkeyOptions[option.Key] = option.Value
 			continue
@@ -309,7 +317,7 @@ func LoadOptionsFromDatabase() error {
 		}
 	}
 	applyPasskeyDomainOptions(passkeyOptions)
-	return nil
+	return updateOptionMap(publicPriceUpdatedAtKey, publicPriceUpdatedAt)
 }
 
 var pricingReloadAt atomic.Int64
@@ -356,6 +364,9 @@ func SyncOptions(frequency int) {
 func validateOptionValue(key string, value string) error {
 	if key == legacyAccessTokenRetireAtKey {
 		return errLegacyRetireAtReadOnly
+	}
+	if key == publicPriceUpdatedAtKey {
+		return errors.New("public price update time is read-only")
 	}
 	if err := operation_setting.ValidateQuotaOption(key, value); err != nil {
 		return err
@@ -447,6 +458,9 @@ func UpdateOption(key string, value string) error {
 	if IsModelPricingOption(key) {
 		return UpdateModelPricingOptions(map[string]string{key: value})
 	}
+	if publicPricingOptionSnapshot(key) != nil {
+		return UpdateOptionsBulk(map[string]string{key: value})
+	}
 	switch key {
 	case "EmailProvider", "ResendApiKey", "ResendFrom", "GentleMailApiKey", "GentleMailBaseURL", "GentleMailFrom":
 		emailDeliveryOptionMutex.Lock()
@@ -499,6 +513,26 @@ func UpdateOptionsBulk(values map[string]string) error {
 			return err
 		}
 	}
+	// Both names update the same ratio maps. Persist matching values so a
+	// reload cannot restore an older value through the other name.
+	for key, alias := range groupPricingOptionAliases {
+		value, present := values[key]
+		if !present {
+			continue
+		}
+		if other, exists := values[alias]; exists {
+			changed, err := pricingOptionChanged(key, other, value)
+			if err != nil {
+				return err
+			}
+			if changed {
+				return errors.New("group ratio aliases must have matching values")
+			}
+			continue
+		}
+		values = maps.Clone(values)
+		values[alias] = value
+	}
 	var policySnapshot *RequestPolicySnapshot
 	for key := range values {
 		if IsRequestPolicyOption(key) {
@@ -519,16 +553,51 @@ func UpdateOptionsBulk(values map[string]string) error {
 		}
 	}
 
+	for key := range values {
+		if publicPricingOptionSnapshot(key) != nil || IsModelPricingOption(key) {
+			modelPricingMutationMu.Lock()
+			defer modelPricingMutationMu.Unlock()
+			break
+		}
+	}
+	var updatedAt string
 	err := DB.Transaction(func(tx *gorm.DB) error {
-		for k, v := range values {
+		pricingChanged := false
+		for _, k := range slices.Sorted(maps.Keys(values)) {
+			v := values[k]
 			option := Option{Key: k}
-			if err := tx.FirstOrCreate(&option, Option{Key: k}).Error; err != nil {
+			if err := lockForUpdate(tx).FirstOrCreate(&option, Option{Key: k}).Error; err != nil {
 				return err
+			}
+			snapshot := publicPricingOptionSnapshot(k)
+			if snapshot != nil || IsModelPricingOption(k) {
+				before := option.Value
+				if before == "" {
+					if snapshot != nil {
+						before = snapshot()
+					} else {
+						encoded, err := common.Marshal(defaultPricingMaps()[k])
+						if err != nil {
+							return err
+						}
+						before = string(encoded)
+					}
+				}
+				changed, err := pricingOptionChanged(k, before, v)
+				if err != nil {
+					return err
+				}
+				pricingChanged = pricingChanged || changed
 			}
 			option.Value = v
 			if err := tx.Save(&option).Error; err != nil {
 				return err
 			}
+		}
+		if pricingChanged {
+			var err error
+			updatedAt, err = recordPublicPriceUpdate(tx)
+			return err
 		}
 		return nil
 	})
@@ -543,6 +612,9 @@ func UpdateOptionsBulk(values map[string]string) error {
 	}
 	if policySnapshot != nil {
 		requestPolicySnapshot.Store(policySnapshot)
+	}
+	if updatedAt != "" {
+		return updateOptionMap(publicPriceUpdatedAtKey, updatedAt)
 	}
 	return nil
 }

@@ -3,11 +3,11 @@ package controller
 import (
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/url"
 	"slices"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -22,7 +22,6 @@ import (
 	"github.com/Calcium-Ion/go-epay/epay"
 	"github.com/gin-gonic/gin"
 	"github.com/go-fuego/fuego"
-	"github.com/samber/lo"
 	"github.com/shopspring/decimal"
 )
 
@@ -251,18 +250,48 @@ func GetEpayClient() *epay.Client {
 	return withUrl
 }
 
-func epayCallbackPartnerMatches(client *epay.Client, params map[string]string) bool {
-	if client == nil || client.Config == nil {
+func verifyEpayCallback(c *gin.Context) *epay.VerifyRes {
+	if !isEpayWebhookEnabled() {
+		return nil
+	}
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 64<<10)
+	if err := c.Request.ParseForm(); err != nil {
+		return nil
+	}
+	form := c.Request.Form
+	if c.Request.Method == http.MethodPost {
+		form = c.Request.PostForm
+	}
+	params := make(map[string]string, len(form))
+	for key, values := range form {
+		if len(values) != 1 {
+			return nil
+		}
+		params[key] = values[0]
+	}
+	client := GetEpayClient()
+	if client == nil || params["pid"] == "" || params["pid"] != client.Config.PartnerID {
+		return nil
+	}
+	verified, err := client.Verify(params)
+	if err != nil || verified == nil || !verified.VerifyStatus {
+		return nil
+	}
+	return verified
+}
+
+// paymentMoneyMatches compares a gateway's decimal amount with the two-decimal checkout price.
+func paymentMoneyMatches(expected float64, actual string) bool {
+	if expected < 0.01 || math.IsNaN(expected) || math.IsInf(expected, 0) || len(actual) > 32 {
 		return false
 	}
-	if !strings.EqualFold(client.Config.SignType, epay.SignTypeRSA) {
-		return true
+	for _, digit := range actual {
+		if digit != '.' && (digit < '0' || digit > '9') {
+			return false
+		}
 	}
-	expectedPID := client.Config.PartnerID
-	if strings.TrimSpace(expectedPID) == "" {
-		return false
-	}
-	return params["pid"] == expectedPID
+	amount, err := decimal.NewFromString(actual)
+	return err == nil && amount.Equal(decimal.RequireFromString(strconv.FormatFloat(expected, 'f', 2, 64)))
 }
 
 func getPayMoney(amount int64, group string) float64 {
@@ -391,6 +420,9 @@ func rejectInvalidTopUpQuota(c *gin.Context, userId int, amount int64) bool {
 }
 
 func RequestEpay(c fuego.ContextWithBody[dto.EpayRequest]) (*dto.Response[dto.EpayPayResponse], error) {
+	if !isEpayTopUpEnabled() {
+		return dto.Fail[dto.EpayPayResponse]("Online payment is disabled")
+	}
 	req, err := c.Body()
 	if err != nil {
 		return dto.Fail[dto.EpayPayResponse]("Invalid parameters")
@@ -408,7 +440,7 @@ func RequestEpay(c fuego.ContextWithBody[dto.EpayRequest]) (*dto.Response[dto.Ep
 		return dto.Fail[dto.EpayPayResponse]("Failed to get user group")
 	}
 	payMoney := getPayMoney(req.Amount, group)
-	if payMoney < 0.01 {
+	if payMoney < 0.01 || math.IsNaN(payMoney) || math.IsInf(payMoney, 0) {
 		return dto.Fail[dto.EpayPayResponse]("Top-up amount is too low")
 	}
 
@@ -503,108 +535,36 @@ func UnlockOrder(tradeNo string) {
 }
 
 func EpayNotify(c *gin.Context) {
-	if !isEpayWebhookEnabled() {
-		logger.LogWarn(c.Request.Context(), fmt.Sprintf("Epay webhook rejected reason=webhook_disabled path=%q client_ip=%s", c.Request.RequestURI, c.ClientIP()))
-		_, _ = c.Writer.Write([]byte("fail"))
+	verified := verifyEpayCallback(c)
+	if verified == nil {
+		c.String(http.StatusOK, "fail")
+		return
+	}
+	if verified.TradeStatus != epay.StatusTradeSuccess {
+		c.String(http.StatusOK, "success")
 		return
 	}
 
-	var params map[string]string
-
-	if c.Request.Method == "POST" {
-		// POST 请求：从 POST body 解析参数
-		if err := c.Request.ParseForm(); err != nil {
-			logger.LogError(c.Request.Context(), fmt.Sprintf("Epay webhook POST form parsing failed path=%q client_ip=%s error=%q", c.Request.RequestURI, c.ClientIP(), err.Error()))
-			_, _ = c.Writer.Write([]byte("fail"))
-			return
-		}
-		params = lo.Reduce(lo.Keys(c.Request.PostForm), func(r map[string]string, t string, i int) map[string]string {
-			r[t] = c.Request.PostForm.Get(t)
-			return r
-		}, map[string]string{})
-	} else {
-		// GET 请求：从 URL Query 解析参数
-		params = lo.Reduce(lo.Keys(c.Request.URL.Query()), func(r map[string]string, t string, i int) map[string]string {
-			r[t] = c.Request.URL.Query().Get(t)
-			return r
-		}, map[string]string{})
-	}
-	logger.LogInfo(c.Request.Context(), fmt.Sprintf("Epay webhook received request path=%q client_ip=%s method=%s params=%q", c.Request.RequestURI, c.ClientIP(), c.Request.Method, common.GetJsonString(params)))
-
-	if len(params) == 0 {
-		logger.LogWarn(c.Request.Context(), fmt.Sprintf("Epay webhook parameters are empty path=%q client_ip=%s", c.Request.RequestURI, c.ClientIP()))
-		_, _ = c.Writer.Write([]byte("fail"))
+	tradeNo := verified.ServiceTradeNo
+	LockOrder(tradeNo)
+	defer UnlockOrder(tradeNo)
+	order := model.GetTopUpByTradeNo(tradeNo)
+	if order == nil || order.PaymentProvider != model.PaymentProviderEpay || !paymentMoneyMatches(order.Money, verified.Money) {
+		c.String(http.StatusOK, "fail")
 		return
 	}
-	client := GetEpayClient()
-	if client == nil {
-		logger.LogError(c.Request.Context(), fmt.Sprintf("Epay client not initialized path=%q client_ip=%s", c.Request.RequestURI, c.ClientIP()))
-		_, err := c.Writer.Write([]byte("fail"))
-		if err != nil {
-			logger.LogError(c.Request.Context(), fmt.Sprintf("Epay webhook response write failed path=%q client_ip=%s error=%q", c.Request.RequestURI, c.ClientIP(), err.Error()))
-		}
+	alreadyDone, err := model.RechargeEpay(tradeNo, verified.Type, c.ClientIP())
+	if err != nil {
+		logger.LogWarn(c.Request.Context(), fmt.Sprintf("Epay top-up settlement failed trade_no=%s", order.TradeNo))
+		c.String(http.StatusOK, "fail")
 		return
 	}
-	verifyInfo, err := client.Verify(params)
-	if err != nil || !verifyInfo.VerifyStatus {
-		if _, writeErr := c.Writer.Write([]byte("fail")); writeErr != nil {
-			logger.LogError(c.Request.Context(), fmt.Sprintf("Epay webhook response write failed path=%q client_ip=%s error=%q", c.Request.RequestURI, c.ClientIP(), writeErr.Error()))
+	if !alreadyDone {
+		if err := model.CreditReferralCommission(order.UserId, order.Money, "epay", order.Id); err != nil {
+			logger.LogError(c.Request.Context(), fmt.Sprintf("Epay referral commission failed user_id=%d", order.UserId))
 		}
-		if err != nil {
-			logger.LogWarn(c.Request.Context(), fmt.Sprintf("Epay webhook signature verification failed path=%q client_ip=%s verify_error=%q", c.Request.RequestURI, c.ClientIP(), err.Error()))
-		} else {
-			logger.LogWarn(c.Request.Context(), fmt.Sprintf("Epay webhook signature verification failed path=%q client_ip=%s verify_status=false", c.Request.RequestURI, c.ClientIP()))
-		}
-		return
 	}
-	if !epayCallbackPartnerMatches(client, params) {
-		if _, writeErr := c.Writer.Write([]byte("fail")); writeErr != nil {
-			logger.LogError(c.Request.Context(), common.LogText("Epay webhook failed to write response path=%q client_ip=%s error=%q", c.Request.RequestURI, c.ClientIP(), writeErr.Error()))
-		}
-		logger.LogWarn(c.Request.Context(), common.LogText("Epay webhook partner id mismatch path=%q client_ip=%s callback_pid=%q", c.Request.RequestURI, c.ClientIP(), params["pid"]))
-		return
-	}
-	logger.LogInfo(c.Request.Context(), common.LogText("Epay webhook signature verified trade_no=%s callback_type=%s trade_status=%s client_ip=%s verify_info=%q", verifyInfo.ServiceTradeNo, verifyInfo.Type, verifyInfo.TradeStatus, c.ClientIP(), common.GetJsonString(verifyInfo)))
-
-	if verifyInfo.TradeStatus == epay.StatusTradeSuccess {
-		// In-process lock is only an optimization: correctness under duplicate or
-		// concurrent callbacks comes from RechargeEpay's row lock + in-transaction
-		// status check, which also holds across multiple instances.
-		LockOrder(verifyInfo.ServiceTradeNo)
-		defer UnlockOrder(verifyInfo.ServiceTradeNo)
-		alreadyDone, err := model.RechargeEpay(verifyInfo.ServiceTradeNo, verifyInfo.Type, c.ClientIP())
-		if err != nil {
-			switch {
-			case errors.Is(err, model.ErrTopUpNotFound):
-				logger.LogWarn(c.Request.Context(), fmt.Sprintf("Epay callback order does not exist trade_no=%s callback_type=%s client_ip=%s verify_info=%q", verifyInfo.ServiceTradeNo, verifyInfo.Type, c.ClientIP(), common.GetJsonString(verifyInfo)))
-			case errors.Is(err, model.ErrPaymentMethodMismatch):
-				logger.LogWarn(c.Request.Context(), fmt.Sprintf("Epay order payment gateway mismatch trade_no=%s callback_type=%s client_ip=%s", verifyInfo.ServiceTradeNo, verifyInfo.Type, c.ClientIP()))
-			case errors.Is(err, model.ErrTopUpStatusInvalid):
-				logger.LogWarn(c.Request.Context(), fmt.Sprintf("Epay order status invalid trade_no=%s callback_type=%s client_ip=%s", verifyInfo.ServiceTradeNo, verifyInfo.Type, c.ClientIP()))
-			default:
-				logger.LogError(c.Request.Context(), fmt.Sprintf("Epay topup processing failed trade_no=%s client_ip=%s error=%q", verifyInfo.ServiceTradeNo, c.ClientIP(), err.Error()))
-			}
-			if _, writeErr := c.Writer.Write([]byte("fail")); writeErr != nil {
-				logger.LogError(c.Request.Context(), fmt.Sprintf("Epay webhook response write failed trade_no=%s client_ip=%s error=%q", verifyInfo.ServiceTradeNo, c.ClientIP(), writeErr.Error()))
-			}
-			return
-		}
-		if alreadyDone {
-			logger.LogInfo(c.Request.Context(), fmt.Sprintf("Epay duplicate callback ignored trade_no=%s callback_type=%s client_ip=%s", verifyInfo.ServiceTradeNo, verifyInfo.Type, c.ClientIP()))
-		} else {
-			logger.LogInfo(c.Request.Context(), fmt.Sprintf("Epay topup succeeded trade_no=%s callback_type=%s client_ip=%s", verifyInfo.ServiceTradeNo, verifyInfo.Type, c.ClientIP()))
-			if topUp := model.GetTopUpByTradeNo(verifyInfo.ServiceTradeNo); topUp != nil {
-				if err := model.CreditReferralCommission(topUp.UserId, topUp.Money, "epay", topUp.Id); err != nil {
-					logger.LogError(c.Request.Context(), fmt.Sprintf("referral commission failed user_id=%d error=%q", topUp.UserId, err.Error()))
-				}
-			}
-		}
-	} else {
-		logger.LogInfo(c.Request.Context(), fmt.Sprintf("Epay webhook ignored event trade_no=%s callback_type=%s trade_status=%s client_ip=%s verify_info=%q", verifyInfo.ServiceTradeNo, verifyInfo.Type, verifyInfo.TradeStatus, c.ClientIP(), common.GetJsonString(verifyInfo)))
-	}
-	if _, writeErr := c.Writer.Write([]byte("success")); writeErr != nil {
-		logger.LogError(c.Request.Context(), fmt.Sprintf("Epay webhook response write failed trade_no=%s client_ip=%s error=%q", verifyInfo.ServiceTradeNo, c.ClientIP(), writeErr.Error()))
-	}
+	c.String(http.StatusOK, "success")
 }
 
 func RequestAmount(c fuego.ContextWithBody[dto.AmountRequest]) (*dto.Response[string], error) {

@@ -360,6 +360,28 @@ func TestEpayCallbacksVerifyBeforeSettlement(t *testing.T) {
 	assertEpayCallbacksVerifyBeforeSettlement(t, cases)
 }
 
+func TestEpayRejectsSignedPaymentWithDifferentAmount(t *testing.T) {
+	setupEpayCallbackTest(t)
+	operation_setting.GetPaymentSetting().EpaySignType = operation_setting.EpaySignTypeMD5
+	operation_setting.EpayKey = "test-key"
+	db := openTokenControllerTestDB(t)
+	model.DB = db
+	require.NoError(t, db.AutoMigrate(&model.TopUp{}, &model.SubscriptionOrder{}))
+	require.NoError(t, db.Create(&model.TopUp{
+		TradeNo: "order", Money: 10, Status: common.TopUpStatusSuccess, PaymentProvider: model.PaymentProviderEpay,
+	}).Error)
+	require.NoError(t, db.Create(&model.SubscriptionOrder{
+		TradeNo: "order", Money: 10, Status: common.TopUpStatusSuccess, PaymentProvider: model.PaymentProviderEpay,
+	}).Error)
+	params, err := GetEpayClient().SignParams(map[string]string{
+		"type": "alipay", "money": "1.00", "out_trade_no": "order", "trade_status": epay.StatusTradeSuccess,
+	})
+	require.NoError(t, err)
+	assertEpayCallbacksVerifyBeforeSettlement(t, []epayCallbackCase{
+		{name: "signed underpayment", params: params},
+	})
+}
+
 func TestEpayRSAModeSignsOrdersAndVerifiesCallbacks(t *testing.T) {
 	setupEpayCallbackTest(t)
 	paymentSetting := operation_setting.GetPaymentSetting()

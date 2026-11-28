@@ -4800,6 +4800,7 @@
     "Password authentication is disabled.": "Xác thực bằng mật khẩu đã bị tắt.",
     "Password changed successfully": "Đổi mật khẩu thành công",
     "Password copied to clipboard: {{password}}": "Mật khẩu đã sao chép vào clipboard: {{password}}",
+    "Password encryption requires HTTPS and a browser that supports Web Crypto.": "Để mã hóa mật khẩu, cần dùng HTTPS và trình duyệt hỗ trợ Web Crypto.",
     "Password has been copied to clipboard": "Mật khẩu đã được sao chép vào bộ nhớ tạm",
     "Password Login": "Đăng nhập bằng mật khẩu",
     "Password login has been disabled by administrator": "Quản trị viên đã tắt đăng nhập bằng mật khẩu",

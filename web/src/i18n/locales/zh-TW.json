@@ -4800,6 +4800,7 @@
     "Password authentication is disabled.": "密碼驗證已停用。",
     "Password changed successfully": "密碼更改成功",
     "Password copied to clipboard: {{password}}": "密碼已複製到剪貼簿：{{password}}",
+    "Password encryption requires HTTPS and a browser that supports Web Crypto.": "密碼加密需要 HTTPS 和支援 Web Crypto 的瀏覽器。",
     "Password has been copied to clipboard": "密碼已複製到剪貼簿",
     "Password Login": "密碼登入",
     "Password login has been disabled by administrator": "管理員關閉了密碼登入",

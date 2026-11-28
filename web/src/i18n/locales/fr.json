@@ -4800,6 +4800,7 @@
     "Password authentication is disabled.": "L’authentification par mot de passe est désactivée.",
     "Password changed successfully": "Mot de passe changé avec succès",
     "Password copied to clipboard: {{password}}": "Mot de passe copié dans le presse-papiers : {{password}}",
+    "Password encryption requires HTTPS and a browser that supports Web Crypto.": "Le chiffrement du mot de passe nécessite HTTPS et un navigateur compatible avec Web Crypto.",
     "Password has been copied to clipboard": "Le mot de passe a été copié dans le presse-papiers",
     "Password Login": "Connexion par mot de passe",
     "Password login has been disabled by administrator": "La connexion par mot de passe a été désactivée par l’administrateur",

@@ -27,7 +27,7 @@ func TestRechargeFunctionsShareSettlementInvariants(t *testing.T) {
 	require.NoError(t, err)
 
 	settlers := map[string]bool{
-		"RechargeEpay":         true,
+		"rechargeAmountTopUp":  true, // shared by Epay and Lantu
 		"Recharge":             true,
 		"ManualCompleteTopUp":  true,
 		"RechargeCreem":        true,

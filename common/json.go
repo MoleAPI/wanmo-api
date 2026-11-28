@@ -2,6 +2,7 @@ package common
 
 import (
 	"bytes"
+	stdjson "encoding/json"
 	"errors"
 	"io"
 
@@ -93,6 +94,28 @@ func DecodeJsonWithValidation(reader io.Reader, v any) error {
 
 func Marshal(v any) ([]byte, error) {
 	return kitutil.Marshal(v)
+}
+
+// CanonicalPaymentJSON preserves numbers and encodes sorted object keys without
+// HTML escaping to match NowPayments' signed payload format.
+func CanonicalPaymentJSON(data []byte) ([]byte, error) {
+	var object map[string]any
+	decoder := stdjson.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	if err := decoder.Decode(&object); err != nil {
+		return nil, err
+	}
+	var extra any
+	if object == nil || decoder.Decode(&extra) != io.EOF {
+		return nil, errors.New("expected one JSON object")
+	}
+	var output bytes.Buffer
+	encoder := stdjson.NewEncoder(&output)
+	encoder.SetEscapeHTML(false)
+	if err := encoder.Encode(object); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSuffix(output.Bytes(), []byte("\n")), nil
 }
 
 func IndentJson(data []byte) ([]byte, error) {

@@ -36,7 +36,7 @@ func SubscriptionRequestEpay(c fuego.ContextWithBody[dto.SubscriptionEpayPayRequ
 	if plan.PriceAmount < 0.01 {
 		return dto.Fail[dto.EpayPayResponse]("Plan amount is too low")
 	}
-	if !operation_setting.ContainsPayMethod(req.PaymentMethod) {
+	if !isEpayMethod(req.PaymentMethod) || !operation_setting.ContainsPayMethod(req.PaymentMethod) {
 		return dto.Fail[dto.EpayPayResponse]("Payment method does not exist")
 	}
 

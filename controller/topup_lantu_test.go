@@ -27,6 +27,11 @@ func (transport lanTuTestTransport) RoundTrip(req *http.Request) (*http.Response
 }
 
 func TestLanTuCheckoutAndSettlement(t *testing.T) {
+	testPaymentDatabaseMatrix(t, runLanTuCheckoutAndSettlement)
+}
+
+func testPaymentDatabaseMatrix(t *testing.T, test func(*testing.T)) {
+	t.Helper()
 	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
 		t.Run(dialect, func(t *testing.T) {
 			oldDB, oldLogDB := model.DB, model.LOG_DB
@@ -48,12 +53,13 @@ func TestLanTuCheckoutAndSettlement(t *testing.T) {
 				require.False(t, db.Migrator().HasTable(&model.TopUp{}), "the test needs an empty database")
 				require.False(t, db.Migrator().HasTable(&model.User{}), "the test needs an empty database")
 				require.False(t, db.Migrator().HasTable(&model.Log{}), "the test needs an empty database")
+				require.False(t, db.Migrator().HasTable(&model.SubscriptionOrder{}), "the test needs an empty database")
 				t.Cleanup(func() {
-					assert.NoError(t, db.Migrator().DropTable(&model.TopUp{}, &model.User{}, &model.Log{}))
+					assert.NoError(t, db.Migrator().DropTable(&model.TopUp{}, &model.User{}, &model.Log{}, &model.SubscriptionOrder{}))
 				})
 			}
-			require.NoError(t, model.DB.AutoMigrate(&model.TopUp{}, &model.User{}, &model.Log{}))
-			runLanTuCheckoutAndSettlement(t)
+			require.NoError(t, model.DB.AutoMigrate(&model.TopUp{}, &model.User{}, &model.Log{}, &model.SubscriptionOrder{}))
+			test(t)
 		})
 	}
 }
@@ -125,12 +131,12 @@ func runLanTuCheckoutAndSettlement(t *testing.T) {
 		return invoke(http.MethodPost, "/lantu/pay", fmt.Sprintf(`{"amount":2,"client":%q}`, client), "application/json", user.Id, RequestLanTuPay)
 	}
 	setting.LantuEnabled = false
-	require.Contains(t, checkout("native"), `"message":"error"`)
+	require.Contains(t, checkout("native"), `"success":false`)
 	require.Empty(t, tradeNo)
 	setting.LantuEnabled = true
 	require.Contains(t, checkout("native"), `"pay_link_kind":"qr_text"`)
 	require.NotEmpty(t, tradeNo)
-	require.Contains(t, invoke(http.MethodGet, "/status?trade_no="+tradeNo, "", "", other.Id, GetLanTuOrderStatus), `"message":"error"`)
+	require.Contains(t, invoke(http.MethodGet, "/status?trade_no="+tradeNo, "", "", other.Id, GetLanTuOrderStatus), `"success":false`)
 	require.Zero(t, queryCalls)
 
 	notify := func(total string, validSignature bool) string {

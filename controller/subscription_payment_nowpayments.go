@@ -2,7 +2,6 @@ package controller
 
 import (
 	"fmt"
-	"log"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -24,7 +23,7 @@ func SubscriptionRequestNowPaymentsPay(c fuego.ContextWithBody[dto.SubscriptionN
 	if !operation_setting.IsPaymentComplianceConfirmed() {
 		return dto.Fail[dto.NowPaymentsPayData]("Payment, redemption, subscription, and invitation reward features are disabled. The administrator must confirm compliance terms before enabling them.")
 	}
-	if !setting.NowPaymentsSubscriptionEnabled {
+	if !setting.NowPaymentsEnabled || !setting.NowPaymentsSubscriptionEnabled {
 		return dto.Fail[dto.NowPaymentsPayData]("Payment channel is not supported")
 	}
 	req, err := c.Body()
@@ -68,17 +67,25 @@ func SubscriptionRequestNowPaymentsPay(c fuego.ContextWithBody[dto.SubscriptionN
 	reference := fmt.Sprintf("sub-nowpayments-ref-%d-%d-%s", user.Id, time.Now().UnixMilli(), randstr.String(4))
 	referenceId := NowPaymentsSubOrderRefPrefx + common.Sha1([]byte(reference))
 
-	returnURL := paymentReturnPath(ginCtx, "/console/subscription")
-	payLink, err := genNowPaymentsInvoice(ginCtx, referenceId, applyNowPaymentsFeeSurcharge(plan.PriceAmount), returnURL, returnURL, fmt.Sprintf("new-api subscription %s", plan.Title))
+	currency := plan.Currency
+	invoiceTotal, err := nowPaymentsInvoiceTotal(plan.PriceAmount, currency)
 	if err != nil {
-		log.Println("failed to create NowPayments subscription invoice:", err)
+		return dto.Fail[dto.NowPaymentsPayData](err.Error())
+	}
+	returnURL := paymentReturnPath(ginCtx, "/wallet")
+	invoiceID, payLink, err := genNowPaymentsInvoice(ginCtx, referenceId, invoiceTotal, currency, returnURL, returnURL, "Subscription")
+	if err != nil {
 		return dto.Fail[dto.NowPaymentsPayData]("Failed to start payment")
 	}
 
 	order := &model.SubscriptionOrder{
-		UserId:          userId,
-		PlanId:          plan.Id,
-		Money:           plan.PriceAmount,
+		UserId:       userId,
+		PlanId:       plan.Id,
+		Money:        plan.PriceAmount,
+		ChargedMoney: invoiceTotal,
+		PaymentCheckout: model.PaymentCheckout{
+			CheckoutID: invoiceID, CheckoutCurrency: currency,
+		},
 		TradeNo:         referenceId,
 		PaymentMethod:   PaymentMethodNowPayments,
 		PaymentProvider: model.PaymentProviderNowPayments,

@@ -140,6 +140,7 @@ func InitOptionMap() {
 	common.OptionMap["ModerationFailOpen"] = strconv.FormatBool(setting.ModerationFailOpen)
 	common.OptionMap["ModerationMaxInputChars"] = strconv.Itoa(setting.ModerationMaxInputChars)
 	common.OptionMap["NowPaymentsEnabled"] = strconv.FormatBool(setting.NowPaymentsEnabled)
+	common.OptionMap["NowPaymentsCurrency"] = setting.NowPaymentsCurrency
 	common.OptionMap["NowPaymentsApiKey"] = setting.NowPaymentsApiKey
 	common.OptionMap["NowPaymentsIpnSecret"] = setting.NowPaymentsIpnSecret
 	common.OptionMap["NowPaymentsSandbox"] = strconv.FormatBool(setting.NowPaymentsSandbox)
@@ -366,6 +367,16 @@ func validateOptionValue(key string, value string) error {
 		return err
 	}
 	switch key {
+	case "LantuMinTopUp":
+		n, err := strconv.ParseInt(value, 10, strconv.IntSize)
+		if err != nil || n <= 0 || n > common.MaxWalletQuota {
+			return common.NewMessage("Invalid top-up amount")
+		}
+	case "NowPaymentsCurrency":
+		currency := strings.ToLower(strings.TrimSpace(value))
+		if len(currency) != 3 || strings.ContainsFunc(currency, func(r rune) bool { return r < 'a' || r > 'z' }) {
+			return common.NewMessage("Invalid payment currency")
+		}
 	case "EmailProvider", "ResendApiKey", "ResendFrom", "GentleMailApiKey", "GentleMailBaseURL", "GentleMailFrom":
 		if key == "EmailProvider" && value != "smtp" && value != "resend" && value != "gentlemail" {
 			return common.NewMessage("Email sending method must be SMTP, Resend, or GentleMail")
@@ -795,6 +806,8 @@ func updateOptionMap(key string, value string) (err error) {
 		setting.ModerationFailOpen = value == "true"
 	case "ModerationMaxInputChars":
 		setting.ModerationMaxInputChars, _ = strconv.Atoi(value)
+	case "NowPaymentsCurrency":
+		setting.NowPaymentsCurrency = strings.ToUpper(strings.TrimSpace(value))
 	case "NowPaymentsApiKey":
 		setting.NowPaymentsApiKey = value
 	case "NowPaymentsIpnSecret":

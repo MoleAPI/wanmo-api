@@ -21,10 +21,8 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting"
-	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/go-fuego/fuego"
-	"github.com/shopspring/decimal"
 )
 
 const (
@@ -117,13 +115,9 @@ func lanTuQuote(userID int, group string, requested int64) (int64, float64, erro
 	if err := checkTopUpQuota(userID, requested); err != nil {
 		return 0, 0, err
 	}
-	amount := requested
-	if operation_setting.GetQuotaDisplayType() == operation_setting.QuotaDisplayTypeTokens {
-		units := decimal.NewFromInt(requested).Div(decimal.NewFromFloat(common.QuotaPerUnit))
-		if !units.Equal(units.Truncate(0)) {
-			return 0, 0, errors.New("Token top-up amount must correspond to whole credit units")
-		}
-		amount = units.IntPart()
+	amount, err := normalizeCurrencyTopUpAmount(requested)
+	if err != nil {
+		return 0, 0, err
 	}
 	if group == "" {
 		var err error
@@ -177,7 +171,7 @@ func RequestLanTuPay(c *gin.Context) {
 	payMoney, _ = strconv.ParseFloat(payMoneyText, 64)
 	callbackURL := common.BuildURL(service.GetCallbackAddress(), "/api/user/lantu/notify")
 	returnURL := paymentReturnPath(c, "/wallet")
-	if !validLanTuPayLink(callbackURL, false) || (client == "h5" && !validLanTuPayLink(returnURL, false)) {
+	if !validHostedPaymentURL(callbackURL) || (client == "h5" && !validHostedPaymentURL(returnURL)) {
 		lanTuCheckoutError(c, "Callback URL configuration error")
 		return
 	}
@@ -239,7 +233,7 @@ func RequestLanTuPay(c *gin.Context) {
 }
 
 func lanTuCheckoutError(c *gin.Context, message string) {
-	c.JSON(http.StatusOK, gin.H{"message": "error", "data": message})
+	c.JSON(http.StatusOK, gin.H{"success": false, "message": message})
 }
 
 func getLanTuMinTopUp() int64 {
@@ -257,7 +251,7 @@ func createLanTuOrder(ctx context.Context, path string, form url.Values) (string
 
 	if path == lanTuJumpH5Path {
 		var payLink string
-		if err := common.Unmarshal(response.Data, &payLink); err != nil || !validLanTuPayLink(payLink, false) {
+		if err := common.Unmarshal(response.Data, &payLink); err != nil || !validHostedPaymentURL(payLink) {
 			return "", "", errors.New("invalid upstream payment link")
 		}
 		return payLink, "url", nil
@@ -267,24 +261,13 @@ func createLanTuOrder(ctx context.Context, path string, form url.Values) (string
 	if err := common.Unmarshal(response.Data, &data); err != nil {
 		return "", "", errors.New("invalid upstream payment response")
 	}
-	if validLanTuPayLink(data.QRCodeURL, false) {
+	if validHostedPaymentURL(data.QRCodeURL) {
 		return data.QRCodeURL, "qr_image", nil
 	}
-	if validLanTuPayLink(data.CodeURL, true) {
+	if strings.HasPrefix(data.CodeURL, "weixin://") || validHostedPaymentURL(data.CodeURL) {
 		return data.CodeURL, "qr_text", nil
 	}
 	return "", "", errors.New("invalid upstream payment link")
-}
-
-func validLanTuPayLink(raw string, allowWeChat bool) bool {
-	parsed, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil {
-		return false
-	}
-	if allowWeChat && parsed.Scheme == "weixin" {
-		return true
-	}
-	return parsed.Scheme == "https" && parsed.Hostname() != "" && parsed.User == nil
 }
 
 func lanTuPostForm(ctx context.Context, path string, form url.Values, result any) error {
@@ -372,6 +355,7 @@ func completeLanTuCallback(c *gin.Context) bool {
 }
 
 func GetLanTuOrderStatus(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
 	tradeNo := c.Query("trade_no")
 	userID := c.GetInt("id")
 	topUp := model.GetTopUpByTradeNo(tradeNo)

@@ -3,10 +3,12 @@ package service
 import (
 	"context"
 	"fmt"
+	"math"
 	"strings"
 
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/setting"
+	"github.com/shopspring/decimal"
 	pancake "github.com/waffo-com/waffo-pancake-sdk-go"
 )
 
@@ -200,6 +202,19 @@ func VerifyConfiguredWaffoPancakeWebhook(payload string, signatureHeader string)
 	}, nil
 }
 
+func validatePancakeCheckout(event *WaffoPancakeWebhookEvent, expected float64) error {
+	if event.Data.OrderID == "" || !strings.EqualFold(event.Data.Currency, "USD") ||
+		expected < 0.01 || math.IsNaN(expected) || math.IsInf(expected, 0) ||
+		len(event.Data.Amount) > 32 || strings.ContainsAny(event.Data.Amount, "eE") {
+		return fmt.Errorf("invalid Waffo Pancake order, amount or currency")
+	}
+	amount, err := decimal.NewFromString(event.Data.Amount)
+	if err != nil || !amount.Equal(decimal.NewFromFloat(expected).Round(2)) {
+		return fmt.Errorf("Waffo Pancake payment amount mismatch")
+	}
+	return nil
+}
+
 // ResolveWaffoPancakeTradeNo maps a verified webhook event to a local TopUp
 // trade_no via OrderMerchantExternalID, and rejects buyer-identity mismatches.
 func ResolveWaffoPancakeTradeNo(event *WaffoPancakeWebhookEvent) (string, error) {
@@ -213,6 +228,9 @@ func ResolveWaffoPancakeTradeNo(event *WaffoPancakeWebhookEvent) (string, error)
 	topUp := model.GetTopUpByTradeNo(tradeNo)
 	if topUp == nil || topUp.PaymentProvider != model.PaymentProviderWaffoPancake {
 		return "", fmt.Errorf("waffo pancake order not found for tradeNo=%s", tradeNo)
+	}
+	if err := validatePancakeCheckout(event, topUp.Money); err != nil {
+		return "", err
 	}
 	expectedIdentity := WaffoPancakeBuyerIdentityFromUserID(topUp.UserId)
 	actualIdentity := strings.TrimSpace(event.Data.MerchantProvidedBuyerIdentity)
@@ -240,6 +258,9 @@ func ResolveWaffoPancakeSubscriptionTradeNo(event *WaffoPancakeWebhookEvent) (st
 	order := model.GetSubscriptionOrderByTradeNo(tradeNo)
 	if order == nil || order.PaymentProvider != model.PaymentProviderWaffoPancake {
 		return "", fmt.Errorf("waffo pancake subscription order not found for tradeNo=%s", tradeNo)
+	}
+	if err := validatePancakeCheckout(event, order.Money); err != nil {
+		return "", err
 	}
 	expectedIdentity := WaffoPancakeBuyerIdentityFromUserID(order.UserId)
 	actualIdentity := strings.TrimSpace(event.Data.MerchantProvidedBuyerIdentity)

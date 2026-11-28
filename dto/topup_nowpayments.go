@@ -1,5 +1,7 @@
 package dto
 
+import "github.com/QuantumNous/new-api/common"
+
 type NowPaymentsPayRequest struct {
 	Amount        int64  `json:"amount"`
 	PaymentMethod string `json:"payment_method"`
@@ -24,9 +26,11 @@ type NowPaymentsInvoiceRequest struct {
 }
 
 type NowPaymentsInvoiceResponse struct {
-	Id         string `json:"id"`
-	InvoiceURL string `json:"invoice_url"`
-	OrderId    string `json:"order_id"`
+	Id            common.RawMessage `json:"id"`
+	InvoiceURL    string            `json:"invoice_url"`
+	OrderId       string            `json:"order_id"`
+	PriceAmount   float64           `json:"price_amount"`
+	PriceCurrency string            `json:"price_currency"`
 }
 
 type NowPaymentsWebhookEvent struct {

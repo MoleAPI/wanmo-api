@@ -243,8 +243,9 @@ func SendEmailVerification(c fuego.ContextWithParams[dto.EmailParams]) (dto.Mess
 		}
 	}
 
+	// The public response is identical for an existing address or a delivery failure.
 	if model.IsEmailAlreadyTaken(p.Email) {
-		return dto.FailMsg("Email address is already taken")
+		return dto.Msg("")
 	}
 	code := common.GenerateVerificationCode(6)
 	common.RegisterVerificationCodeWithKey(p.Email, code, common.EmailVerificationPurpose)
@@ -262,7 +263,6 @@ func SendEmailVerification(c fuego.ContextWithParams[dto.EmailParams]) (dto.Mess
 	err = common.SendEmail(subject, p.Email, content)
 	if err != nil {
 		common.SysError("failed to send email verification: " + err.Error())
-		return dto.FailMsg("Failed to send email, please try again later")
 	}
 	return dto.Msg("")
 }
@@ -304,7 +304,6 @@ func SendPasswordResetEmail(c fuego.ContextWithParams[dto.EmailParams]) (dto.Mes
 			i18n.Translate(lang, i18n.MsgEmailPasswordResetValidity, map[string]any{"Minutes": common.VerificationValidMinutes}))
 		if err := common.SendEmail(subject, p.Email, content); err != nil {
 			common.SysError("failed to send password reset email: " + err.Error())
-			return dto.FailMsg("Failed to send email, please try again later")
 		}
 	} else if !errors.Is(err, model.ErrEmailNotFound) {
 		common.SysError("failed to send password reset email: " + err.Error())

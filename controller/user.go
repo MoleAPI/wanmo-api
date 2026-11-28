@@ -55,29 +55,42 @@ func GetPasswordEncryptionKey(c *gin.Context) {
 // Login uses *gin.Context because setupLogin writes session + JSON directly
 func Login(c *gin.Context) {
 	if !common.PasswordLoginEnabled {
+		middleware.MarkPasswordLoginFailure(c, "password_login_disabled")
 		common.ApiError(c, common.NewMessage("Password login has been disabled by administrator"))
 		return
 	}
 	var loginRequest dto.LoginRequest
 	err := common.DecodeJson(c.Request.Body, &loginRequest)
 	if err != nil {
+		middleware.MarkPasswordLoginFailure(c, "invalid_parameters")
 		common.ApiError(c, common.NewMessage("Invalid parameters"))
 		return
 	}
-	username := loginRequest.Username
+	username := strings.TrimSpace(loginRequest.Username)
+	if username == "" {
+		middleware.MarkPasswordLoginFailure(c, "invalid_parameters")
+		common.ApiError(c, common.NewMessage("Invalid parameters"))
+		return
+	}
+	if !middleware.CheckPasswordLogin(c, username) {
+		return
+	}
 	password := loginRequest.Password
 	if common.PasswordLoginEncryptionEnabled {
 		if loginRequest.PasswordEncrypted == "" || loginRequest.EncryptionKeyID == "" {
+			middleware.MarkPasswordLoginFailure(c, "invalid_parameters")
 			common.ApiErrorT(c, "Invalid parameters")
 			return
 		}
 		password, err = common.DecryptPassword(loginRequest.PasswordEncrypted, loginRequest.EncryptionKeyID)
 		if err != nil {
+			middleware.MarkPasswordLoginFailure(c, "invalid_credentials")
 			common.ApiErrorT(c, "Username or password is incorrect, or user has been banned")
 			return
 		}
 	}
-	if username == "" || password == "" {
+	if password == "" {
+		middleware.MarkPasswordLoginFailure(c, "invalid_parameters")
 		common.ApiError(c, common.NewMessage("Invalid parameters"))
 		return
 	}
@@ -89,18 +102,22 @@ func Login(c *gin.Context) {
 	if err != nil {
 		switch {
 		case errors.Is(err, model.ErrDatabase):
-			common.SysLog(common.LogText("Login database error for user %s: %v", username, err))
+			middleware.MarkPasswordLoginFailure(c, "database_error")
 			common.ApiErrorT(c, "Database error, please contact the administrator")
 		case errors.Is(err, model.ErrUserEmptyCredentials):
+			middleware.MarkPasswordLoginFailure(c, "invalid_parameters")
 			common.ApiError(c, common.NewMessage("Invalid parameters"))
 		case errors.Is(err, model.ErrUserDisabled):
+			middleware.MarkPasswordLoginFailure(c, "account_disabled")
 			common.ApiError(c, common.NewMessage("This account is suspended. Contact support@unorouter.com if you think this is a mistake."))
 		default:
+			middleware.MarkPasswordLoginFailure(c, "invalid_credentials")
 			common.ApiErrorT(c, "Username or password is incorrect, or user has been banned")
 		}
 		return
 	}
 
+	middleware.MarkPasswordLoginVerified(c)
 	setupLogin(&user, nil, c)
 }
 
@@ -130,7 +147,7 @@ func loginMethodFromContext(c *gin.Context) string {
 	}
 }
 
-// recordLoginAudit 记录登录成功审计日志（对所有用户启用，仅记录成功，不记录失败）。
+// recordLoginAudit 记录已签发会话的登录事件。
 func recordLoginAudit(user *model.User, c *gin.Context) {
 	method := loginMethodFromContext(c)
 	ip := c.ClientIP()
@@ -226,6 +243,7 @@ func backfillRegisterIp(user *model.User, c *gin.Context) {
 func setupLogin(user *model.User, migration *service.LegacyGitHubMigration, c *gin.Context) {
 	challenge, err := service.StartLoginVerification(user, loginMethodFromContext(c), migration)
 	if err != nil {
+		middleware.MarkPasswordLoginFailure(c, "verification_unavailable")
 		writeSecurityOperationError(c, err)
 		return
 	}
@@ -239,12 +257,14 @@ func setupLogin(user *model.User, migration *service.LegacyGitHubMigration, c *g
 
 func setupLoginAtAuthVersion(user *model.User, expectedAuthVersion int64, c *gin.Context) {
 	if user == nil || user.Id <= 0 || user.Status != common.UserStatusEnabled {
+		middleware.MarkPasswordLoginFailure(c, "account_disabled")
 		common.ApiErrorT(c, "User has been banned")
 		return
 	}
 	backfillRegisterIp(user, c)
 	currentUser, err := model.GetUserById(user.Id, false)
 	if err != nil {
+		middleware.MarkPasswordLoginFailure(c, "account_lookup_failed")
 		common.ApiError(c, err)
 		return
 	}
@@ -266,6 +286,7 @@ func setupLoginAtAuthVersion(user *model.User, expectedAuthVersion int64, c *gin
 		)
 	}
 	if err != nil {
+		middleware.MarkPasswordLoginFailure(c, "session_creation_failed")
 		writeAuthSessionError(c, err)
 		return
 	}

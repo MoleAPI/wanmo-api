@@ -169,11 +169,11 @@ func TestNowPaymentsBoundPaymentAndRefund(t *testing.T) {
 			return recorder.Code
 		}
 		payload := map[string]any{
-			"order_id": order.TradeNo, "payment_id": 123, "invoice_id": 111, "payment_status": "finished",
-			"price_amount": 15.16, "price_currency": "eur", "pay_currency": "ltc", "pay_amount": 0.1, "actually_paid": 0.1,
+			"order_id": order.TradeNo, "payment_id": "123", "invoice_id": "111", "payment_status": "finished",
+			"price_amount": "15.16", "price_currency": "eur", "pay_currency": "ltc", "pay_amount": 0.1, "actually_paid": "0.1",
 		}
 		assert.Equal(t, http.StatusUnauthorized, deliver(payload, false))
-		for field, badValue := range map[string]any{"invoice_id": 112, "price_currency": "usd", "price_amount": 0.01} {
+		for field, badValue := range map[string]any{"invoice_id": 112, "price_currency": "usd", "price_amount": "15.160000000000000001"} {
 			invalid := maps.Clone(payload)
 			invalid[field] = badValue
 			assert.Equal(t, http.StatusBadRequest, deliver(invalid, true), field)
@@ -181,6 +181,10 @@ func TestNowPaymentsBoundPaymentAndRefund(t *testing.T) {
 		got := model.GetTopUpByTradeNo(order.TradeNo)
 		require.Equal(t, common.TopUpStatusPending, got.Status)
 		require.Empty(t, got.ProviderPaymentId)
+		unpaid := maps.Clone(payload)
+		unpaid["payment_id"], unpaid["payment_status"], unpaid["actually_paid"] = 999, "waiting", 0
+		require.Equal(t, http.StatusOK, deliver(unpaid, true))
+		require.Empty(t, model.GetTopUpByTradeNo(order.TradeNo).ProviderPaymentId)
 		underpaid := maps.Clone(payload)
 		underpaid["actually_paid"] = 0.025
 		require.Equal(t, http.StatusOK, deliver(underpaid, true))

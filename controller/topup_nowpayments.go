@@ -186,7 +186,7 @@ func genNowPaymentsInvoice(c *gin.Context, referenceID string, money float64, cu
 		(link.Hostname() != "nowpayments.io" && !strings.HasSuffix(link.Hostname(), ".nowpayments.io")) ||
 		(invoice.OrderId != "" && invoice.OrderId != referenceID) ||
 		(invoice.PriceCurrency != "" && !strings.EqualFold(invoice.PriceCurrency, currency)) ||
-		(invoice.PriceAmount != 0 && !paymentMoneyMatches(money, strconv.FormatFloat(invoice.PriceAmount, 'f', -1, 64))) {
+		(len(invoice.PriceAmount) != 0 && !paymentMoneyMatches(money, common.JsonRawMessageToString(invoice.PriceAmount))) {
 		return "", "", errors.New("NowPayments invoice did not match order")
 	}
 	return invoiceID, link.String(), nil
@@ -320,6 +320,11 @@ func settleNowPaymentsEvent(ctx context.Context, event *dto.NowPaymentsWebhookEv
 		logger.LogWarn(ctx, fmt.Sprintf("NowPayments invoice did not match order trade_no=%s %s", ref, source))
 		return http.StatusBadRequest
 	}
+	if order.ProviderPaymentId == "" && event.ActuallyPaid == 0 &&
+		(event.PaymentStatus == "waiting" || event.PaymentStatus == "confirming") {
+		// An unpaid invoice can have several attempts as the buyer changes coins.
+		return http.StatusOK
+	}
 	if order.ProviderPaymentId == "" {
 		var err error
 		if isSubscription {
@@ -393,7 +398,7 @@ func nowPaymentsInvoiceMatches(order *model.TopUp, event *dto.NowPaymentsWebhook
 		return false
 	}
 	if order.ChargedMoney > 0 {
-		return paymentMoneyMatches(order.ChargedMoney, strconv.FormatFloat(event.PriceAmount, 'f', -1, 64))
+		return paymentMoneyMatches(order.ChargedMoney, event.PriceAmountText)
 	}
 	// Older invoices used an unrounded surcharge and did not store its total.
 	expected := applyNowPaymentsFeeSurcharge(order.Money, currency)

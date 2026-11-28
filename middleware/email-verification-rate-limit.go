@@ -2,8 +2,11 @@ package middleware
 
 import (
 	"net/http"
+	"strconv"
+	"strings"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/model"
 
 	"github.com/gin-gonic/gin"
 )
@@ -12,6 +15,8 @@ const (
 	EmailVerificationRateLimitMark = "EV"
 	EmailVerificationMaxRequests   = 2  // 30秒内最多2次
 	EmailVerificationDuration      = 30 // 30秒时间窗口
+	emailRecipientMaxRequests      = 3
+	emailRecipientDuration         = 10 * 60
 )
 
 func redisEmailVerificationRateLimiter(c *gin.Context) {
@@ -36,6 +41,41 @@ func redisEmailVerificationRateLimiter(c *gin.Context) {
 	}
 
 	common.ApiErrorStatus(c, http.StatusTooManyRequests, common.NewMessage("Please wait {{seconds}} seconds before requesting another verification code.", map[string]any{"seconds": waitSeconds}))
+	c.Abort()
+}
+
+// EmailRecipientRateLimit shares a recipient's budget across both public mail endpoints.
+func EmailRecipientRateLimit() gin.HandlerFunc {
+	inMemoryRateLimiter.Init(common.RateLimitKeyExpirationDuration)
+	return func(c *gin.Context) {
+		email := model.NormalizeEmail(c.Query("email"))
+		if common.Validate.Var(email, "required,email") != nil {
+			return
+		}
+		local, domain, _ := strings.Cut(email, "@")
+		if domain == "gmail.com" || domain == "googlemail.com" {
+			local, _, _ = strings.Cut(local, "+")
+			email = strings.ReplaceAll(local, ".", "") + "@gmail.com"
+		}
+		key := redisRateLimitNamespace + ":email:recipient:" + common.GenerateHMAC("email-recipient:"+email)
+		if common.RedisEnabled {
+			allowed, _, ttl, err := redisFixedWindowTake(c.Request.Context(), key, emailRecipientMaxRequests, emailRecipientDuration)
+			if err == nil {
+				if !allowed {
+					writeAuthRateLimited(c, max(ttl, 1))
+				}
+				return
+			}
+		}
+		if !inMemoryRateLimiter.Request(key, emailRecipientMaxRequests, emailRecipientDuration) {
+			writeAuthRateLimited(c, emailRecipientDuration)
+		}
+	}
+}
+
+func writeAuthRateLimited(c *gin.Context, retryAfterSeconds int64) {
+	c.Header("Retry-After", strconv.FormatInt(retryAfterSeconds, 10))
+	common.ApiErrorStatus(c, http.StatusTooManyRequests, common.NewMessage("Please try again later."))
 	c.Abort()
 }
 

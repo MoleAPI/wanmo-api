@@ -16,6 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { Link } from '@tanstack/react-router'
 import { Search, Copy, Check, ChevronLeft, ChevronRight } from 'lucide-react'
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
@@ -32,7 +33,7 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from '@/components/ui/alert-dialog'
-import { Button } from '@/components/ui/button'
+import { Button, buttonVariants } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import {
@@ -53,6 +54,7 @@ import {
   getStatusConfig,
   getPaymentMethodName,
   formatTimestamp,
+  usesProviderInvoice,
 } from '../../lib/billing'
 
 interface BillingHistoryDialogProps {
@@ -264,6 +266,23 @@ export function BillingHistoryDialog({
                           </div>
                         </div>
                       </div>
+
+                      {record.status === 'success' && (
+                        <div className='mt-4 flex justify-end'>
+                          <Link
+                            to='/invoice/$invoiceId'
+                            params={{ invoiceId: String(record.id) }}
+                            className={buttonVariants({
+                              variant: 'outline',
+                              size: 'sm',
+                            })}
+                          >
+                            {usesProviderInvoice(record)
+                              ? t('View invoice')
+                              : t('View receipt')}
+                          </Link>
+                        </div>
+                      )}
 
                       {/* Admin Actions */}
                       {isAdmin && record.status === 'pending' && (

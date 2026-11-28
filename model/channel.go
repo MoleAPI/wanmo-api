@@ -1701,3 +1701,25 @@ func SaveProbeState(channelID int, source ProbeStateSource, update func(state *c
 	}
 	return after, nil
 }
+
+// ListChannelsByTagPrefix pages through the channels whose tag starts with
+// tagPrefix (every channel when it is empty), ordered by id, with the fields
+// a health summary needs: id, name, tag, status, models and other_info.
+func ListChannelsByTagPrefix(tagPrefix string, offset int, limit int) ([]*Channel, int64, error) {
+	base := func() *gorm.DB {
+		query := DB.Model(&Channel{})
+		if tagPrefix != "" {
+			pattern := strings.NewReplacer("!", "!!", "%", "!%", "_", "!_").Replace(tagPrefix) + "%"
+			query = query.Where("tag LIKE ? ESCAPE '!'", pattern)
+		}
+		return query
+	}
+	var total int64
+	if err := base().Count(&total).Error; err != nil {
+		return nil, 0, err
+	}
+	channels := make([]*Channel, 0, limit)
+	err := base().Select("id", "name", "tag", "status", "models", "other_info").
+		Order("id").Offset(offset).Limit(limit).Find(&channels).Error
+	return channels, total, err
+}

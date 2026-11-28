@@ -314,6 +314,24 @@ func (s *State) ManualEnable(model string, by int, now int64) ModelState {
 	return s.setModelState(model, state)
 }
 
+// ClearAuto drops the automatic state of a model: the pause, its strikes,
+// the probe schedule and any probation. A manual disable stays as it is, so
+// a manually disabled model stays blocked.
+func (s *State) ClearAuto(model string) ModelState {
+	state := s.modelState(model)
+	if !state.ManualDisabled {
+		state.Status = StatusHealthy
+	}
+	state.AutoPaused = false
+	state.PauseReason = ""
+	state.PausedAt = 0
+	state.NextProbeAt = 0
+	state.Strikes = 0
+	state.PassStreak = 0
+	state.ProbationUntil = 0
+	return s.setModelState(model, state)
+}
+
 func (s *State) modelState(model string) ModelState {
 	if s.Models == nil {
 		s.Models = make(map[string]ModelState)

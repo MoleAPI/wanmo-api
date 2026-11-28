@@ -45,6 +45,11 @@ type UpstreamClass struct {
 	// Window skips the lane for this long with no strike: a quota that refills on
 	// the clock is spent, not failing, so the doubling Cooldown ladder is wrong for it.
 	Window time.Duration
+	// Model marks a fault of the requested model, not of the lane: the other
+	// models of the channel are healthy. It fails over and is handed to the model
+	// breaker (ClassifyFault scope model). With the breaker off, the relay still
+	// pulls the channel at once as it always did.
+	Model bool
 }
 
 type upstreamRule struct {
@@ -94,7 +99,10 @@ var upstreamRules = []upstreamRule{
 	{markers: []string{"熔断冷却"}, class: UpstreamClass{Known: true, Failover: true, DisableNow: true}, userMessage: "The provider put this route into a cooldown. We have taken it out of rotation, so retry and another provider will pick it up."},
 	// Reseller, lane-fatal states: capability blocked, price raised and the pin
 	// suspended, our token refused, model gone from the merchant.
-	{markers: []string{"暂时无法访问该商家的上游能力", "上调了价格", "账号或令牌状态不允许", "未开放或找不到该模型"}, class: UpstreamClass{Known: true, Failover: true, DisableNow: true}, userMessage: "This provider can no longer serve this model. We have removed it from rotation, so retry and another provider will take it."},
+	{markers: []string{"暂时无法访问该商家的上游能力", "上调了价格", "账号或令牌状态不允许"}, class: UpstreamClass{Known: true, Failover: true, DisableNow: true}, userMessage: "This provider can no longer serve this model. We have removed it from rotation, so retry and another provider will take it."},
+	// Reseller, the model is gone from the merchant: one model of the lane, not the
+	// lane. It used to disable the whole channel with every healthy model on it.
+	{markers: []string{"未开放或找不到该模型"}, class: UpstreamClass{Known: true, Failover: true, Model: true}, userMessage: "This provider can no longer serve this model. We have removed it from rotation, so retry and another provider will take it."},
 	// Reseller, pinned merchant busy or cooling (masked as 400 a third of the time)
 	// and merchant rejecting the request's parameters or capability: a sibling
 	// merchant serves the same body, and a lane doing this all day is dead.
@@ -368,7 +376,11 @@ func ClassifyUpstreamError(err *types.NewAPIError) UpstreamClass {
 		// not come back on a retry, so the lane leaves until the retest passes.
 		return UpstreamClass{Known: true, Failover: true, DisableNow: true}
 	case err.StatusCode == 410:
-		// Gone is permanent by definition: the route or model will not return.
+		// Gone is permanent by definition: the route or model will not return. A
+		// 410 that names a model is that model's fault, not the lane's.
+		if strings.Contains(strings.ToLower(err.Error()), "model") {
+			return UpstreamClass{Known: true, Failover: true, Model: true}
+		}
 		return UpstreamClass{Known: true, Failover: true, DisableNow: true}
 	case err.StatusCode == 401:
 		// Users authenticate with us, so an upstream 401 is our own key. DisableNow also

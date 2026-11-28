@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -19,6 +20,7 @@ import (
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/notify"
+	"github.com/QuantumNous/new-api/pkg/channelprobe"
 	pluginruntime "github.com/QuantumNous/new-api/pkg/jsplugin"
 	perfmetrics "github.com/QuantumNous/new-api/pkg/perf_metrics"
 	"github.com/QuantumNous/new-api/relay"
@@ -695,6 +697,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			// channel.Id, not relayInfo.ChannelId: image task channels succeed
 			// without InitChannelMeta, so relayInfo.ChannelMeta can still be nil here.
 			service.RecordChannelSuccess(channel.Id)
+			service.RecordModelSuccess(channel.Id, c.GetString("original_model"))
 			if cleared := service.RecordLanePromptServed(channel.Id, relayInfo.GetEstimatePromptTokens()); cleared > 0 {
 				logger.LogInfo(c, fmt.Sprintf("channel-guard: lane #%d (%s) served %d tokens, cleared %d long-prompt stall(s)", channel.Id, channel.Name, relayInfo.GetEstimatePromptTokens(), cleared))
 			}
@@ -1194,6 +1197,36 @@ func processChannelError(c *gin.Context, channelError types.ChannelError, err *t
 	// The upstream's own text decides before the status-code rules: a rate limit
 	// counts nothing, a lane-fatal state disables now, the rest feeds the guard.
 	class := service.ClassifyUpstreamError(err)
+	// A fault of one model goes to the model breaker. With the breaker on it is
+	// the breaker's alone and the channel guard below never sees it; off, the
+	// breaker only observes and the channel keeps its old handling, so turning
+	// the switch off restores exactly the previous behavior.
+	modelName := c.GetString("original_model")
+	breakerOn := operation_setting.GetMonitorSetting().ModelBreakerEnabled
+	fault := service.ClassifyFault(err, service.FaultContext{ChannelID: channelError.ChannelId, IsMultiKey: channelError.IsMultiKey, Model: modelName})
+	modelScoped := fault.Scope == service.ScopeModel && modelName != ""
+	if modelScoped {
+		modelFault := service.ModelFault{
+			ChannelID: channelError.ChannelId,
+			Model:     modelName,
+			RequestID: c.GetString(common.RequestIdKey),
+			Decision:  fault,
+			Failure: channelprobe.Failure{
+				OccurredAt: service.ModelBreakerNow(),
+				StatusCode: err.StatusCode,
+				ErrorCode:  string(err.GetErrorCode()),
+				ErrorType:  string(err.GetErrorType()),
+			},
+		}
+		gopool.Go(func() {
+			if outcome := service.RecordModelFault(context.Background(), modelFault); outcome.Action != service.ModelActionCounted && outcome.Action != service.ModelActionNone {
+				common.SysLog(fmt.Sprintf("model-breaker: channel #%d model %s: %s (trigger %s)", modelFault.ChannelID, modelFault.Model, outcome.Action, outcome.Trigger))
+			}
+		})
+	}
+	if class.Model && !breakerOn {
+		class.DisableNow = true
+	}
 	if err.GetErrorCode() == types.ErrorCodeChannelResponseTimeExceeded {
 		if stalled, cacheErr := model.CacheGetChannel(channelError.ChannelId); cacheErr == nil && stalled != nil {
 			service.RecordHostStall(service.UpstreamHostOf(stalled.GetBaseURL()), channelError.ChannelId)
@@ -1254,6 +1287,11 @@ func processChannelError(c *gin.Context, channelError types.ChannelError, err *t
 			channelError.ChannelId, c.GetString("original_model"), err.GetErrorCode(), err.StatusCode))
 		shouldDisable = false
 	}
+	// The model breaker owns a model fault while it is on: neither the channel
+	// window nor an instant disable counts it against the other models.
+	if breakerOn && modelScoped {
+		shouldDisable = false
+	}
 	// A single upstream fault is not evidence a channel is dead. Require the failure
 	// to be a sustained share of the channel's recent traffic before pulling it, so a
 	// capacity blip on a busy lane fails over instead of removing it for everyone.
@@ -1280,7 +1318,7 @@ func processChannelError(c *gin.Context, channelError types.ChannelError, err *t
 	// A relapse on probation is pulled even here: one tiny probe re-enabled it, and
 	// that probe's success kept the dead check below from ever firing (one kimi-k3 lane
 	// cycled 190 probes an hour while real requests failed on 2026-09-24).
-	if shouldDisable && rateGated && !service.InChannelProbation(channelError.ChannelId) && !service.HasEnabledSiblingUpstream(c.GetString("original_model"), channelError.ChannelId, c.GetString(string(constant.ContextKeyChannelBaseUrl))) {
+	if shouldDisable && rateGated && !service.InChannelProbation(channelError.ChannelId) && !service.HasEnabledSiblingUpstream(modelName, channelError.ChannelId, c.GetString(string(constant.ContextKeyChannelBaseUrl))) {
 		if dfails, doks, dead := service.SoleLaneDead(channelError.ChannelId); dead {
 			logger.LogInfo(c, fmt.Sprintf("channel-guard: last upstream serving %s but dead: fail=%d ok=%d, disabling channel #%d (%s) status=%d code=%s",
 				c.GetString("original_model"), dfails, doks, channelError.ChannelId, channelError.ChannelName, err.StatusCode, err.GetErrorCode()))
@@ -1324,7 +1362,6 @@ func processChannelError(c *gin.Context, channelError types.ChannelError, err *t
 		// 保存错误日志到mysql中
 		userId := c.GetInt("id")
 		tokenName := c.GetString("token_name")
-		modelName := c.GetString("original_model")
 		tokenId := c.GetInt("token_id")
 		userGroup := c.GetString("group")
 		other := model.NewLogOther()

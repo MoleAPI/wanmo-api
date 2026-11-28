@@ -174,7 +174,7 @@ func ClassifyFault(err *types.NewAPIError, rc FaultContext) FaultDecision {
 	// code, a rule that disables or counts), which ShouldDisableChannel and the
 	// rule table already treat as the lane's fault.
 	laneFault := types.IsChannelError(err) || IsCredentialFault(err) || slices.Contains(modelFaultErrorCodes, code) ||
-		(class.Known && (class.DisableNow || class.OutOfCredit || class.Count == CountFailure))
+		(class.Known && (class.DisableNow || class.OutOfCredit || class.Model || class.Count == CountFailure))
 	if !laneFault {
 		if operation_setting.IsAlwaysSkipRetryCode(err.GetErrorCode()) {
 			return decide(ScopeClient, false, "client:skip_retry_code", "The upstream refused the request on content or size grounds.")
@@ -201,7 +201,7 @@ func ClassifyFault(err *types.NewAPIError, rc FaultContext) FaultDecision {
 	}
 
 	// 5. The upstream says the model is not there.
-	if isModelFault(err, code, msg, rc.Model) {
+	if class.Model || isModelFault(err, code, msg, rc.Model) {
 		return decide(ScopeModel, true, "model:unavailable", "The upstream does not serve the requested model.")
 	}
 

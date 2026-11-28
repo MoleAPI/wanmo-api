@@ -1,14 +1,24 @@
 package model
 
 import (
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"math"
 	"os"
 	"testing"
+	"time"
+
+	"github.com/QuantumNous/new-api/common"
+	"github.com/glebarez/sqlite"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/driver/mysql"
+	"gorm.io/driver/postgres"
+	"gorm.io/gorm"
+	"gorm.io/gorm/schema"
 )
 
 // Every gateway that settles a paid order must hold the same three invariants:
@@ -60,6 +70,105 @@ func TestRechargeFunctionsShareSettlementInvariants(t *testing.T) {
 				"a credit that skips the cache leaves Redis under-reporting the balance the user paid for")
 			assert.Contains(t, body, "applyTopUpBonus",
 				"a settler that skips the bonus silently underpays enterprise partners on money already received")
+		})
+	}
+}
+
+func useSettlementMatrixDB(t *testing.T, dialect common.DatabaseType, tables ...any) *gorm.DB {
+	t.Helper()
+	var driver gorm.Dialector
+	versionQuery := "SELECT version()"
+	switch dialect {
+	case common.DatabaseTypeSQLite:
+		driver = sqlite.Open(":memory:")
+		versionQuery = "SELECT sqlite_version()"
+	case common.DatabaseTypeMySQL:
+		dsn := os.Getenv("TEST_MYSQL_DSN")
+		if dsn == "" {
+			t.Skip("TEST_MYSQL_DSN is not configured")
+		}
+		driver = mysql.Open(dsn)
+	case common.DatabaseTypePostgreSQL:
+		dsn := os.Getenv("TEST_POSTGRES_DSN")
+		if dsn == "" {
+			t.Skip("TEST_POSTGRES_DSN is not configured")
+		}
+		driver = postgres.Open(dsn)
+	}
+	db, err := gorm.Open(driver, &gorm.Config{NamingStrategy: schema.NamingStrategy{
+		TablePrefix: fmt.Sprintf("w1_%d_", time.Now().UnixNano()),
+	}})
+	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	sqlDB.SetMaxOpenConns(1)
+	mainDB, logDB := DB, LOG_DB
+	mainType, logType := common.MainDatabaseType(), common.LogDatabaseType()
+	redisEnabled := common.RedisEnabled
+	DB, LOG_DB = db, db
+	common.SetMainDatabaseType(dialect)
+	common.SetLogDatabaseType(dialect)
+	common.RedisEnabled = false
+	t.Cleanup(func() {
+		DB, LOG_DB = mainDB, logDB
+		common.SetMainDatabaseType(mainType)
+		common.SetLogDatabaseType(logType)
+		common.RedisEnabled = redisEnabled
+		assert.NoError(t, db.Migrator().DropTable(tables...))
+		assert.NoError(t, sqlDB.Close())
+	})
+	require.NoError(t, db.AutoMigrate(tables...))
+	var version string
+	require.NoError(t, db.Raw(versionQuery).Scan(&version).Error)
+	t.Logf("%s %s", dialect, version)
+	return db
+}
+
+func TestTopUpSettlementNegativeBalanceAndBalanceCap(t *testing.T) {
+	const credit = 10
+	oldQuotaPerUnit := common.QuotaPerUnit
+	common.QuotaPerUnit = credit / 2
+	t.Cleanup(func() { common.QuotaPerUnit = oldQuotaPerUnit })
+
+	for _, dialect := range []common.DatabaseType{common.DatabaseTypeSQLite, common.DatabaseTypeMySQL, common.DatabaseTypePostgreSQL} {
+		t.Run(string(dialect), func(t *testing.T) {
+			db := useSettlementMatrixDB(t, dialect, &User{}, &TopUp{}, &Log{})
+			for i, tt := range []struct {
+				name  string
+				start int
+				want  int
+				err   error
+			}{
+				{"NegativeBalance", -3, 7, nil},
+				{"NegativeBalanceStillOwes", -30, -20, nil},
+				{"NegativeBalanceMinInt", math.MinInt, math.MinInt + credit, nil},
+				{"BalanceCapExact", common.MaxWalletQuota - credit, common.MaxWalletQuota, nil},
+				{"BalanceCapOverflow", common.MaxWalletQuota - credit + 1, common.MaxWalletQuota - credit + 1, ErrTopUpQuotaLimitExceeded},
+			} {
+				t.Run(tt.name, func(t *testing.T) {
+					user := User{Username: tt.name, AffCode: fmt.Sprint(i), Status: common.UserStatusEnabled, Quota: tt.start}
+					require.NoError(t, db.Create(&user).Error)
+					order := createEpayTestOrder(t, user.Id, fmt.Sprintf("w1-topup-%d", i), PaymentProviderEpay, common.TopUpStatusPending)
+
+					alreadyDone, err := RechargeEpay(order.TradeNo, "alipay", "")
+					assert.False(t, alreadyDone)
+					reloaded := GetTopUpByTradeNo(order.TradeNo)
+					require.NotNil(t, reloaded)
+					if tt.err != nil {
+						require.ErrorIs(t, err, tt.err)
+						assert.Equal(t, common.TopUpStatusPending, reloaded.Status)
+						assert.Zero(t, reloaded.CreditedQuota)
+					} else {
+						require.NoError(t, err)
+						assert.Equal(t, common.TopUpStatusSuccess, reloaded.Status)
+						assert.EqualValues(t, credit, reloaded.CreditedQuota)
+						alreadyDone, err = RechargeEpay(order.TradeNo, "alipay", "")
+						require.NoError(t, err)
+						assert.True(t, alreadyDone)
+					}
+					assert.Equal(t, tt.want, getUserQuotaForPaymentGuardTest(t, user.Id))
+				})
+			}
 		})
 	}
 }

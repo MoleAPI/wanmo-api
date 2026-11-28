@@ -75,6 +75,7 @@ func convertResponsesBody(c *gin.Context, info *relaycommon.RelayInfo, adaptor r
 		return nil, nil, newConvertRequestFailedError(c, info, err)
 	}
 	relaycommon.AppendRequestConversionFromRequest(info, convertedRequest)
+	relaycommon.NormalizeChatReasoningHistory(convertedRequest, info.ChannelSetting)
 	jsonData, err := common.Marshal(convertedRequest)
 	if err != nil {
 		return nil, nil, types.NewError(err, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())

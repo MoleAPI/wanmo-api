@@ -69,6 +69,8 @@ type ChannelSettings struct {
 	// HTTP2ConnectionShards spreads HTTP/2 traffic across N independent transports
 	// (1-8). Zero/unset means 1. Ignored when HTTPProtocol is "http1".
 	HTTP2ConnectionShards int `json:"http2_connection_shards,omitempty"`
+	// ReasoningContentField selects the Chat history field the upstream expects.
+	ReasoningContentField string `json:"reasoning_content_field,omitempty"`
 	// AutoTestIntervalMinutes overrides the global scheduled-test cadence for this
 	// channel. Zero/unset uses the global monitor setting. Lanes metered per exit IP
 	// (a web reverse behind a rotating tunnel) spend a scarce per-IP request budget
@@ -117,6 +119,9 @@ func (s ChannelSettings) TaskPluginBindings() []string {
 }
 
 const (
+	ReasoningFieldContent    = "reasoning_content"
+	ReasoningFieldReasoning  = "reasoning"
+	ReasoningFieldText       = "reasoning_text"
 	HTTPProtocolAuto         = "auto"
 	HTTPProtocolHTTP1        = "http1"
 	MaxHTTP2ConnectionShards = 8
@@ -138,6 +143,11 @@ func (s *ChannelSettings) ValidateHTTPTransport() error {
 	}
 	if protocol == HTTPProtocolHTTP1 && s.HTTP2ConnectionShards > 1 {
 		return fmt.Errorf("http2_connection_shards must be 1 when http_protocol is http1")
+	}
+	switch strings.TrimSpace(s.ReasoningContentField) {
+	case "", ReasoningFieldContent, ReasoningFieldReasoning, ReasoningFieldText:
+	default:
+		return fmt.Errorf("invalid reasoning_content_field: %q", s.ReasoningContentField)
 	}
 	return nil
 }

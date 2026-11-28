@@ -74,6 +74,7 @@ export const defaultBillingSettings: BillingSettings = {
   'tool_price_setting.prices': '{}',
   TopupGroupRatio: '',
   GroupRatio: '',
+  'group_tier_setting.tiers': '{}',
   UserUsableGroups: '',
   GroupGroupRatio: '',
   AutoGroups: '',

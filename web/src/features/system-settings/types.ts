@@ -274,6 +274,7 @@ export type ModelSettings = {
 }
 
 export type BillingSettings = {
+  'group_tier_setting.tiers': string
   QuotaForNewUser: number
   QuotaForInviter: number
   QuotaForInvitee: number

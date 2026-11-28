@@ -303,7 +303,7 @@ func UpdateOption(c fuego.ContextWithBody[dto.OptionUpdateRequest]) (dto.Message
 			return dto.FailMsg(err.Error())
 		}
 	case ratio_setting.GroupTierOptionKey:
-		err = ratio_setting.CheckGroupTiers(option.Value.(string))
+		err = ratio_setting.CheckGroupTiers(option.Value.(string), option.ExpectedVersion)
 		if err != nil {
 			return dto.FailMsg(err.Error())
 		}

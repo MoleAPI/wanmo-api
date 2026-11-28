@@ -648,6 +648,23 @@ func validateModelPricing(name string, values, previous PricingValues) error {
 				return errors.New("billing expression is required")
 			}
 		}
+		// A ":free" model's expression must charge nothing either. Like the
+		// ratios above, one stored before the rule stays saveable unchanged.
+		changed := previous["billing_setting.billing_mode"] != "tiered_expr" ||
+			previous["billing_setting.billing_expr"] != values["billing_setting.billing_expr"]
+		if ratio_setting.IsFreeModelName(name) && changed {
+			expression, _ := values["billing_setting.billing_expr"].(string)
+			if expression == "" {
+				expression, _ = billing_setting.GetBuiltinBillingExpr(name)
+			}
+			free, err := billing_setting.ExprChargesNothing(expression)
+			if err != nil {
+				return fmt.Errorf("model %s: %w", name, err)
+			}
+			if !free {
+				return fmt.Errorf("model %s: billing expression: %w", name, ErrFreeModelMustBeZero)
+			}
+		}
 	}
 	return nil
 }

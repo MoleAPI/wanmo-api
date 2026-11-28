@@ -84,7 +84,7 @@ func TestGroupTierRatioRules(t *testing.T) {
 			{name: "malformed", tiers: `[]`, wantErr: "group tier registry must be a JSON object"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				err := CheckGroupTiers(tc.tiers)
+				err := CheckGroupTiers(tc.tiers, "")
 				if tc.wantErr == "" {
 					assert.NoError(t, err)
 					return
@@ -122,4 +122,11 @@ func TestGroupTierReaders(t *testing.T) {
 		"relay": {"tier": "relay", "public": false}
 	}`}))
 	assert.NotEqual(t, version, TiersVersion())
+
+	// A write carrying the version it read must find that version current.
+	current := TiersVersion()
+	next := `{"temp": {"tier": "temp", "public": true}}`
+	assert.NoError(t, CheckGroupTiers(next, current))
+	assert.ErrorIs(t, CheckGroupTiers(next, version), ErrGroupTiersConflict)
+	assert.NoError(t, CheckGroupTiers(next, ""), "no version keeps the old contract")
 }

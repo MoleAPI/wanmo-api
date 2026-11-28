@@ -266,6 +266,9 @@ func TestFreeTierInvariant(t *testing.T) {
 		{name: "per call price", pricing: model.PricingValues{"ModelPrice": 0.01}, wantErr: true},
 		{name: "completion ratio", pricing: model.PricingValues{"ModelRatio": 0.0, "CompletionRatio": 4.0}, wantErr: true},
 		{name: "zero prices", pricing: model.PricingValues{"ModelRatio": 0.0, "CompletionRatio": 0.0}},
+		{name: "priced expression", pricing: model.PricingValues{"billing_setting.billing_mode": "tiered_expr", "billing_setting.billing_expr": `tier("base", p * 2 + c * 8)`}, wantErr: true},
+		{name: "priced fixed expression", pricing: model.PricingValues{"billing_setting.billing_mode": "tiered_expr", "billing_setting.billing_expr": `tier("request", fixed(0.01))`}, wantErr: true},
+		{name: "zero expression", pricing: model.PricingValues{"billing_setting.billing_mode": "tiered_expr", "billing_setting.billing_expr": `tier("base", p * 0 + c * 0)`}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			err := model.ValidateModelPricing("glm-5:free", tc.pricing)

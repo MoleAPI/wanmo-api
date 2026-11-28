@@ -157,9 +157,18 @@ func ValidateGroupTiers(next map[string]GroupTierEntry, groupRatio map[string]fl
 	return nil
 }
 
+// ErrGroupTiersConflict rejects a registry write based on a version that is
+// no longer current.
+var ErrGroupTiersConflict = errors.New("group tiers changed; reload before saving")
+
 // CheckGroupTiers validates a new value of GroupTierOptionKey against the
-// current group ratios.
-func CheckGroupTiers(jsonStr string) error {
+// current group ratios. A non-empty expectedVersion must equal TiersVersion,
+// so a writer cannot overwrite a registry it has not seen; an empty one
+// skips the check, as callers from before the version did.
+func CheckGroupTiers(jsonStr string, expectedVersion string) error {
+	if expectedVersion != "" && expectedVersion != TiersVersion() {
+		return ErrGroupTiersConflict
+	}
 	next := make(map[string]GroupTierEntry)
 	if err := common.UnmarshalJsonStr(jsonStr, &next); err != nil {
 		return fmt.Errorf("group tier registry must be a JSON object: %w", err)

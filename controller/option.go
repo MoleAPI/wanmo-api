@@ -302,6 +302,11 @@ func UpdateOption(c fuego.ContextWithBody[dto.OptionUpdateRequest]) (dto.Message
 		if err != nil {
 			return dto.FailMsg(err.Error())
 		}
+	case ratio_setting.GroupTierOptionKey:
+		err = ratio_setting.CheckGroupTiers(option.Value.(string))
+		if err != nil {
+			return dto.FailMsg(err.Error())
+		}
 	case "gemini.safety_settings":
 		err = model_setting.ValidateGeminiSafetySettings(option.Value.(string))
 		if err != nil {

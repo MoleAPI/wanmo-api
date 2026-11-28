@@ -528,6 +528,7 @@ func SetApiRouter(router *gin.Engine, engine *fuego.Engine) {
 		dto.Delete(chSens, "/disabled", controller.DeleteDisabledChannel)
 		dto.PostB(chOp, "/tag/disabled", controller.DisableTagChannels)
 		dto.PostB(chOp, "/tag/enabled", controller.EnableTagChannels)
+		dto.PostB(chOp, "/:id/status", controller.SetChannelStatus, option.Path("id", "Channel ID"))
 		dto.PutB(chWrite, "/tag", controller.EditTagChannels)
 		dto.Delete(chSens, "/:id", controller.DeleteChannel, option.Path("id", "Channel ID"))
 		dto.PostB(chSens, "/batch", controller.DeleteChannelBatch)
@@ -560,6 +561,15 @@ func SetApiRouter(router *gin.Engine, engine *fuego.Engine) {
 		// Channel key route (root + extra middleware)
 		chKey := dto.NewRouter(engine, channelGroup.Group("", middleware.RootAuth(), middleware.CriticalRateLimit(), middleware.DisableCache(), middleware.SecureVerificationRequired()), "Channel", secDashboard())
 		dto.Post(chKey, "/:id/key", controller.GetChannelKey, option.Path("id", "Channel ID"))
+
+		// ---- IMS integration (read-only) ----
+		// IMS reads what it must check before it writes channels: the features
+		// this gateway offers and the group tier registry. Admins and the sync
+		// credential only; a moderator or a personal access token is refused.
+		imsGroup := apiRouter.Group("/ims/v1", middleware.SyncAuth(common.RoleAdminUser), middleware.NoPAT())
+		ims := dto.NewRouter(engine, imsGroup, "IMS", secDashboard())
+		dto.Get(ims, "/capabilities", controller.GetIMSCapabilities)
+		dto.Get(ims, "/group-tiers", controller.GetIMSGroupTiers)
 
 		// Channel diagnostics reads: separate /channel group gated at Moderator level
 		// (the main channelGroup stacks AdminAuth, which would reject a Moderator).

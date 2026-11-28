@@ -112,6 +112,9 @@ type PricingCatalogDetail struct {
 	GroupRatio   map[string]float64 `json:"group_ratio" validate:"required"`
 	// The auto-routing chain restricted to this model's groups, cheapest first.
 	AutoChain []string `json:"auto_chain" validate:"required"`
+	// Tier of each of this model's groups that is registered as public, such
+	// as "discount" or "temp". Absent when none is.
+	GroupTiers map[string]string `json:"group_tiers,omitempty"`
 	// Data-protection profile per group, only for groups with a recorded policy.
 	GroupProviders map[string]GroupDataPolicy `json:"group_providers" validate:"required"`
 	// Raw ratios behind the display prices, for the pricing breakdown.
@@ -204,6 +207,9 @@ type PricingModelGroupsData struct {
 	// cheapest first. Intersecting the global chain client-side meant shipping
 	// all of it to keep a handful of entries.
 	AutoChain []string `json:"auto_chain" validate:"required"`
+	// Tier of each of this model's groups that is registered as public, such
+	// as "discount" or "temp". Absent when none is.
+	GroupTiers map[string]string `json:"group_tiers,omitempty"`
 	// Data-protection profile per group, only for groups with a recorded policy.
 	GroupProviders map[string]GroupDataPolicy `json:"group_providers" validate:"required"`
 	// Absent when no provider of the model trains on or retains inputs and no

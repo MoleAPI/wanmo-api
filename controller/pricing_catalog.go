@@ -2,7 +2,9 @@ package controller
 
 import (
 	"fmt"
+	"maps"
 	"math"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -827,6 +829,7 @@ func GetPricingModelGroups(c fuego.ContextNoBody) (dto.PricingModelGroupsData, e
 		EnableGroups:   groups,
 		GroupRatio:     groupRatio,
 		AutoChain:      chain,
+		GroupTiers:     ratio_setting.PublicGroupTiers(slices.Collect(maps.Keys(groupRatio))),
 		GroupProviders: providers,
 		OwnPurpose:     ownPurposeSummary(model.ConsentScopeForGroups(pricing.ModelName, groups)),
 	}, nil
@@ -870,6 +873,7 @@ func buildPricingCatalogModel(c fuego.ContextNoBody, pricing model.Pricing) dto.
 		EnableGroups:        groups,
 		GroupRatio:          groupRatio,
 		AutoChain:           chain,
+		GroupTiers:          ratio_setting.PublicGroupTiers(slices.Collect(maps.Keys(groupRatio))),
 		GroupProviders:      providers,
 		ModelRatio:          pricing.ModelRatio,
 		CompletionRatio:     pricing.CompletionRatio,

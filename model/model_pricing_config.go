@@ -64,6 +64,13 @@ type ModelPricingSnapshot struct {
 
 var ErrModelPricingConflict = errors.New("model pricing changed; reload before saving")
 
+// ErrFreeModelMustBeZero rejects a price on a ":free" model, whose price is
+// zero by definition.
+var ErrFreeModelMustBeZero = errors.New("a :free model must have a zero price")
+
+// freeModelPriceKeys are the prices that must stay zero on a ":free" model.
+var freeModelPriceKeys = []string{"ModelRatio", "ModelPrice", "CompletionRatio"}
+
 // Lock order is stable across instances. Creating missing option rows inside
 // the transaction also serializes the first write to an unconfigured database.
 var modelPricingOptionKeys = []string{
@@ -205,6 +212,13 @@ func effectiveModelPricing(values map[string]map[string]any, name string) Pricin
 	}
 	if _, exists := result["ModelPrice"]; exists {
 		return result
+	}
+	if _, exists := result["ModelRatio"]; !exists && ratio_setting.IsFreeModelName(name) {
+		// Relay bills an unconfigured ":free" model at zero; show what it bills.
+		result["ModelRatio"] = float64(0)
+		if _, exists := result["CompletionRatio"]; !exists {
+			result["CompletionRatio"] = float64(0)
+		}
 	}
 	if _, exists := result["ModelRatio"]; !exists && operation_setting.SelfUseModeEnabled {
 		result["ModelRatio"] = float64(37.5)
@@ -621,6 +635,11 @@ func validateModelPricing(name string, values, previous PricingValues) error {
 		number, ok := value.(float64)
 		if !ok || math.IsNaN(number) || math.IsInf(number, 0) || number < 0 {
 			return fmt.Errorf("%s must be a finite, non-negative number", key)
+		}
+		// A price stored before the rule stays saveable, so saving other
+		// models does not fail on it; a new or changed one must be zero.
+		if number != 0 && ratio_setting.IsFreeModelName(name) && slices.Contains(freeModelPriceKeys, key) && previous[key] != value {
+			return fmt.Errorf("model %s: %s: %w", name, key, ErrFreeModelMustBeZero)
 		}
 	}
 	if values["billing_setting.billing_mode"] == "tiered_expr" {

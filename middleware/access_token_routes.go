@@ -295,6 +295,10 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 	"PUT /api/models/":                      accessTokenScopeRule("model:write"),
 	"DELETE /api/models/:id":                accessTokenScopeRule("model:write"),
 
+	// router/api-router.go: /api/ims/v1, read by IMS with the sync credential
+	"GET /api/ims/v1/capabilities": accessTokenSessionRule,
+	"GET /api/ims/v1/group-tiers":  accessTokenSessionRule,
+
 	// router/api-router.go: /api/deployments
 	"GET /api/deployments/settings":                     accessTokenScopeRule("deployment:read"),
 	"POST /api/deployments/settings/test-connection":    accessTokenScopeRule("deployment:write"),

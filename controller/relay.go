@@ -47,11 +47,16 @@ func relayHandler(c *gin.Context, info *relaycommon.RelayInfo) *types.NewAPIErro
 	var err *types.NewAPIError
 	switch info.RelayMode {
 	case relayconstant.RelayModeImagesGenerations, relayconstant.RelayModeImagesEdits:
+		channelType := common.GetContextKeyInt(c, constant.ContextKeyChannelType)
+		// A retry on a text-only lane cannot render an Imagen reply for this endpoint.
+		if (info.RelayFormat == types.RelayFormatOpenAI || info.RelayFormat == types.RelayFormatOpenAIResponses) && channelType != constant.ChannelTypeVertexAi {
+			return types.NewErrorWithStatusCode(errors.New(i18n.T(c, i18n.MsgRelayImagenChannel)), types.ErrorCodeBadResponse, http.StatusServiceUnavailable)
+		}
 		// A task-plugin channel has no synchronous adaptor, so ImageHelper would
 		// resolve api type -1 and 500. Serve it through the task system instead.
 		// The channel type comes from the context because info.ChannelMeta is
 		// only populated by InitChannelMeta inside the handler.
-		if IsImageTaskChannel(common.GetContextKeyInt(c, constant.ContextKeyChannelType)) {
+		if IsImageTaskChannel(channelType) {
 			err = ServeImageAsTask(c, info)
 		} else {
 			err = relay.ImageHelper(c, info)
@@ -367,6 +372,19 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		return
 	}
 	relayInfo.SetRequestPluginIngress(ingressSteps, ingressRecord)
+	if common.GetContextKeyInt(c, constant.ContextKeyChannelType) == constant.ChannelTypeVertexAi &&
+		(relayInfo.RelayMode == relayconstant.RelayModeChatCompletions || relayInfo.RelayMode == relayconstant.RelayModeResponses || relayInfo.RelayMode == relayconstant.RelayModeCompletions) {
+		image, bridgeErr := vertexImagenRequest(c, relayInfo)
+		if bridgeErr != nil {
+			newAPIError = types.NewErrorWithStatusCode(bridgeErr, types.ErrorCodeInvalidRequest, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
+			return
+		}
+		if image != nil {
+			request, relayInfo.Request = image, image
+			relayInfo.RelayMode = relayconstant.RelayModeImagesGenerations
+			relayInfo.ResponsesUsageInfo = nil
+		}
+	}
 
 	// A client waiting on one JSON reply hears nothing while a slow upstream or a
 	// failover chain runs, and the edge cuts it at 125 s.

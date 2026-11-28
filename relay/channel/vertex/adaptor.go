@@ -20,7 +20,6 @@ import (
 	"github.com/QuantumNous/new-api/setting/model_setting"
 
 	"github.com/gin-gonic/gin"
-	"github.com/samber/lo"
 )
 
 const (
@@ -211,6 +210,9 @@ func (a *Adaptor) GetRequestURL(info *relaycommon.RelayInfo) (string, error) {
 		}
 
 		if strings.HasPrefix(info.UpstreamModelName, "imagen") {
+			if _, image := info.Request.(*dto.ImageRequest); !image {
+				return "", unsupportedEndpoint("Vertex AI Imagen models require an image generation endpoint")
+			}
 			suffix = "predict"
 		}
 		return a.getRequestUrl(info, info.UpstreamModelName, suffix)
@@ -252,60 +254,6 @@ func (a *Adaptor) SetupRequestHeader(c *gin.Context, req *http.Header, info *rel
 func (a *Adaptor) ConvertOpenAIRequest(c *gin.Context, info *relaycommon.RelayInfo, request *dto.GeneralOpenAIRequest) (any, error) {
 	if request == nil {
 		return nil, errors.New("request is nil")
-	}
-	if a.RequestMode == RequestModeGemini && strings.HasPrefix(info.UpstreamModelName, "imagen") {
-		prompt := ""
-		for _, m := range request.Messages {
-			if m.Role == "user" {
-				prompt = m.StringContent()
-				if prompt != "" {
-					break
-				}
-			}
-		}
-		if prompt == "" {
-			if p, ok := request.Prompt.(string); ok {
-				prompt = p
-			}
-		}
-		if prompt == "" {
-			return nil, errors.New("prompt is required for image generation")
-		}
-
-		imgReq := dto.ImageRequest{
-			Model:  request.Model,
-			Prompt: prompt,
-			N:      lo.ToPtr(uint(1)),
-			Size:   "1024x1024",
-		}
-		if request.N != nil && *request.N > 0 {
-			imgReq.N = lo.ToPtr(uint(*request.N))
-		}
-		if request.Size != "" {
-			imgReq.Size = request.Size
-		}
-		if len(request.ExtraBody) > 0 {
-			var extra map[string]any
-			if err := common.Unmarshal(request.ExtraBody, &extra); err == nil {
-				if n, ok := extra["n"].(float64); ok && n > 0 {
-					imgReq.N = lo.ToPtr(uint(n))
-				}
-				if size, ok := extra["size"].(string); ok {
-					imgReq.Size = size
-				}
-				// accept aspectRatio in extra body (top-level or under parameters)
-				if ar, ok := extra["aspectRatio"].(string); ok && ar != "" {
-					imgReq.Size = ar
-				}
-				if params, ok := extra["parameters"].(map[string]any); ok {
-					if ar, ok := params["aspectRatio"].(string); ok && ar != "" {
-						imgReq.Size = ar
-					}
-				}
-			}
-		}
-		c.Set("request_model", request.Model)
-		return a.ConvertImageRequest(c, info, imgReq)
 	}
 	if a.RequestMode == RequestModeOpenSource {
 		return request, nil
@@ -368,10 +316,19 @@ func unsupportedEndpoint(message string) *types.NewAPIError {
 }
 
 func (a *Adaptor) DoRequest(c *gin.Context, info *relaycommon.RelayInfo, requestBody io.Reader) (any, error) {
+	if info.IsStream && strings.HasPrefix(info.UpstreamModelName, "imagen") {
+		// predict returns JSON. A ping would commit HTTP 200 before a filter rejection.
+		previous := info.DisablePing
+		info.DisablePing = true
+		defer func() { info.DisablePing = previous }()
+	}
 	return channel.DoApiRequest(a, c, info, requestBody)
 }
 
 func (a *Adaptor) DoResponse(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo) (usage any, err *types.NewAPIError) {
+	if a.RequestMode == RequestModeGemini && strings.HasPrefix(info.UpstreamModelName, "imagen") {
+		return gemini.GeminiImageHandler(c, info, resp)
+	}
 	if a.RequestMode == RequestModeGemini && info.RelayMode == constant.RelayModeResponses {
 		geminiAdaptor := gemini.Adaptor{}
 		return geminiAdaptor.DoResponse(c, resp, info)
@@ -401,9 +358,6 @@ func (a *Adaptor) DoResponse(c *gin.Context, resp *http.Response, info *relaycom
 			if info.RelayMode == constant.RelayModeGemini {
 				return gemini.GeminiTextGenerationHandler(c, info, resp)
 			} else {
-				if strings.HasPrefix(info.UpstreamModelName, "imagen") {
-					return gemini.GeminiImageHandler(c, info, resp)
-				}
 				return gemini.GeminiChatHandler(c, info, resp)
 			}
 		case RequestModeOpenSource:

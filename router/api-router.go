@@ -25,6 +25,8 @@ func SetApiRouter(router *gin.Engine, engine *fuego.Engine) {
 	apiRouter.Use(middleware.GlobalAPIRateLimit())
 	{
 		// ---- Public routes (no auth) ----
+		mailWebhook := dto.NewRouter(engine, apiRouter, "Email", secPublic())
+		mailWebhook.GinPost("/webhooks/gentlemail", controller.GentleMailWebhook)
 		setup := dto.NewRouter(engine, apiRouter, "Setup", secPublic())
 		dto.Get(setup, "/setup", controller.GetSetup)
 		dto.PostB(setup, "/setup", controller.PostSetup)

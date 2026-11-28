@@ -5,6 +5,7 @@ import (
 	"maps"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -18,12 +19,15 @@ import (
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/QuantumNous/new-api/setting/system_setting"
 	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
 )
 
 type Option struct {
 	Key   string `json:"key" gorm:"primaryKey"`
 	Value string `json:"value"`
 }
+
+var emailDeliveryOptionMutex sync.Mutex
 
 func AllOption() ([]*Option, error) {
 	var options []*Option
@@ -71,6 +75,10 @@ func InitOptionMap() {
 	common.OptionMap["EmailProvider"] = "smtp"
 	common.OptionMap["ResendApiKey"] = ""
 	common.OptionMap["ResendFrom"] = ""
+	common.OptionMap["GentleMailApiKey"] = ""
+	common.OptionMap["GentleMailBaseURL"] = common.DefaultGentleMailBaseURL
+	common.OptionMap["GentleMailFrom"] = common.DefaultGentleMailFrom
+	common.OptionMap["GentleMailWebhookSecret"] = ""
 	common.OptionMap["SMTPFrom"] = ""
 	common.OptionMap["SMTPPort"] = strconv.Itoa(common.SMTPPort)
 	common.OptionMap["SMTPAccount"] = ""
@@ -353,26 +361,36 @@ func validateOptionValue(key string, value string) error {
 	if err := operation_setting.ValidateModelSquareOption(key, value); err != nil {
 		return err
 	}
-	if key == "EmailProvider" || key == "ResendApiKey" || key == "ResendFrom" {
-		if key == "EmailProvider" && value != "smtp" && value != "resend" {
-			return common.NewMessage("Email sending method must be SMTP or Resend")
+	switch key {
+	case "EmailProvider", "ResendApiKey", "ResendFrom", "GentleMailApiKey", "GentleMailBaseURL", "GentleMailFrom":
+		if key == "EmailProvider" && value != "smtp" && value != "resend" && value != "gentlemail" {
+			return common.NewMessage("Email sending method must be SMTP, Resend, or GentleMail")
 		}
 		common.OptionMapRWMutex.RLock()
 		settings := map[string]string{
-			"EmailProvider": common.OptionMap["EmailProvider"],
-			"ResendApiKey":  common.OptionMap["ResendApiKey"],
-			"ResendFrom":    common.OptionMap["ResendFrom"],
+			"EmailProvider":     common.OptionMap["EmailProvider"],
+			"ResendApiKey":      common.OptionMap["ResendApiKey"],
+			"ResendFrom":        common.OptionMap["ResendFrom"],
+			"GentleMailApiKey":  common.OptionMap["GentleMailApiKey"],
+			"GentleMailBaseURL": common.OptionMap["GentleMailBaseURL"],
+			"GentleMailFrom":    common.OptionMap["GentleMailFrom"],
 		}
 		common.OptionMapRWMutex.RUnlock()
 		settings[key] = value
-		// While Resend is the active method, a change must keep settings it can
-		// send with. Inactive drafts are checked when Resend is turned on.
-		if settings["EmailProvider"] == "resend" {
+		switch settings["EmailProvider"] {
+		case "resend":
 			return common.ValidateResendConfiguration(settings["ResendApiKey"], settings["ResendFrom"])
+		case "gentlemail":
+			return common.ValidateGentleMailConfiguration(settings["GentleMailApiKey"], settings["GentleMailFrom"], settings["GentleMailBaseURL"])
 		}
-	}
-	if key == "ResendKeyConfigured" {
+	case "ResendKeyConfigured":
 		return common.NewMessage("Resend key configuration status is read-only")
+	case "GentleMailKeyConfigured":
+		return common.NewMessage("GentleMail key configuration status is read-only")
+	case "GentleMailWebhookSecret":
+		if value != "" && (!strings.HasPrefix(value, "whsec_") || len(value) == len("whsec_") || strings.ContainsAny(value, " \t\r\n\x00")) {
+			return common.NewMessage("Enter a valid GentleMail webhook signing secret")
+		}
 	}
 	if key == operation_setting.ToolPriceOptionKey {
 		return operation_setting.ValidateToolPricesJSON(value)
@@ -408,6 +426,11 @@ func UpdateOption(key string, value string) error {
 	if IsModelPricingOption(key) {
 		return UpdateModelPricingOptions(map[string]string{key: value})
 	}
+	switch key {
+	case "EmailProvider", "ResendApiKey", "ResendFrom", "GentleMailApiKey", "GentleMailBaseURL", "GentleMailFrom":
+		emailDeliveryOptionMutex.Lock()
+		defer emailDeliveryOptionMutex.Unlock()
+	}
 	if err := validateOptionValue(key, value); err != nil {
 		return err
 	}
@@ -416,12 +439,20 @@ func UpdateOption(key string, value string) error {
 		Key: key,
 	}
 	// https://gorm.io/docs/update.html#Save-All-Fields
-	DB.FirstOrCreate(&option, Option{Key: key})
+	db := DB
+	if key == "GentleMailApiKey" || key == "GentleMailWebhookSecret" {
+		db = db.Session(&gorm.Session{Logger: db.Logger.LogMode(logger.Silent)})
+	}
+	if err := db.FirstOrCreate(&option, Option{Key: key}).Error; err != nil {
+		return common.NewMessage("Failed to save option")
+	}
 	option.Value = value
 	// Save is a combination function.
 	// If save value does not contain primary key, it will execute Create,
 	// otherwise it will execute Update (with all fields).
-	DB.Save(&option)
+	if err := db.Save(&option).Error; err != nil {
+		return common.NewMessage("Failed to save option")
+	}
 	BumpSyncTopic(SyncTopicOptions)
 	// Update OptionMap
 	return updateOptionMap(key, value)

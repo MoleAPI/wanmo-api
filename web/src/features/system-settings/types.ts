@@ -463,10 +463,15 @@ export type OperationsSettings = {
   'monitor_setting.channel_cooldown_max_seconds': number
   'monitor_setting.provider_cooldown_seconds': number
   QuotaRemindEnabled: boolean
-  EmailProvider: 'smtp' | 'resend'
+  EmailProvider: 'smtp' | 'resend' | 'gentlemail'
   ResendApiKey: string
   ResendKeyConfigured: boolean
   ResendFrom: string
+  GentleMailApiKey: string
+  GentleMailKeyConfigured: boolean
+  GentleMailBaseURL: string
+  GentleMailFrom: string
+  GentleMailWebhookSecret: string
   SMTPServer: string
   SMTPPort: string
   SMTPAccount: string

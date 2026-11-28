@@ -149,6 +149,13 @@ export function EmailSettingsSection({
       }
       const key = values.ResendApiKey.trim()
       if (key) updates.push({ key: 'ResendApiKey', value: key })
+    } else if (values.EmailProvider === 'gentlemail') {
+      for (const key of ['GentleMailBaseURL', 'GentleMailFrom'] as const) {
+        const value = values[key].trim()
+        if (value !== defaultValues[key].trim()) updates.push({ key, value })
+      }
+      const key = values.GentleMailApiKey.trim()
+      if (key) updates.push({ key: 'GentleMailApiKey', value: key })
     } else {
       if (sanitized.SMTPServer !== initial.SMTPServer) {
         updates.push({ key: 'SMTPServer', value: sanitized.SMTPServer })
@@ -199,6 +206,11 @@ export function EmailSettingsSection({
       }
     }
 
+    const webhookSecret = values.GentleMailWebhookSecret.trim()
+    if (webhookSecret) {
+      updates.push({ key: 'GentleMailWebhookSecret', value: webhookSecret })
+    }
+
     if (values.QuotaRemindEnabled !== defaultValues.QuotaRemindEnabled) {
       updates.push({
         key: 'QuotaRemindEnabled',
@@ -226,8 +238,13 @@ export function EmailSettingsSection({
         if (update.key === 'ResendApiKey') {
           form.setValue('ResendKeyConfigured', true)
         }
+        if (update.key === 'GentleMailApiKey') {
+          form.setValue('GentleMailKeyConfigured', true)
+        }
       }
       form.setValue('ResendApiKey', '')
+      form.setValue('GentleMailApiKey', '')
+      form.setValue('GentleMailWebhookSecret', '')
     } catch (error) {
       handleServerError(error)
     }
@@ -252,7 +269,7 @@ export function EmailSettingsSection({
                     value={field.value}
                     onValueChange={field.onChange}
                     disabled={isSaving}
-                    className='grid-cols-1 gap-3 sm:grid-cols-2'
+                    className='grid-cols-1 gap-3 sm:grid-cols-3'
                   >
                     <Label
                       className='flex cursor-pointer items-center gap-3 rounded-lg border p-4'
@@ -271,18 +288,77 @@ export function EmailSettingsSection({
                       />
                       Resend API
                     </Label>
+                    <Label
+                      className='flex cursor-pointer items-center gap-3 rounded-lg border p-4'
+                      htmlFor='email-provider-gentlemail'
+                    >
+                      <RadioGroupItem
+                        value='gentlemail'
+                        id='email-provider-gentlemail'
+                      />
+                      GentleMail
+                    </Label>
                   </RadioGroup>
                 </FormControl>
                 <FormDescription>
-                  {t(
-                    'Only the selected method sends email. The other method keeps its settings.'
-                  )}
+                  {t('Choose which service sends email.')}
                 </FormDescription>
                 <FormMessage />
               </FormItem>
             )}
           />
-          {provider === 'resend' ? (
+          {provider === 'gentlemail' && (
+            <>
+              <FormField
+                control={form.control}
+                name='GentleMailBaseURL'
+                render={({ field }) => (
+                  <FormItem>
+                    <FormLabel>{t('GentleMail base URL')}</FormLabel>
+                    <FormControl>
+                      <Input {...field} disabled={isSaving} type='url' />
+                    </FormControl>
+                    <FormMessage />
+                  </FormItem>
+                )}
+              />
+              <FormField
+                control={form.control}
+                name='GentleMailFrom'
+                render={({ field }) => (
+                  <FormItem>
+                    <FormLabel>{t('Sender email address')}</FormLabel>
+                    <FormControl>
+                      <Input {...field} disabled={isSaving} type='email' />
+                    </FormControl>
+                    <FormMessage />
+                  </FormItem>
+                )}
+              />
+              <FormField
+                control={form.control}
+                name='GentleMailApiKey'
+                render={({ field }) => (
+                  <FormItem>
+                    <FormLabel>{t('GentleMail API key')}</FormLabel>
+                    <FormControl>
+                      <PasswordInput
+                        {...field}
+                        autoComplete='new-password'
+                        disabled={isSaving}
+                        placeholder={t('Enter new token to update')}
+                      />
+                    </FormControl>
+                    <FormDescription>
+                      {t('Leave blank to keep the existing key')}
+                    </FormDescription>
+                    <FormMessage />
+                  </FormItem>
+                )}
+              />
+            </>
+          )}
+          {provider === 'resend' && (
             <>
               <FormField
                 control={form.control}
@@ -351,7 +427,8 @@ export function EmailSettingsSection({
                 )}
               />
             </>
-          ) : (
+          )}
+          {provider === 'smtp' && (
             <>
               <FormField
                 control={form.control}
@@ -583,6 +660,27 @@ export function EmailSettingsSection({
               />
             </>
           )}
+          <FormField
+            control={form.control}
+            name='GentleMailWebhookSecret'
+            render={({ field }) => (
+              <FormItem>
+                <FormLabel>{t('GentleMail webhook signing secret')}</FormLabel>
+                <FormControl>
+                  <PasswordInput
+                    {...field}
+                    autoComplete='new-password'
+                    disabled={isSaving}
+                    placeholder={t('Enter new token to update')}
+                  />
+                </FormControl>
+                <FormDescription>
+                  {t('Leave blank to keep the existing credential')}
+                </FormDescription>
+                <FormMessage />
+              </FormItem>
+            )}
+          />
           <SettingsControlGroup>
             <FormField
               control={form.control}

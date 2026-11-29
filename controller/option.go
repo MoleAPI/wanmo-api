@@ -92,16 +92,7 @@ func GetOptions(c fuego.ContextNoBody) (*dto.Response[[]*model.Option], error) {
 			continue
 		}
 		value := common.Interface2String(v)
-		isSensitiveKey := strings.HasSuffix(k, "Token") ||
-			strings.HasSuffix(k, "Secret") ||
-			strings.HasSuffix(k, "Key") ||
-			strings.HasSuffix(k, "Password") ||
-			strings.HasSuffix(k, "Passphrase") ||
-			strings.HasSuffix(k, "secret") ||
-			strings.HasSuffix(k, "api_key") ||
-			strings.HasSuffix(k, "password") ||
-			strings.HasSuffix(k, "private_key")
-		if isSensitiveKey {
+		if model.IsSensitiveOptionKey(k) {
 			continue
 		}
 		options = append(options, &model.Option{

@@ -38,6 +38,8 @@ func PublicPriceUpdatedAt() string {
 // pricing option that is stored outside the model pricing write path.
 func publicPricingOptionSnapshot(key string) func() string {
 	switch key {
+	case ratio_setting.OfficialModelPricingOptionKey:
+		return ratio_setting.OfficialModelPricingJSON
 	case "GroupRatio", "group_ratio_setting.group_ratio":
 		return ratio_setting.GroupRatio2JSONString
 	case "GroupGroupRatio", "group_ratio_setting.group_group_ratio":

@@ -125,6 +125,9 @@ function LegalLinks(props: { leadingSeparator?: boolean }) {
 // row. inline=false wraps in a centered/right-aligned div (default).
 function ProjectAttribution(props: { currentYear: number; inline?: boolean }) {
   const { t } = useTranslation()
+  const { status } = useStatus()
+  const projectVersion = status?.project_version || 'v0.1.0-dev.1'
+  const upstreamVersion = status?.upstream_version || 'v1.0.0-rc'
   const content = (
     <span className='text-muted-foreground/45'>
       &copy; {props.currentYear}{' '}
@@ -136,7 +139,7 @@ function ProjectAttribution(props: { currentYear: number; inline?: boolean }) {
       >
         {t('New API')}
       </a>
-      . {t(NEW_API_FOOTER_ATTRIBUTION_KEY)}
+      . {t(NEW_API_FOOTER_ATTRIBUTION_KEY)} · Wanmo API {projectVersion} · Based on New API {upstreamVersion} by QuantumNous
     </span>
   )
   if (props.inline) {

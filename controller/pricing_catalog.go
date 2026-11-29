@@ -193,6 +193,22 @@ func catalogPricing(m model.Pricing, groupRatio map[string]float64, showOriginal
 // rather than a name or tag heuristic. The endpoint check stays as the
 // authority on chat-eligibility: a model routed to /embeddings cannot serve a
 // chat completion no matter what modality it claims.
+func inferCatalogModality(modelName string) (string, bool) {
+	name := strings.ToLower(strings.TrimSpace(modelName))
+	switch {
+	case strings.HasPrefix(name, "veo-"), strings.HasPrefix(name, "sora"), strings.HasPrefix(name, "kling"), strings.Contains(name, "wan-") && strings.Contains(name, "video"), strings.HasPrefix(name, "seedance"):
+		return "video", true
+	case strings.Contains(name, "-image"), strings.HasPrefix(name, "gpt-image"), strings.HasPrefix(name, "seedream"), strings.HasPrefix(name, "flux"), strings.HasPrefix(name, "imagen"), strings.HasPrefix(name, "nano-banana"), strings.HasPrefix(name, "dall-e"):
+		return "image", true
+	case strings.Contains(name, "-audio"), strings.Contains(name, "-transcribe"), strings.HasPrefix(name, "tts-"), strings.HasPrefix(name, "whisper"), strings.HasPrefix(name, "suno"):
+		return "audio", true
+	case strings.Contains(name, "embedding"):
+		return "embedding", true
+	default:
+		return "text", false
+	}
+}
+
 func catalogModality(m model.Pricing, md dto.ModelMetadata) (modelType string, chat bool) {
 	for _, want := range []string{"image", "video", "audio", "embedding"} {
 		for _, got := range md.OutputModalities {
@@ -207,6 +223,11 @@ func catalogModality(m model.Pricing, md dto.ModelMetadata) (modelType string, c
 	// audio_speech, audio); it never names a chat model that merely hears.
 	if strings.HasPrefix(md.Mode, "audio") {
 		return "audio", false
+	}
+	if len(md.OutputModalities) == 0 && md.Mode == "" {
+		if inferred, nonChat := inferCatalogModality(m.ModelName); inferred != "text" {
+			return inferred, !nonChat
+		}
 	}
 	for _, ep := range m.SupportedEndpointTypes {
 		if nonChatEndpoints[string(ep)] {
@@ -262,6 +283,18 @@ func catalogVendorName(vendorByID map[int]model.PricingVendor, vendorID int) str
 		return name
 	}
 	return "Unknown"
+}
+
+func inferCatalogVendor(modelName string) string {
+	name := strings.ToLower(strings.TrimSpace(modelName))
+	switch {
+	case strings.HasPrefix(name, "veo-"):
+		return "Google"
+	case strings.HasPrefix(name, "doubao-"), strings.HasPrefix(name, "seedream"), strings.HasPrefix(name, "seedance"):
+		return "ByteDance"
+	default:
+		return "Unknown"
+	}
 }
 
 // The URL-safe form of a vendor name, matching the slug the model pages are
@@ -447,11 +480,15 @@ type derived struct {
 func (ctx catalogCtx) derive(m model.Pricing) derived {
 	md := parseCatalogMetadata(m.Metadata)
 	modelType, chat := catalogModality(m, md)
+	vendorName := catalogVendorName(ctx.vendorByID, m.VendorID)
+	if strings.EqualFold(vendorName, "unknown") {
+		vendorName = inferCatalogVendor(m.ModelName)
+	}
 	return derived{
 		md:         md,
 		modelType:  modelType,
 		chat:       chat,
-		vendorName: catalogVendorName(ctx.vendorByID, m.VendorID),
+		vendorName: vendorName,
 	}
 }
 

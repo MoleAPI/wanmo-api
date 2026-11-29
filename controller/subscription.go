@@ -67,6 +67,15 @@ type AdminUpsertSubscriptionPlanRequest struct {
 	Plan model.SubscriptionPlan `json:"plan"`
 }
 
+func validSubscriptionTierKey(key string) bool {
+	switch strings.TrimSpace(key) {
+	case "", "starter", "pro", "team":
+		return true
+	default:
+		return false
+	}
+}
+
 type SubscriptionSelfData struct {
 	BillingPreference string                      `json:"billing_preference"`
 	Subscriptions     []model.SubscriptionSummary `json:"subscriptions" validate:"required"`
@@ -201,6 +210,10 @@ func AdminCreateSubscriptionPlan(c fuego.ContextWithBody[AdminUpsertSubscription
 		return dto.Fail[model.SubscriptionPlan]("Invalid parameters")
 	}
 	req.Plan.Id = 0
+	req.Plan.TierKey = strings.TrimSpace(req.Plan.TierKey)
+	if !validSubscriptionTierKey(req.Plan.TierKey) {
+		return dto.Fail[model.SubscriptionPlan]("Invalid subscription tier key")
+	}
 	if strings.TrimSpace(req.Plan.Title) == "" {
 		return dto.Fail[model.SubscriptionPlan]("Subscription plan title cannot be empty")
 	}
@@ -277,6 +290,10 @@ func AdminUpdateSubscriptionPlan(c fuego.ContextWithBody[AdminUpsertSubscription
 		return dto.FailMsg("Price cannot exceed 9999")
 	}
 	req.Plan.Id = id
+	req.Plan.TierKey = strings.TrimSpace(req.Plan.TierKey)
+	if !validSubscriptionTierKey(req.Plan.TierKey) {
+		return dto.FailMsg("Invalid subscription tier key")
+	}
 	if req.Plan.Currency == "" {
 		req.Plan.Currency = "USD"
 	}
@@ -313,6 +330,7 @@ func AdminUpdateSubscriptionPlan(c fuego.ContextWithBody[AdminUpsertSubscription
 	txErr := model.DB.Transaction(func(tx *gorm.DB) error {
 		// update plan (allow zero values updates with map)
 		updateMap := map[string]any{
+			"tier_key":                   req.Plan.TierKey,
 			"title":                      req.Plan.Title,
 			"subtitle":                   req.Plan.Subtitle,
 			"price_amount":               req.Plan.PriceAmount,

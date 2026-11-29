@@ -9,6 +9,8 @@ import (
 )
 
 type MonitorSetting struct {
+	IMSWebhookURL                    string  `json:"ims_webhook_url"`
+	IMSWebhookSecret                 string  `json:"ims_webhook_secret"`
 	AutoTestChannelEnabled           bool    `json:"auto_test_channel_enabled"`
 	AutoTestChannelMinutes           float64 `json:"auto_test_channel_minutes"`
 	AutoTestDisabledChannelsOnly     bool    `json:"auto_test_disabled_channels_only"`

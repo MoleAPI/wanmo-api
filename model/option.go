@@ -30,6 +30,14 @@ type Option struct {
 
 var emailDeliveryOptionMutex sync.Mutex
 
+func IsSensitiveOptionKey(key string) bool {
+	return key == operation_setting.IMSWebhookSecretOptionKey ||
+		strings.HasSuffix(key, "Token") || strings.HasSuffix(key, "Secret") ||
+		strings.HasSuffix(key, "Key") || strings.HasSuffix(key, "Password") ||
+		strings.HasSuffix(key, "Passphrase") || strings.HasSuffix(key, "secret") ||
+		strings.HasSuffix(key, "api_key") || strings.HasSuffix(key, "password") || strings.HasSuffix(key, "private_key")
+}
+
 func AllOption() ([]*Option, error) {
 	var options []*Option
 	var err error
@@ -231,6 +239,7 @@ func InitOptionMap() {
 	common.OptionMap["ModelRequestRateLimitGroup"] = setting.ModelRequestRateLimitGroup2JSONString()
 	common.OptionMap["ModelRequestRateLimitModels"] = setting.ModelRequestRateLimitModels2JSONString()
 	common.OptionMap["ModelRatio"] = ratio_setting.ModelRatio2JSONString()
+	common.OptionMap[ratio_setting.OfficialModelPricingOptionKey] = ratio_setting.OfficialModelPricingJSON()
 	common.OptionMap["ModelPrice"] = ratio_setting.ModelPrice2JSONString()
 	common.OptionMap["ModelQuotaType"] = ratio_setting.ModelQuotaType2JSONString()
 	common.OptionMap["ModelGridPricing"] = ratio_setting.ModelGridPricing2JSONString()
@@ -362,6 +371,13 @@ func SyncOptions(frequency int) {
 }
 
 func validateOptionValue(key string, value string) error {
+	if key == ratio_setting.OfficialModelPricingOptionKey {
+		_, err := ratio_setting.ParseOfficialModelPricing(value)
+		return err
+	}
+	if key == operation_setting.IMSWebhookURLOptionKey && value != "" && !ratio_setting.ValidOfficialPriceSource(value) {
+		return errors.New("IMS webhook URL must be an HTTP(S) URL without credentials")
+	}
 	if key == legacyAccessTokenRetireAtKey {
 		return errLegacyRetireAtReadOnly
 	}
@@ -475,7 +491,7 @@ func UpdateOption(key string, value string) error {
 	}
 	// https://gorm.io/docs/update.html#Save-All-Fields
 	db := DB
-	if key == "GentleMailApiKey" || key == "GentleMailWebhookSecret" {
+	if key == "GentleMailApiKey" || key == "GentleMailWebhookSecret" || key == operation_setting.IMSWebhookSecretOptionKey {
 		db = db.Session(&gorm.Session{Logger: db.Logger.LogMode(logger.Silent)})
 	}
 	if err := db.FirstOrCreate(&option, Option{Key: key}).Error; err != nil {
@@ -561,7 +577,11 @@ func UpdateOptionsBulk(values map[string]string) error {
 		}
 	}
 	var updatedAt string
-	err := DB.Transaction(func(tx *gorm.DB) error {
+	db := DB
+	if _, sensitive := values[operation_setting.IMSWebhookSecretOptionKey]; sensitive {
+		db = db.Session(&gorm.Session{Logger: db.Logger.LogMode(logger.Silent)})
+	}
+	err := db.Transaction(func(tx *gorm.DB) error {
 		pricingChanged := false
 		for _, k := range slices.Sorted(maps.Keys(values)) {
 			v := values[k]
@@ -620,6 +640,11 @@ func UpdateOptionsBulk(values map[string]string) error {
 }
 
 func updateOptionMap(key string, value string) (err error) {
+	if key == ratio_setting.OfficialModelPricingOptionKey {
+		if err := ratio_setting.UpdateOfficialModelPricing(value); err != nil {
+			return err
+		}
+	}
 	if key == retiredThemeOptionKey || key == legacyAccessTokenRetireAtKey {
 		common.OptionMapRWMutex.Lock()
 		delete(common.OptionMap, key)

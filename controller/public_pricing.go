@@ -45,7 +45,21 @@ func (view publicPricingView) offers(m model.Pricing) (*dto.PublicPriceOffer, []
 	best := make(map[ratio_setting.GroupTier]dto.PublicPriceOffer, 4)
 	var standard *dto.PublicPriceComparison
 	wildcard, servesAll := m.PublicPriceRoutes["all"]
-	for group, entry := range view.tiers {
+	for group, ratio := range view.ratios {
+		entry, explicit := view.tiers[group]
+		if !explicit {
+			entry.Public = true
+			switch {
+			case ratio <= 0.20:
+				entry.Tier = ratio_setting.TierTemp
+			case ratio <= 0.60:
+				entry.Tier = ratio_setting.TierDiscount
+			case ratio <= 0.90:
+				entry.Tier = ratio_setting.TierRelay
+			default:
+				entry.Tier = ratio_setting.TierDefault
+			}
+		}
 		if group == "all" || group == "auto" || !entry.Public {
 			continue
 		}
@@ -54,10 +68,9 @@ func (view publicPricingView) offers(m model.Pricing) (*dto.PublicPriceOffer, []
 		default:
 			continue
 		}
-		ratio, configured := view.ratios[group]
 		_, usable := view.usable[group]
 		route, servesGroup := m.PublicPriceRoutes[group]
-		if !usable || !configured || ratio <= 0 || math.IsNaN(ratio) || math.IsInf(ratio, 0) ||
+		if !usable || ratio <= 0 || math.IsNaN(ratio) || math.IsInf(ratio, 0) ||
 			(!servesGroup && !servesAll) || (servesGroup && !route.FlatRate) || (servesAll && !wildcard.FlatRate) {
 			continue
 		}
@@ -83,7 +96,7 @@ func (view publicPricingView) offers(m model.Pricing) (*dto.PublicPriceOffer, []
 				continue
 			}
 		}
-		if entry.Tier == ratio_setting.TierDefault && ratio == 1 && paid && !ratio_setting.IsFreeModelName(m.ModelName) {
+		if explicit && entry.Tier == ratio_setting.TierDefault && ratio == 1 && paid && !ratio_setting.IsFreeModelName(m.ModelName) {
 			standard = &dto.PublicPriceComparison{Kind: "wanmo_standard", Rates: rates}
 		}
 		offer, seen := best[entry.Tier]
@@ -101,9 +114,15 @@ func (view publicPricingView) offers(m model.Pricing) (*dto.PublicPriceOffer, []
 		return nil, nil
 	}
 	offers := make([]dto.PublicPriceOffer, 0, len(best))
+	official, officialKnown := ratio_setting.GetOfficialModelPrice(m.ModelName)
 	for _, tier := range []ratio_setting.GroupTier{ratio_setting.TierDefault, ratio_setting.TierDiscount, ratio_setting.TierRelay, ratio_setting.TierTemp} {
 		if offer, exists := best[tier]; exists {
-			if offer.Ratio < 1 {
+			if officialKnown && ratio_setting.ValidOfficialPriceSource(official.SourceURL) && officialComparisonApplies(offer, official) {
+				offer.Comparison = &dto.PublicPriceComparison{
+					Kind: "provider_official", Rates: dto.PublicPriceRates{Input: official.Input, Output: official.Output, CacheRead: official.CacheRead, Fixed: official.Fixed},
+					SourceURL: official.SourceURL, SourceCheckedAt: official.SourceCheckedAt,
+				}
+			} else if offer.Ratio < 1 {
 				offer.Comparison = standard
 			}
 			offers = append(offers, offer)
@@ -111,6 +130,31 @@ func (view publicPricingView) offers(m model.Pricing) (*dto.PublicPriceOffer, []
 	}
 	slices.SortStableFunc(offers, func(a, b dto.PublicPriceOffer) int { return cmp.Compare(a.Ratio, b.Ratio) })
 	return &offers[0], offers
+}
+
+func officialComparisonApplies(offer dto.PublicPriceOffer, official ratio_setting.OfficialModelPriceEntry) bool {
+	if offer.Unit == "usd_per_million_tokens" {
+		if official.Input == nil || official.Output == nil || official.Fixed != nil {
+			return false
+		}
+	} else if official.Fixed == nil || official.Input != nil || official.Output != nil || official.CacheRead != nil {
+		return false
+	}
+	cheaper := false
+	for _, pair := range [][2]*float64{{offer.Rates.Input, official.Input}, {offer.Rates.Output, official.Output}, {offer.Rates.CacheRead, official.CacheRead}, {offer.Rates.Fixed, official.Fixed}} {
+		if pair[0] == nil {
+			continue
+		}
+		if pair[1] == nil || *pair[0] > *pair[1] {
+			return false
+		}
+		cheaper = cheaper || *pair[0] < *pair[1]
+	}
+	// The official registry cannot establish a cache-write reference price.
+	if offer.Rates.CacheWrite != nil {
+		return false
+	}
+	return cheaper || offer.Ratio < 1
 }
 
 func (view publicPricingView) baseRates(m model.Pricing) (rates dto.PublicPriceRates, unit string) {

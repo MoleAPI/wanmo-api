@@ -416,6 +416,127 @@ func TestSelectChannelsForAutomaticTestPassiveRecoveryOnlyUsesAutoDisabled(t *te
 	require.Equal(t, 2, selected[0].Id)
 }
 
+func TestPassiveRecoveryHonorsDisabledOnlyAndProbeBackoff(t *testing.T) {
+	monitor := operation_setting.GetMonitorSetting()
+	saved, savedRedis := *monitor, common.RedisEnabled
+	common.RedisEnabled = false
+	monitor.ChannelProbeBackoffFloor = 1
+	monitor.ChannelProbeBackoffBaseSeconds = 60
+	monitor.ChannelProbeBackoffMaxSeconds = 240
+	const backoffID = 987612
+	service.ResetProbeFailures(backoffID)
+	t.Cleanup(func() { service.ResetProbeFailures(backoffID); *monitor = saved; common.RedisEnabled = savedRedis })
+	service.RecordProbeFailure(backoffID)
+	channels := []*model.Channel{
+		{Id: 987610, Status: common.ChannelStatusEnabled},
+		{Id: 987611, Status: common.ChannelStatusAutoDisabled},
+		{Id: backoffID, Status: common.ChannelStatusAutoDisabled, TestTime: common.GetTimestamp()},
+		{Id: 987613, Status: common.ChannelStatusManuallyDisabled},
+	}
+	for _, tc := range []struct {
+		mode         string
+		disabledOnly bool
+	}{{operation_setting.ChannelTestModePassiveRecovery, false}, {operation_setting.ChannelTestModeScheduledAll, true}} {
+		monitor.AutoTestDisabledChannelsOnly = tc.disabledOnly
+		selected := selectChannelsForAutomaticTest(channels, tc.mode, false)
+		require.Len(t, selected, 1)
+		assert.Equal(t, 987611, selected[0].Id)
+		assert.Equal(t, common.ChannelStatusAutoDisabled, selected[0].Status)
+		channels[2].TestTime = common.GetTimestamp() - 61
+		selected = selectChannelsForAutomaticTest(channels, tc.mode, false)
+		require.Len(t, selected, 2)
+		assert.Equal(t, backoffID, selected[1].Id)
+		channels[2].TestTime = common.GetTimestamp()
+	}
+}
+
+func TestOutOfCreditCoolsHostAndSkipsSiblingLanes(t *testing.T) {
+	fixture := setupModelHealthTest(t, false)
+	operation_setting.GetMonitorSetting().ProviderCooldownSeconds = 60
+	failing := modelHealthChannel(t, "empty-wallet-host", "wallet-model", "default", "")
+	sibling := modelHealthChannel(t, "sibling-wallet-lane", "wallet-model", "default", "")
+	require.NoError(t, fixture.db.Model(sibling).Update("base_url", failing.GetBaseURL()).Error)
+	healthy := modelHealthChannel(t, "other-wallet-host", "wallet-model", "default", "")
+	events := make(chan service.IMSChannelEvent, 8)
+	webhook := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var evt service.IMSChannelEvent
+		if common.DecodeJson(r.Body, &evt) != nil {
+			w.WriteHeader(400)
+			return
+		}
+		events <- evt
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer webhook.Close()
+	common.OptionMapRWMutex.Lock()
+	savedOptions := common.OptionMap
+	common.OptionMap = map[string]string{operation_setting.IMSWebhookURLOptionKey: webhook.URL}
+	common.OptionMapRWMutex.Unlock()
+	t.Cleanup(func() {
+		common.OptionMapRWMutex.Lock()
+		common.OptionMap = savedOptions
+		common.OptionMapRWMutex.Unlock()
+	})
+	ctx := newPinRetryContext()
+	ctx.Set("original_model", "wallet-model")
+	common.SetContextKey(ctx, constant.ContextKeyChannelBaseUrl, failing.GetBaseURL())
+	apiErr := relaytypes.WithOpenAIError(relaytypes.OpenAIError{Message: "insufficient user quota", Type: "upstream_error"}, http.StatusForbidden)
+	require.True(t, service.ClassifyUpstreamError(apiErr).OutOfCredit)
+	processChannelError(ctx, *relaytypes.NewChannelError(failing.Id, failing.Type, failing.Name, false, "", true), apiErr, nil)
+	select {
+	case evt := <-events:
+		assert.Equal(t, "out_of_credit", evt.EventType)
+		assert.True(t, evt.OutOfCredit)
+		assert.True(t, evt.ProviderScope)
+		assert.Equal(t, failing.Id, evt.ChannelID)
+	case <-time.After(3 * time.Second):
+		t.Fatal("relay did not dispatch the host-wide out-of-credit event")
+	}
+	assert.True(t, service.HostCooled(service.UpstreamHostOf(failing.GetBaseURL())))
+	assert.False(t, service.HostCooled(service.UpstreamHostOf(healthy.GetBaseURL())))
+	info := &relaycommon.RelayInfo{OriginModelName: "wallet-model", UsingGroup: "default", TokenGroup: "default", ChannelMeta: &relaycommon.ChannelMeta{}, LastError: apiErr}
+	retry := &service.RetryParam{Ctx: ctx, TokenGroup: "default", ModelName: "wallet-model"}
+	selected, err := getChannel(ctx, info, retry, map[int]bool{failing.Id: true})
+	require.Nil(t, err)
+	require.NotNil(t, selected)
+	assert.Equal(t, healthy.Id, selected.Id)
+	service.ReleaseLane(selected)
+	// The first-attempt shortcut must also skip the cooled host.
+	info.ChannelMeta = nil
+	ctx.Set("channel_id", sibling.Id)
+	common.SetContextKey(ctx, constant.ContextKeyChannelBaseUrl, failing.GetBaseURL())
+	selected, err = getChannel(ctx, info, retry, map[int]bool{failing.Id: true})
+	require.Nil(t, err)
+	require.NotNil(t, selected)
+	assert.Equal(t, healthy.Id, selected.Id)
+	service.ReleaseLane(selected)
+	// Even with no other host left, do not retry a wallet known to be empty.
+	info.ChannelMeta = &relaycommon.ChannelMeta{}
+	selected, err = getChannel(ctx, info, retry, map[int]bool{failing.Id: true, healthy.Id: true})
+	assert.Nil(t, selected)
+	assert.NotNil(t, err)
+	require.Eventually(t, func() bool {
+		stored, loadErr := model.GetChannelById(failing.Id, true)
+		return loadErr == nil && stored.Status == common.ChannelStatusAutoDisabled
+	}, 3*time.Second, 10*time.Millisecond)
+}
+
+func TestScopeProviderCoolsHostWithoutDisablingChannel(t *testing.T) {
+	setupModelHealthTest(t, false)
+	operation_setting.GetMonitorSetting().ProviderCooldownSeconds = 60
+	channel := modelHealthChannel(t, "scope-provider-host", "provider-model", "default", "")
+	ctx := newPinRetryContext()
+	ctx.Set("original_model", "provider-model")
+	common.SetContextKey(ctx, constant.ContextKeyChannelBaseUrl, channel.GetBaseURL())
+	apiErr := relaytypes.WithOpenAIError(relaytypes.OpenAIError{Message: "平台正在进行保护性限流", Type: "upstream_error"}, http.StatusServiceUnavailable)
+	require.Equal(t, service.ScopeProvider, service.ClassifyFault(apiErr, service.FaultContext{ChannelID: channel.Id, Model: "provider-model"}).Scope)
+	processChannelError(ctx, *relaytypes.NewChannelError(channel.Id, channel.Type, channel.Name, false, "", true), apiErr, nil)
+	assert.True(t, service.HostCooled(service.UpstreamHostOf(channel.GetBaseURL())))
+	stored, err := model.GetChannelById(channel.Id, true)
+	require.NoError(t, err)
+	assert.Equal(t, common.ChannelStatusEnabled, stored.Status)
+}
+
 func TestSelectChannelsForAutomaticTestScheduledSkipsManualDisabled(t *testing.T) {
 	channels := []*model.Channel{
 		{Id: 1, Status: common.ChannelStatusEnabled},

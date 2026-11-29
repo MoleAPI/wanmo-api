@@ -812,7 +812,8 @@ func getChannel(c *gin.Context, info *relaycommon.RelayInfo, retryParam *service
 			return picked, nil
 		}
 		fit := service.LanePromptFit(picked.Id, info.GetEstimatePromptTokens())
-		hostStalling := service.HostStallingFor(c.GetInt("id"), service.UpstreamHostOf(c.GetString(string(constant.ContextKeyChannelBaseUrl))))
+		host := service.UpstreamHostOf(c.GetString(string(constant.ContextKeyChannelBaseUrl)))
+		hostStalling := service.HostCooled(host) || service.HostStallingFor(c.GetInt("id"), host)
 		if !hostStalling && (fit == service.LaneFitProven || (fit == service.LaneFitUnknown && info.GetEstimatePromptTokens() < service.LongPromptFloor)) {
 			service.RequestPolicy(c).BeginAttempt(picked, info.UsingGroup)
 			return picked, nil
@@ -839,8 +840,7 @@ func getChannel(c *gin.Context, info *relaycommon.RelayInfo, retryParam *service
 	var unproven *model.Channel
 	unprovenGroup := ""
 	channel, selectGroup, err := service.CacheGetRandomSatisfiedChannel(retryParam, skipChannels...)
-	// A lane or provider under cooldown stays enabled but is passed over while a
-	// sibling can serve; when nothing else can, the cooled lane still beats no lane.
+	// A cooled lane is a last resort; a cooled host must not consume more retries.
 	var cooled *model.Channel
 	cooledGroup := selectGroup
 	skipCooled := map[int]bool{}
@@ -858,7 +858,7 @@ func getChannel(c *gin.Context, info *relaycommon.RelayInfo, retryParam *service
 		sawProven = sawProven || fit == service.LaneFitProven
 		host := service.UpstreamHostOf(channel.GetBaseURL())
 		if service.LaneCooled(channel.Id) || service.HostCooled(host) || service.HostStallingFor(c.GetInt("id"), host) || fit == service.LaneFitRejected {
-			if cooled == nil {
+			if cooled == nil && !service.HostCooled(host) {
 				cooled, cooledGroup = channel, selectGroup
 			}
 		} else if longPrompt && !explore && fit != service.LaneFitProven {
@@ -902,7 +902,7 @@ func getChannel(c *gin.Context, info *relaycommon.RelayInfo, retryParam *service
 	capacityFault := info.LastError == nil || info.LastError.StatusCode == http.StatusTooManyRequests || info.LastError.StatusCode >= http.StatusInternalServerError
 	if !acquired && !firstByteTimeout && capacityFault && len(skipChannels) > 0 && len(skipChannels[0]) > 0 {
 		channel, selectGroup, err = service.CacheGetRandomSatisfiedChannel(retryParam)
-		if err == nil && channel != nil && !service.TryAcquireLane(channel) {
+		if err == nil && channel != nil && (service.HostCooled(service.UpstreamHostOf(channel.GetBaseURL())) || !service.TryAcquireLane(channel)) {
 			channel = nil
 		}
 		acquired = err == nil && channel != nil
@@ -1174,6 +1174,8 @@ func processChannelError(c *gin.Context, channelError types.ChannelError, err *t
 	modelName := c.GetString("original_model")
 	breakerOn := operation_setting.GetMonitorSetting().ModelBreakerEnabled
 	fault := service.ClassifyFault(err, service.FaultContext{ChannelID: channelError.ChannelId, IsMultiKey: channelError.IsMultiKey, Model: modelName})
+	outOfCredit := class.OutOfCredit
+	providerFault := class.Provider || outOfCredit || fault.Scope == service.ScopeProvider
 	modelScoped := fault.Scope == service.ScopeModel && modelName != ""
 	if modelScoped {
 		modelFault := service.ModelFault{
@@ -1240,11 +1242,16 @@ func processChannelError(c *gin.Context, channelError types.ChannelError, err *t
 			service.CoolLaneFor(channelError.ChannelId, class.Window)
 			logger.LogInfo(c, fmt.Sprintf("channel-guard: lane #%d (%s) sits out %s: %s", channelError.ChannelId, channelError.ChannelName, class.Window, common.LocalLogPreview(err.Error())))
 		}
-		if class.Provider {
-			host := service.UpstreamHostOf(c.GetString(string(constant.ContextKeyChannelBaseUrl)))
-			if d := service.CoolHost(host); d > 0 {
-				logger.LogInfo(c, fmt.Sprintf("channel-guard: provider %s cooled for %s: %s", host, d, common.LocalLogPreview(err.Error())))
+	}
+	if providerFault {
+		host := service.UpstreamHostOf(c.GetString(string(constant.ContextKeyChannelBaseUrl)))
+		if d := service.CoolHost(host); d > 0 {
+			if outOfCredit {
+				if channel, cacheErr := model.CacheGetChannel(channelError.ChannelId); cacheErr == nil && channel != nil {
+					service.EmitIMSChannelEvent(service.NewIMSChannelEvent(channel, "out_of_credit", err.Error(), true))
+				}
 			}
+			logger.LogInfo(c, fmt.Sprintf("channel-guard: provider %s cooled for %s: %s", host, d, common.LocalLogPreview(err.Error())))
 		}
 	}
 	// PROD-ONLY (fork): spare non-recoverable media/native-image channels from disable on

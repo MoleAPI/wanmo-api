@@ -705,6 +705,9 @@ func DisableChannel(channelError types.ChannelError, reason string, opts ...mode
 	success := model.UpdateChannelStatus(channelError.ChannelId, channelError.UsingKey, common.ChannelStatusAutoDisabled, reason, opts...)
 	if success {
 		closeWebSockets, channel := shouldCloseActiveWebSocketsAfterDisable(channelError.ChannelId)
+		if channel != nil && channel.Status == common.ChannelStatusAutoDisabled {
+			EmitIMSChannelEvent(NewIMSChannelEvent(channel, "disabled", reason, false))
+		}
 		if closeWebSockets {
 			CloseActiveWebSocketsForChannel(channelError.ChannelId, ChannelDisabledCloseReason)
 		}
@@ -722,6 +725,11 @@ func DisableChannel(channelError types.ChannelError, reason string, opts ...mode
 
 func EnableChannel(channelId int, usingKey string, channelName string, opts ...model.ChannelStatusChangeOpt) {
 	success := model.UpdateChannelStatus(channelId, usingKey, common.ChannelStatusEnabled, "", opts...)
+	if success {
+		if channel, err := model.GetChannelById(channelId, true); err == nil && channel.Status == common.ChannelStatusEnabled {
+			EmitIMSChannelEvent(NewIMSChannelEvent(channel, "enabled", "", false))
+		}
+	}
 	if success && operation_setting.GetMonitorSetting().ChannelStatusNotifyEnabled {
 		params := map[string]any{"Name": channelName, "Id": channelId}
 		NotifyChannelWatchers(formatNotifyType(channelId, common.ChannelStatusEnabled), func(lang string) (string, string) {

@@ -158,6 +158,10 @@ func PurgeSubscriptionPlanCache() error {
 type SubscriptionPlan struct {
 	Id int `json:"id"`
 
+	// TierKey is a stable storefront identifier. Empty keeps legacy plans
+	// compatible with clients that still infer an order from the list.
+	TierKey string `json:"tier_key" gorm:"type:varchar(32);default:''"`
+
 	Title    string `json:"title" gorm:"type:varchar(128);not null"`
 	Subtitle string `json:"subtitle" gorm:"type:varchar(255);default:''"`
 

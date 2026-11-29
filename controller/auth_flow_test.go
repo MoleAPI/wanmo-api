@@ -1311,7 +1311,7 @@ func TestOAuthBindIgnoresLegacyGitHubUsernames(t *testing.T) {
 }
 
 func TestOAuthRegistrationPersistsInviter(t *testing.T) {
-	db, dialect := openTaskDialectDatabase(t, &model.User{}, &model.Log{})
+	db, dialect := openTaskDialectDatabase(t, &model.User{}, &model.Log{}, &model.UserAttribution{})
 	oldDB, oldLogDB := model.DB, model.LOG_DB
 	oldMain, oldLog := common.MainDatabaseType(), common.LogDatabaseType()
 	oldRedis, oldRegister := common.RedisEnabled, common.RegisterEnabled
@@ -1339,17 +1339,24 @@ func TestOAuthRegistrationPersistsInviter(t *testing.T) {
 			ctx.Request = httptest.NewRequest(http.MethodGet, "/api/oauth/github", nil)
 			provider := &oauth.GitHubProvider{}
 			identity := &oauth.OAuthUser{ProviderUserID: "inviter-test-" + tc.name, Username: "oauth-" + tc.name}
-			created, _, err := findOrCreateOAuthUser(ctx, provider, identity, &oauth.OAuthToken{}, tc.code, "", model.TermsShown{})
+			attribution := &dto.AttributionPayload{First: &dto.AttributionTouch{UTMSource: "oauth-source"}}
+			created, _, err := findOrCreateOAuthUser(ctx, provider, identity, &oauth.OAuthToken{}, tc.code, "", model.TermsShown{}, attribution)
 			require.NoError(t, err)
 			var stored model.User
 			require.NoError(t, db.First(&stored, created.Id).Error)
 			assert.Equal(t, tc.want, stored.InviterId)
 			assert.Equal(t, identity.ProviderUserID, stored.GitHubId)
-			existing, _, err := findOrCreateOAuthUser(ctx, provider, identity, &oauth.OAuthToken{}, "valid-aff", "", model.TermsShown{})
+			var attributionRow model.UserAttribution
+			require.NoError(t, db.Where("user_id = ?", created.Id).First(&attributionRow).Error)
+			assert.Equal(t, "oauth:github", attributionRow.SignupMethod)
+			assert.Equal(t, "oauth-source", attributionRow.FirstUTMSource)
+			existing, _, err := findOrCreateOAuthUser(ctx, provider, identity, &oauth.OAuthToken{}, "valid-aff", "", model.TermsShown{}, &dto.AttributionPayload{First: &dto.AttributionTouch{UTMSource: "replacement"}})
 			require.NoError(t, err)
 			assert.Equal(t, created.Id, existing.Id)
 			require.NoError(t, db.First(&stored, created.Id).Error)
 			assert.Equal(t, tc.want, stored.InviterId, "login must not reassign the inviter")
+			require.NoError(t, db.First(&attributionRow, attributionRow.ID).Error)
+			assert.Equal(t, "oauth-source", attributionRow.FirstUTMSource, "existing OAuth login must not overwrite attribution")
 		})
 	}
 }

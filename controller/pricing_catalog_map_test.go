@@ -43,6 +43,35 @@ func TestCatalogModality(t *testing.T) {
 	}
 }
 
+func TestCatalogModalityInfersMissingMetadataFromModelName(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		want string
+	}{
+		{"veo-3", "video"}, {"gpt-image-1", "image"}, {"seedream-4", "image"},
+		{"whisper-1", "audio"}, {"text-embedding-3-small", "embedding"}, {"gpt-5", "text"},
+	} {
+		got, chat := catalogModality(model.Pricing{ModelName: tc.name}, dto.ModelMetadata{})
+		assert.Equal(t, tc.want, got, tc.name)
+		assert.False(t, chat, tc.name)
+	}
+}
+
+func TestCatalogVendorInfersKnownPrefixesWhenUnknown(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		want string
+	}{
+		{"veo-3", "Google"},
+		{"doubao-seed-1", "ByteDance"},
+		{"seedream-4", "ByteDance"},
+		{"seedance-1", "ByteDance"},
+		{"gpt-5", "Unknown"},
+	} {
+		assert.Equal(t, tc.want, inferCatalogVendor(tc.name), tc.name)
+	}
+}
+
 func TestParseCatalogMetadata(t *testing.T) {
 	md := parseCatalogMetadata(`{"outputModalities":["text"],"releaseTs":1764010580000}`)
 	assert.Equal(t, []string{"text"}, md.OutputModalities)

@@ -38,12 +38,7 @@ func (view publicPricingView) offers(m model.Pricing) (*dto.PublicPriceOffer, []
 	if unit == "" {
 		return nil, nil
 	}
-	paid := (base.Input != nil && *base.Input > 0) || (base.Output != nil && *base.Output > 0) ||
-		(base.Fixed != nil && *base.Fixed > 0) || (base.CacheRead != nil && *base.CacheRead > 0) ||
-		(base.CacheWrite != nil && *base.CacheWrite > 0)
-
 	best := make(map[ratio_setting.GroupTier]dto.PublicPriceOffer, 4)
-	var standard *dto.PublicPriceComparison
 	wildcard, servesAll := m.PublicPriceRoutes["all"]
 	for group, ratio := range view.ratios {
 		entry, explicit := view.tiers[group]
@@ -96,9 +91,6 @@ func (view publicPricingView) offers(m model.Pricing) (*dto.PublicPriceOffer, []
 				continue
 			}
 		}
-		if explicit && entry.Tier == ratio_setting.TierDefault && ratio == 1 && paid && !ratio_setting.IsFreeModelName(m.ModelName) {
-			standard = &dto.PublicPriceComparison{Kind: "wanmo_standard", Rates: rates}
-		}
 		offer, seen := best[entry.Tier]
 		if !seen || ratio < offer.Ratio {
 			best[entry.Tier] = dto.PublicPriceOffer{
@@ -122,8 +114,6 @@ func (view publicPricingView) offers(m model.Pricing) (*dto.PublicPriceOffer, []
 					Kind: "provider_official", Rates: dto.PublicPriceRates{Input: official.Input, Output: official.Output, CacheRead: official.CacheRead, Fixed: official.Fixed},
 					SourceURL: official.SourceURL, SourceCheckedAt: official.SourceCheckedAt,
 				}
-			} else if offer.Ratio < 1 {
-				offer.Comparison = standard
 			}
 			offers = append(offers, offer)
 		}

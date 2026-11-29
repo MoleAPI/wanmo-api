@@ -8,6 +8,9 @@ type TestStatusData struct {
 // StatusData is the response data for GET /api/status.
 type StatusData struct {
 	Version                  string `json:"version"`
+	ProjectVersion           string `json:"project_version"`
+	UpstreamVersion          string `json:"upstream_version"`
+	UpstreamRepo             string `json:"upstream_repo"`
 	StartTime                int64  `json:"start_time"`
 	EmailVerification        bool   `json:"email_verification"`
 	GitHubOAuth              bool   `json:"github_oauth"`

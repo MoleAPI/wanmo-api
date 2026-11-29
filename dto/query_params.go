@@ -57,6 +57,7 @@ type GenerateOAuthCodeParams struct {
 	TermsVersion string `query:"terms_version" description:"Terms of use version the signup page showed (YYYY-MM-DD), recorded as accepted on an account this login creates"`
 	TermsLocale  string `query:"terms_locale" description:"Locale of the terms notice shown"`
 	TermsText    string `query:"terms_text" description:"The terms notice exactly as shown"`
+	Attr         string `query:"attr" description:"Optional first-party attribution JSON, accepted for login flows only"`
 }
 
 type WeChatBindParams struct {

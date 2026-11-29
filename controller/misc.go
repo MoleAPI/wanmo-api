@@ -40,6 +40,9 @@ func GetStatus(c fuego.ContextNoBody) (*dto.Response[dto.StatusData], error) {
 
 	data := dto.StatusData{
 		Version:                  common.Version,
+		ProjectVersion:           common.Version,
+		UpstreamVersion:          common.UpstreamVersion,
+		UpstreamRepo:             common.UpstreamRepo,
 		StartTime:                common.StartTime,
 		EmailVerification:        common.EmailVerificationEnabled,
 		GitHubOAuth:              common.GitHubOAuthEnabled,

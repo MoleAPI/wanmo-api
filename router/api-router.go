@@ -321,6 +321,7 @@ func SetApiRouter(router *gin.Engine, engine *fuego.Engine) {
 		// Read-only user views a Moderator may also see (list/search/detail).
 		modReadGroup := userGroup.Group("", middleware.ModAuth())
 		adminRead := dto.NewRouter(engine, modReadGroup, "AdminUser", secDashboard())
+		apiRouter.GET("/admin/attribution/summary", middleware.AdminAuth(), middleware.NoPAT(), controller.GetAttributionSummary)
 		dto.Get(adminRead, "/", controller.GetAllUsers, dto.PageParams())
 		dto.GetP(admin, "/topup", controller.GetAllTopUps, dto.PageParams())
 		dto.PostB(adminMoney, "/topup/complete", controller.AdminCompleteTopUp)

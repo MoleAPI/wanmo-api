@@ -67,11 +67,11 @@ func TestPublicPricingOfficialComparisonAndExplicitTiers(t *testing.T) {
 	m := model.Pricing{ModelName: "official-test", Online: true, HasPublicBaseRate: true, ModelRatio: 2, CompletionRatio: 3, PublicPriceRoutes: map[string]model.PublicPriceRoute{"legacy-temp": {FlatRate: true}, "standard": {FlatRate: true}}}
 	for _, tc := range []struct{ name, pricing, kind string }{
 		{"verified", `{"official-test":{"input":4,"output":12,"source_url":"https://maker.example/pricing","source_checked_at":"2026-11-29"}}`, "provider_official"},
-		{"missing source", `{"official-test":{"input":4,"output":12}}`, "wanmo_standard"},
-		{"wrong units", `{"official-test":{"fixed":4,"source_url":"https://maker.example/pricing"}}`, "wanmo_standard"},
-		{"incomplete rates", `{"official-test":{"input":4,"source_url":"https://maker.example/pricing"}}`, "wanmo_standard"},
-		{"more expensive than maker", `{"official-test":{"input":1,"output":1,"source_url":"https://maker.example/pricing"}}`, "wanmo_standard"},
-		{"no official entry", `{}`, "wanmo_standard"},
+		{"missing source", `{"official-test":{"input":4,"output":12}}`, ""},
+		{"wrong units", `{"official-test":{"fixed":4,"source_url":"https://maker.example/pricing"}}`, ""},
+		{"incomplete rates", `{"official-test":{"input":4,"source_url":"https://maker.example/pricing"}}`, ""},
+		{"more expensive than maker", `{"official-test":{"input":1,"output":1,"source_url":"https://maker.example/pricing"}}`, ""},
+		{"no official entry", `{}`, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			require.NoError(t, ratio_setting.UpdateOfficialModelPricing(tc.pricing))
@@ -79,6 +79,10 @@ func TestPublicPricingOfficialComparisonAndExplicitTiers(t *testing.T) {
 			require.NotNil(t, cheapest)
 			require.Len(t, offers, 2)
 			assert.Equal(t, "temp", cheapest.Tier, "explicit tier takes precedence over inferred band")
+			if tc.kind == "" {
+				assert.Nil(t, cheapest.Comparison)
+				return
+			}
 			require.NotNil(t, cheapest.Comparison)
 			assert.Equal(t, tc.kind, cheapest.Comparison.Kind)
 			if tc.kind == "provider_official" {

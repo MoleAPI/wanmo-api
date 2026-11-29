@@ -154,7 +154,7 @@ func TestPublicPricingContract(t *testing.T) {
 				assert.Equal(t, wantRatio, price["ratio"])
 				assert.Equal(t, "usd_per_million_tokens", price["unit"])
 				assert.Equal(t, map[string]any{"input": 4 * wantRatio, "output": 12 * wantRatio}, price["rates"])
-				assert.Equal(t, map[string]any{"kind": "wanmo_standard", "rates": map[string]any{"input": 4.0, "output": 12.0}}, price["comparison"])
+				assert.Nil(t, price["comparison"])
 				for _, field := range []string{"training_policy", "price_updated_at", "ends_at"} {
 					assert.NotContains(t, price, field)
 				}

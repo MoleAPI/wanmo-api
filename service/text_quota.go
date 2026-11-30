@@ -455,7 +455,7 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 
 	adminRejectReason := common.GetContextKeyString(ctx, constant.ContextKeyAdminRejectReason)
 	summary := calculateTextQuotaSummary(ctx, relayInfo, billingUsage)
-	ctx.Set("user_rate_limit_actual_tokens", ctx.GetInt64("user_rate_limit_actual_tokens")+int64(max(0, summary.TotalTokens)))
+	ctx.Set("user_rate_limit_actual_tokens", min(int64(common.MaxQuota), ctx.GetInt64("user_rate_limit_actual_tokens")+int64(min(common.MaxQuota, max(0, summary.TotalTokens)))))
 
 	var tieredResult *billingexpr.TieredResult
 	var tieredTokens billingexpr.TokenParams

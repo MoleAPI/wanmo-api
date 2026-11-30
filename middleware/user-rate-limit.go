@@ -286,7 +286,7 @@ func UserRequestRateLimit() gin.HandlerFunc {
 			}
 			actual := estimate
 			if n, ok := c.Get(UserRateLimitActualTokens); ok {
-				actual = max(0, n.(int64))
+				actual = min(int64(common.MaxQuota), max(0, n.(int64)))
 			} else if !modelRequestSucceeded(c) && !responseDelivered(c) {
 				actual = 0
 			}

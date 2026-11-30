@@ -157,7 +157,7 @@ func PreWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, usag
 func PostWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, modelName string,
 	usage *dto.RealtimeUsage, extraContent []*common.Message) {
 
-	ctx.Set("user_rate_limit_actual_tokens", ctx.GetInt64("user_rate_limit_actual_tokens")+int64(max(0, usage.InputTokens))+int64(max(0, usage.OutputTokens)))
+	ctx.Set("user_rate_limit_actual_tokens", min(int64(common.MaxQuota), ctx.GetInt64("user_rate_limit_actual_tokens")+int64(min(common.MaxQuota, max(0, usage.InputTokens)))+int64(min(common.MaxQuota, max(0, usage.OutputTokens)))))
 	quota, tieredResult := calculateRealtimeQuota(relayInfo, usage)
 	modelName = relayInfo.GetBillingModelName()
 	fixedPriceBilling := relayInfo.PriceData.UsePrice || isFixedPriceSettlement(relayInfo, tieredResult)
@@ -258,7 +258,7 @@ func PostAudioConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, u
 		usage = &dto.Usage{PromptTokens: relayInfo.GetEstimatePromptTokens(), TotalTokens: relayInfo.GetEstimatePromptTokens()}
 	}
 
-	ctx.Set("user_rate_limit_actual_tokens", ctx.GetInt64("user_rate_limit_actual_tokens")+int64(max(0, usage.PromptTokens))+int64(max(0, usage.CompletionTokens)))
+	ctx.Set("user_rate_limit_actual_tokens", min(int64(common.MaxQuota), ctx.GetInt64("user_rate_limit_actual_tokens")+int64(min(common.MaxQuota, max(0, usage.PromptTokens)))+int64(min(common.MaxQuota, max(0, usage.CompletionTokens)))))
 	var tieredUsedVars map[string]bool
 	if snap := relayInfo.TieredBillingSnapshot; snap != nil {
 		tieredUsedVars = billingexpr.UsedVarsByHash(snap.ExprString, snap.ExprHash)

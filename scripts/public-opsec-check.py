@@ -89,13 +89,33 @@ IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
 
 
 def load_private_denylist() -> list[str]:
-    raw = os.environ.get("PUBLIC_OPSEC_DENYLIST", "")
     items: list[str] = []
-    for line in raw.splitlines():
-        s = line.strip()
-        if not s or s.startswith("#"):
-            continue
-        items.append(s.lower())
+    seen: set[str] = set()
+
+    def add_lines(raw_text: str) -> None:
+        for line in raw_text.splitlines():
+            s = line.strip()
+            if not s or s.startswith("#"):
+                continue
+            low = s.lower()
+            if low not in seen:
+                seen.add(low)
+                items.append(low)
+
+    add_lines(os.environ.get("PUBLIC_OPSEC_DENYLIST", ""))
+
+    file_candidates: list[Path] = []
+    env_file = os.environ.get("PUBLIC_OPSEC_DENYLIST_FILE", "").strip()
+    if env_file:
+        file_candidates.append(Path(env_file).expanduser())
+    file_candidates.append(Path.home() / ".config" / "public-opsec" / "denylist.txt")
+
+    for path in file_candidates:
+        if path.is_file():
+            try:
+                add_lines(path.read_text(encoding="utf-8"))
+            except OSError:
+                pass
     return items
 
 
@@ -209,6 +229,20 @@ def scan_image_bytes(path: Path, denylist: list[str]) -> list[str]:
 
 def run_diff_mode(base: str, head: str, denylist: list[str]) -> list[str]:
     findings: list[str] = []
+
+    log_proc = subprocess.run(
+        ["git", "log", "--format=%H%x1f%B%x1e", f"{base}..{head}"],
+        capture_output=True,
+        text=True,
+        errors="replace",
+        check=True,
+    )
+    for rec in log_proc.stdout.split("\x1e"):
+        rec = rec.strip()
+        if not rec or "\x1f" not in rec:
+            continue
+        sha, msg = rec.split("\x1f", 1)
+        findings += scan_text(msg, f"commit:{sha[:9]}", "commit", denylist)
 
     names_proc = subprocess.run(
         ["git", "diff", "--name-only", "--diff-filter=AMR", f"{base}...{head}"],

@@ -1,0 +1,46 @@
+#!/usr/bin/env sh
+# Local pre-push OpSec guard. Install with: sh scripts/install-opsec-hooks.sh
+set -eu
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+SCANNER="$REPO_ROOT/scripts/public-opsec-check.py"
+
+if [ ! -f "$SCANNER" ]; then
+  exit 0
+fi
+
+if ! command -v python3 >/dev/null 2>&1; then
+  echo "[WARN] python3 not found; skipping local OpSec pre-push check." >&2
+  exit 0
+fi
+
+ZERO_SHA="0000000000000000000000000000000000000000"
+
+while read -r local_ref local_sha remote_ref remote_sha; do
+  if [ -z "${local_sha:-}" ] || [ "$local_sha" = "$ZERO_SHA" ]; then
+    continue
+  fi
+
+  if [ -n "${remote_sha:-}" ] && [ "$remote_sha" != "$ZERO_SHA" ] && git cat-file -e "$remote_sha^{commit}" 2>/dev/null; then
+    base="$remote_sha"
+  else
+    base=""
+    for candidate in origin/dev origin/main dev main; do
+      if git rev-parse --verify --quiet "$candidate" >/dev/null 2>&1; then
+        base="$(git merge-base "$candidate" "$local_sha" 2>/dev/null || true)"
+        if [ -n "$base" ]; then
+          break
+        fi
+      fi
+    done
+    if [ -z "$base" ]; then
+      base="$(git rev-parse "$local_sha~1" 2>/dev/null || true)"
+    fi
+  fi
+
+  if [ -z "$base" ] || [ "$base" = "$local_sha" ]; then
+    continue
+  fi
+
+  python3 "$SCANNER" --mode diff --base "$base" --head "$local_sha"
+done

@@ -71,7 +71,7 @@ const defaultOperationsSettings: OperationsSettings = {
   ResendFrom: '',
   GentleMailApiKey: '',
   GentleMailKeyConfigured: false,
-  GentleMailBaseURL: 'https://mail.appbox.fun',
+  GentleMailBaseURL: '',
   GentleMailFrom: 'notify@wanmo.ai',
   GentleMailWebhookSecret: '',
   SMTPServer: '',

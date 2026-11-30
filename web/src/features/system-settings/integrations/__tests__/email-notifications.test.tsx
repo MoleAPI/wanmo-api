@@ -41,7 +41,7 @@ function Fixture() {
             ResendFrom: '',
             GentleMailApiKey: '',
             GentleMailKeyConfigured: false,
-            GentleMailBaseURL: 'https://mail.appbox.fun',
+            GentleMailBaseURL: 'https://mail.example.com',
             GentleMailFrom: 'notify@wanmo.ai',
             GentleMailWebhookSecret: '',
             SMTPServer: 'smtp.example.com',

@@ -38,7 +38,7 @@ const defaults: EmailValues = {
   ResendFrom: 'notify@example.com',
   GentleMailApiKey: '',
   GentleMailKeyConfigured: false,
-  GentleMailBaseURL: 'https://mail.appbox.fun',
+  GentleMailBaseURL: 'https://mail.example.com',
   GentleMailFrom: 'notify@wanmo.ai',
   GentleMailWebhookSecret: '',
   SMTPServer: 'smtp.example.com',
@@ -93,7 +93,7 @@ describe('email delivery settings', () => {
     const request = vi
       .spyOn(api, 'put')
       .mockResolvedValue({ data: { success: true } })
-    const user = renderEmail({ SMTPPort: 'invalid' })
+    const user = renderEmail({ SMTPPort: 'invalid', GentleMailBaseURL: '' })
     await user.click(screen.getByRole('radio', { name: 'GentleMail' }))
     const url = screen.getByRole('textbox', { name: 'GentleMail base URL' })
     await user.clear(url)

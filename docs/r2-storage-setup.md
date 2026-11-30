@@ -188,11 +188,11 @@ mail delivery. Extra `company` data is ignored, not forwarded: put company, plan
 budget or other enterprise details in `message` or `subject`. No new contract is needed
 for that form. **Unknown:** the actual enterprise frontend payload is absent here,
 so end-to-end compatibility, deployed Turnstile and mail delivery are unverified.
-No real mail, live R2, production, serverpoint-test or secrets were accessed.
+No real mail, live R2, production, staging environment, or secrets were accessed.
 
 ## Contract verification
 
-On Windows with Go 1.26.11:
+During a local test run with Go 1.26.11:
 
 - `gofmt` applied to modified Go files; `git diff --check` passed.
 - `go test -p 1 ./service ./controller ./setting/system_setting ./router -run 'Artifact|GenericTask|TaskRouter|EnterpriseContact' -count=1` passed.
@@ -201,15 +201,15 @@ On Windows with Go 1.26.11:
   upload/resolve/delete, expiry, ownership, HEAD/Range and upstream fallback.
 - Lifecycle/CORS fenced JSON parsed and asserted locally; cited code paths checked.
 - `go test -p 1 ./...` retains two baseline failures:
-  `middleware/TestAccessAndPanicLogsFollowLogRotation` (Windows file held open at
+  `middleware/TestAccessAndPanicLogsFollowLogRotation` (a file remained open during
   temporary-directory cleanup) and
   `router/TestAccessTokenRouteRulesCoverEveryDashboardRoute` (missing declaration
   for `GET /api/admin/attribution/summary`). Both reproduced from an isolated
   archive of parent commit `52edea3297d007ea3a80f480c6e8204eddc1b738`, before this
   storage feature. They are outside this branch's storage change and left alone.
-  The initial parallel full run also exhausted the local paging file; serial
+  The initial parallel full run also reached a local build-resource limit; serial
   execution avoids that build failure.
 
 No database behavior, relaykit/tokenkit APIs or frontend files changed in these
 contract fixes. Live bucket lifecycle/CORS application, browser presigned access
-and production mail delivery remain unverified; templates are not deployed here.
+and live mail delivery remain unverified; templates are not deployed here.

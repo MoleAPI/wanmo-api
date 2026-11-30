@@ -11,7 +11,7 @@ import (
 )
 
 const (
-	DefaultGentleMailBaseURL = "https://mail.appbox.fun"
+	DefaultGentleMailBaseURL = ""
 	DefaultGentleMailFrom    = "notify@wanmo.ai"
 )
 

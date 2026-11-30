@@ -316,7 +316,12 @@ export function EmailSettingsSection({
                   <FormItem>
                     <FormLabel>{t('GentleMail base URL')}</FormLabel>
                     <FormControl>
-                      <Input {...field} disabled={isSaving} type='url' />
+                      <Input
+                        {...field}
+                        disabled={isSaving}
+                        placeholder='https://mail.example.com'
+                        type='url'
+                      />
                     </FormControl>
                     <FormMessage />
                   </FormItem>

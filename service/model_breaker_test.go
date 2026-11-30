@@ -44,7 +44,7 @@ func useModelBreaker(t *testing.T, enabled bool, withRedis bool) *breakerFixture
 	switch dialect {
 	case "", common.DatabaseTypeSQLite:
 		dialect = common.DatabaseTypeSQLite
-		driver = sqlite.Open(filepath.Join(t.TempDir(), "breaker.db"))
+		driver = sqlite.Open(filepath.Join(t.TempDir(), "breaker.db") + "?_pragma=busy_timeout(30000)&_txlock=immediate")
 	case common.DatabaseTypeMySQL:
 		require.NotEmpty(t, os.Getenv("TEST_MYSQL_DSN"))
 		driver = mysql.Open(os.Getenv("TEST_MYSQL_DSN"))
@@ -58,6 +58,9 @@ func useModelBreaker(t *testing.T, enabled bool, withRedis bool) *breakerFixture
 	require.NoError(t, err)
 	sqlDB, err := db.DB()
 	require.NoError(t, err)
+	if dialect == common.DatabaseTypeSQLite {
+		sqlDB.SetMaxOpenConns(1)
+	}
 	tables := []any{&model.Channel{}, &model.Ability{}, &model.ChannelDiagnostic{}, &model.AuditLog{}}
 	require.NoError(t, db.AutoMigrate(tables...))
 	for _, table := range []string{"channels", "abilities", "channel_diagnostics", "audit_logs"} {

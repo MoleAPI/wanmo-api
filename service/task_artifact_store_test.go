@@ -4,13 +4,18 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"image"
+	"image/png"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -23,6 +28,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/aimark"
 	"github.com/QuantumNous/new-api/types"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
@@ -404,4 +410,152 @@ func TestArtifactFetchCancellation(t *testing.T) {
 	cancel()
 	_, err := FetchTaskArtifact(ctx, "http://8.8.8.8/media", nil)
 	require.Error(t, err)
+}
+
+// Reject growing read buffers and require disk writes before the source is exhausted.
+type artifactStreamingReader struct {
+	t        *testing.T
+	source   *bytes.Reader
+	spoolDir string
+	read     int
+}
+
+func (r *artifactStreamingReader) Read(p []byte) (int, error) {
+	require.LessOrEqual(r.t, len(p), 32<<10)
+	if r.read >= 64<<10 {
+		files, err := filepath.Glob(filepath.Join(r.spoolDir, "task-artifact-*"))
+		require.NoError(r.t, err)
+		require.Len(r.t, files, 1)
+		info, err := os.Stat(files[0])
+		require.NoError(r.t, err)
+		require.Positive(r.t, info.Size(), "video must reach disk while the source is still streaming")
+	}
+	n, err := r.source.Read(p)
+	r.read += n
+	return n, err
+}
+
+func TestS3ArtifactMarksBeforeStorage(t *testing.T) {
+	var pngBody bytes.Buffer
+	require.NoError(t, png.Encode(&pngBody, image.NewRGBA(image.Rect(0, 0, 2, 2))))
+	mp4 := binary.BigEndian.AppendUint32(nil, 24)
+	mp4 = append(mp4, "ftypisom\x00\x00\x00\x00isommp42"...)
+	mp4 = binary.BigEndian.AppendUint32(mp4, (2<<20)+8)
+	mp4 = append(mp4, "mdat"...)
+	mp4 = append(mp4, make([]byte, 2<<20)...)
+	mp4 = binary.BigEndian.AppendUint32(mp4, 8)
+	mp4 = append(mp4, "mfra"...)
+	mov := bytes.Clone(mp4)
+	copy(mov[8:12], "qt  ")
+	for _, tc := range []struct {
+		name, kind, mime string
+		data             []byte
+	}{
+		{"PNG", "image", "image/png", pngBody.Bytes()},
+		{"MP4", "video", "video/mp4", mp4[:len(mp4)-8]},
+		{"fragmented MP4", "video", "video/mp4", mp4},
+		{"MOV", "video", "video/quicktime", mov},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spoolDir := t.TempDir()
+			for _, key := range []string{"TMP", "TEMP", "TMPDIR"} {
+				t.Setenv(key, spoolDir)
+			}
+			marked, ok := aimark.Mark(tc.data)
+			require.True(t, ok)
+			require.Contains(t, string(marked), "trainedAlgorithmicMedia")
+			if tc.kind == "image" {
+				_, err := png.Decode(bytes.NewReader(marked))
+				require.NoError(t, err)
+			}
+			fake := &fakeArtifactS3{objects: make(map[string][]byte)}
+			store := newS3ArtifactStore(system_setting.TaskArtifactStoreConfig{S3Bucket: "artifacts", RetentionDays: 7, ImageMaxBytes: 4 << 20, VideoMaxBytes: 4 << 20, Concurrency: 1, PerUserConcurrency: 1, FetchTimeoutSeconds: 10}, fake)
+			task := &model.Task{ID: 17, UserId: 8, TaskID: "marked-artifact", FinishTime: time.Now().Unix()}
+			artifact := types.TaskArtifact{Key: "output", Type: tc.kind, MimeType: tc.mime}
+			for _, input := range [][]byte{tc.data, marked} {
+				var reader io.Reader = bytes.NewReader(input)
+				if tc.kind == "video" {
+					reader = &artifactStreamingReader{t: t, source: bytes.NewReader(input), spoolDir: spoolDir}
+				}
+				ref, err := store.Persist(t.Context(), task, artifact, reader)
+				require.NoError(t, err)
+				require.Equal(t, marked, fake.objects[ref.ObjectKey], "store exactly one marker, including on retry with already marked input")
+				assert.Equal(t, int64(len(marked)), ref.Size)
+				assert.Contains(t, ref.ObjectKey, fmt.Sprintf("/%x.", sha256.Sum256(marked)))
+				for _, method := range []string{"GET", "HEAD"} {
+					for _, ran := range []string{"", "bytes=1-3"} {
+						w := httptest.NewRecorder()
+						c, _ := gin.CreateTestContext(w)
+						c.Request = httptest.NewRequest(method, "/", nil)
+						c.Request.Header.Set("Range", ran)
+						before := fake.gets
+						require.NoError(t, store.Serve(c, task, ref))
+						c.Writer.WriteHeaderNow()
+						want := marked
+						status := 200
+						if ran != "" {
+							want = marked[1:4]
+							status = 206
+							assert.Equal(t, fmt.Sprintf("bytes 1-3/%d", len(marked)), w.Header().Get("Content-Range"))
+						}
+						assert.Equal(t, status, w.Code)
+						assert.Equal(t, strconv.Itoa(len(want)), w.Header().Get("Content-Length"))
+						if method == "HEAD" {
+							assert.Empty(t, w.Body.Bytes())
+							assert.Equal(t, before, fake.gets)
+						} else {
+							assert.Equal(t, want, w.Body.Bytes())
+						}
+					}
+				}
+			}
+			for _, limit := range []int{len(tc.data) - 1, len(marked) - 1} {
+				fake.objects = make(map[string][]byte)
+				store.cfg.ImageMaxBytes, store.cfg.VideoMaxBytes = limit, limit
+				_, err := store.Persist(t.Context(), task, artifact, bytes.NewReader(tc.data))
+				require.ErrorContains(t, err, "size")
+				assert.Empty(t, fake.objects, "reject oversized original or marked content before upload")
+			}
+			entries, err := os.ReadDir(spoolDir)
+			require.NoError(t, err)
+			assert.Empty(t, entries)
+		})
+	}
+}
+
+func TestS3ArtifactMarkingBoundsAndFailures(t *testing.T) {
+	var pngBody bytes.Buffer
+	require.NoError(t, png.Encode(&pngBody, image.NewRGBA(image.Rect(0, 0, 1, 1))))
+	cfg := system_setting.TaskArtifactStoreConfig{S3Bucket: "artifacts", RetentionDays: 7, ImageMaxBytes: 34 << 20, VideoMaxBytes: 4 << 20, Concurrency: 1, PerUserConcurrency: 1, FetchTimeoutSeconds: 10}
+	fake := &fakeArtifactS3{objects: make(map[string][]byte)}
+	store := newS3ArtifactStore(cfg, fake)
+	task := &model.Task{ID: 17, UserId: 8, TaskID: "bounded-mark", FinishTime: time.Now().Unix()}
+	artifact := types.TaskArtifact{Key: "output", Type: "image", MimeType: "image/png"}
+	// A safe, fixed image bound matches the proxy even with a larger storage allowance.
+	large := make([]byte, (32<<20)+1)
+	copy(large, pngBody.Bytes())
+	ref, err := store.Persist(t.Context(), task, artifact, bytes.NewReader(large))
+	require.NoError(t, err)
+	assert.Equal(t, large, fake.objects[ref.ObjectKey])
+	fake.objects = make(map[string][]byte)
+	for _, input := range []io.Reader{
+		io.MultiReader(bytes.NewReader(pngBody.Bytes()), artifactBrokenReader{}),
+		bytes.NewReader(append(bytes.Clone(pngBody.Bytes()), []byte("<html>rejected before adding XMP</html>")...)),
+	} {
+		_, err := store.Persist(t.Context(), task, artifact, input)
+		require.Error(t, err)
+		assert.Empty(t, fake.objects)
+	}
+	artifact.Type, artifact.MimeType = "video", "video/mp4"
+	_, err = store.Persist(t.Context(), task, artifact, bytes.NewReader(pngBody.Bytes()))
+	require.ErrorContains(t, err, "MIME")
+	// A source failure after valid MP4 headers must never publish a partial object.
+	header := binary.BigEndian.AppendUint32(nil, 24)
+	header = append(header, "ftypisom\x00\x00\x00\x00isommp42"...)
+	header = binary.BigEndian.AppendUint32(header, 1<<20)
+	header = append(header, "mdat"...)
+	header = append(header, make([]byte, 1024)...)
+	_, err = store.Persist(t.Context(), task, artifact, io.MultiReader(bytes.NewReader(header), artifactBrokenReader{}))
+	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+	assert.Empty(t, fake.objects)
 }

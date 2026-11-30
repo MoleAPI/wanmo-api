@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -21,6 +22,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/aimark"
 	"github.com/QuantumNous/new-api/setting/system_setting"
 	"github.com/QuantumNous/new-api/types"
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -220,19 +222,16 @@ func (s *s3ArtifactStore) persist(ctx context.Context, task *model.Task, artifac
 	defer os.Remove(f.Name())
 	defer f.Close()
 	digest := sha256.New()
-	n, err := io.Copy(io.MultiWriter(f, digest), io.LimitReader(content, int64(limit)+1))
-	if err != nil {
+	source := &io.LimitedReader{R: content, N: int64(limit) + 1}
+	buffered := bufio.NewReader(source)
+	// Validate the original bytes before metadata insertion can shift the sample.
+	sample, err := buffered.Peek(512)
+	if err != nil && err != io.EOF {
 		return nil, err
 	}
-	if n == 0 || n > int64(limit) {
+	if len(sample) == 0 || source.N == 0 {
 		return nil, errors.New("artifact size rejected")
 	}
-	if _, err = f.Seek(0, 0); err != nil {
-		return nil, err
-	}
-	sample := make([]byte, 512)
-	count, _ := f.Read(sample)
-	sample = sample[:count]
 	detected := http.DetectContentType(sample)
 	mt, _, err := mime.ParseMediaType(artifact.MimeType)
 	if err != nil || mt == "" || mt == "application/octet-stream" {
@@ -241,6 +240,40 @@ func (s *s3ArtifactStore) persist(ctx context.Context, task *model.Task, artifac
 	lower := strings.ToLower(strings.TrimSpace(string(sample)))
 	if ((strings.HasPrefix(detected, "image/") || strings.HasPrefix(detected, "audio/") || strings.HasPrefix(detected, "video/")) && !strings.HasPrefix(detected, artifact.Type+"/")) || !strings.HasPrefix(mt, artifact.Type+"/") || strings.Contains(mt, "svg") || strings.Contains(lower, "<svg") || strings.Contains(lower, "<html") || strings.Contains(lower, "<!doctype") || strings.HasPrefix(detected, "text/") {
 		return nil, errors.New("artifact MIME rejected")
+	}
+	streamMP4 := aimark.IsMP4(sample)
+	body := io.Reader(buffered)
+	if aimark.IsImage(sample) {
+		// Match the proxy's 32 MiB marking bound, even when storage allows larger images.
+		const imageMarkMaxBytes = 32 << 20
+		data, readErr := io.ReadAll(io.LimitReader(buffered, imageMarkMaxBytes+1))
+		if readErr != nil {
+			return nil, readErr
+		}
+		if len(data) <= imageMarkMaxBytes {
+			data, _ = aimark.Mark(data)
+		}
+		body = io.MultiReader(bytes.NewReader(data), buffered)
+	}
+	output := io.MultiWriter(f, digest)
+	if streamMP4 {
+		marked := &aimark.MP4Writer{W: output}
+		_, err = io.Copy(marked, body)
+		if err == nil {
+			err = marked.Close()
+		}
+	} else {
+		_, err = io.Copy(output, body)
+	}
+	if err != nil {
+		return nil, err
+	}
+	n, err := f.Seek(0, io.SeekCurrent)
+	if err != nil {
+		return nil, err
+	}
+	if n == 0 || n > int64(limit) || source.N == 0 {
+		return nil, errors.New("artifact size rejected")
 	}
 	if _, err = f.Seek(0, 0); err != nil {
 		return nil, err

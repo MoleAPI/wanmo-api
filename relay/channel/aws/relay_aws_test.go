@@ -227,14 +227,14 @@ func TestDoAwsClientRequest_ForwardsThinkingBlockBindingAndBetaList(t *testing.T
 func TestBuildAwsRequestBodyPassThroughDropsRepeatedModelAndStream(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
-	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{"model":"a","stream":true,"max_tokens":8,"stream":false,"model":"b"}`))
-	info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{}}
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{"model":"a","stream":true,"max_tokens":8,"temperature":0,"top_p":1,"stream":false,"model":"b","thinking":{"type":"adaptive"},"extension":42}`))
+	info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "us.anthropic.claude-sonnet-4-6"}}
 	info.ChannelSetting.PassThroughBodyEnabled = true
 
 	body, err := buildAwsRequestBody(c, info, nil)
 
 	require.NoError(t, err)
-	assert.Equal(t, `{"max_tokens":8}`, string(body))
+	assert.Equal(t, `{"max_tokens":8,"thinking":{"type":"adaptive"},"extension":42}`, string(body))
 }
 
 func TestDoAwsClientRequest_PreservesSafeguards(t *testing.T) {

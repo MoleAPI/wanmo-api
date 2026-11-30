@@ -362,6 +362,7 @@ func migrateDB() error {
 		&User{},
 		&UserSession{},
 		&AuthFlow{},
+		&GentleMailDelivery{},
 		&ExternalIdentityClaim{},
 		&PasskeyCredential{},
 		&Option{},
@@ -371,6 +372,7 @@ func migrateDB() error {
 		&Log{},
 		&Midjourney{},
 		&TopUp{},
+		&TopUpInvoice{},
 		&QuotaData{},
 		&Task{},
 		&TaskPlugin{},
@@ -403,6 +405,7 @@ func migrateDB() error {
 		&AuthzRole{},
 		&PushSubscription{},
 		&UserAccessToken{},
+		&UserAttribution{},
 		&FreeConsent{},
 		&OwnPurposeObjection{},
 		&ProviderAlias{},
@@ -432,6 +435,7 @@ func migrateDB() error {
 		}
 	}
 	ensureColumn("subscription_plans", &SubscriptionPlan{}, "nowpayments_plan_id", "varchar(128) DEFAULT ''")
+	ensureColumn("subscription_plans", &SubscriptionPlan{}, "tier_key", "varchar(32) DEFAULT ''")
 	ensureColumn("users", &User{}, "topup_bonus_percent", "decimal(5,2) NULL")
 	ensureColumn("top_ups", &TopUp{}, "paid_amount", "decimal NOT NULL DEFAULT 0")
 	ensureColumn("top_ups", &TopUp{}, "reversed_quota", "bigint NOT NULL DEFAULT 0")
@@ -563,6 +567,7 @@ func migrateDBFast() error {
 		{&User{}, "User"},
 		{&UserSession{}, "UserSession"},
 		{&AuthFlow{}, "AuthFlow"},
+		{&GentleMailDelivery{}, "GentleMailDelivery"},
 		{&ExternalIdentityClaim{}, "ExternalIdentityClaim"},
 		{&PasskeyCredential{}, "PasskeyCredential"},
 		{&Option{}, "Option"},
@@ -571,6 +576,7 @@ func migrateDBFast() error {
 		{&Log{}, "Log"},
 		{&Midjourney{}, "Midjourney"},
 		{&TopUp{}, "TopUp"},
+		{&TopUpInvoice{}, "TopUpInvoice"},
 		{&QuotaData{}, "QuotaData"},
 		{&Task{}, "Task"},
 		{&Model{}, "Model"},
@@ -599,6 +605,7 @@ func migrateDBFast() error {
 		{&SystemTask{}, "SystemTask"},
 		{&SystemTaskLock{}, "SystemTaskLock"},
 		{&PushSubscription{}, "PushSubscription"},
+		{&UserAttribution{}, "UserAttribution"},
 	}
 	// 动态计算migration数量，确保errChan缓冲区足够大
 	errChan := make(chan error, len(migrations))

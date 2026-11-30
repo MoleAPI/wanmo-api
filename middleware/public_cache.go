@@ -64,3 +64,16 @@ func PublicCache(seconds int) gin.HandlerFunc {
 		c.Next()
 	}
 }
+
+func PublicPricingCache(seconds int) gin.HandlerFunc {
+	cacheAnonymous := PublicCache(seconds)
+	return func(c *gin.Context) {
+		c.Writer.Header().Add("Vary", "Authorization")
+		if c.GetHeader("Authorization") != "" {
+			c.Header("Cache-Control", "private, no-store")
+			c.Next()
+			return
+		}
+		cacheAnonymous(c)
+	}
+}

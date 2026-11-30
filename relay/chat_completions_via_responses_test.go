@@ -2,6 +2,7 @@ package relay
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
 	"math"
 	"net/http"
@@ -16,6 +17,7 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/relayconvert"
 	relaytypes "github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/service"
 	hosttypes "github.com/QuantumNous/new-api/types"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
@@ -274,6 +276,69 @@ func TestApplySystemPromptIfNeededSkipsToolLoadingMessages(t *testing.T) {
 			}
 			_, overrideSet := common.GetContextKey(c, constant.ContextKeySystemPromptOverride)
 			assert.Equal(t, tt.wantOverride, overrideSet)
+		})
+	}
+}
+
+func TestChatCompatibilityRetriesKnownRejections(t *testing.T) {
+	service.InitHttpClient()
+	for _, tt := range []struct {
+		name, rejection, input, path string
+	}{
+		{"disabled spelling", `Invalid option: expected one of "off"|"low"|"medium"|"high"|"xhigh"|"max"`,
+			`{"model":"gpt-5","reasoning_effort":"none","temperature":0.5,"messages":[{"role":"assistant","reasoning_text":"keep this","reasoning_details":[{"type":"thinking","signature":"signed"}],"tool_calls":[{"id":"c1","type":"function","function":{"name":"lookup","arguments":"{}"}}]}]}`,
+			"/v1/chat/completions"},
+		{"function tools", "Function tools with reasoning_effort are not supported for gpt-5 in /v1/chat/completions. Please use /v1/responses",
+			`{"model":"gpt-5","reasoning_effort":"high","messages":[{"role":"user","content":"check"}],"tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}]}`,
+			"/v1/responses"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			captured := make(chan map[string]common.RawMessage, 1)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, tt.path, r.URL.Path)
+				var fields map[string]common.RawMessage
+				assert.NoError(t, common.DecodeJson(r.Body, &fields))
+				captured <- fields
+				w.Header().Set("Content-Type", "application/json")
+				if r.URL.Path == "/v1/responses" {
+					_, _ = io.WriteString(w, `{"id":"resp_test","object":"response","status":"completed","model":"gpt-5","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}],"usage":{"input_tokens":2,"output_tokens":1,"total_tokens":3}}`)
+					return
+				}
+				_, _ = io.WriteString(w, `{"id":"chatcmpl_test","object":"chat.completion","model":"gpt-5","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":2,"completion_tokens":1,"total_tokens":3}}`)
+			}))
+			defer server.Close()
+
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+			info := &relaycommon.RelayInfo{
+				OriginModelName: "gpt-5", RelayFormat: relaytypes.RelayFormatOpenAI,
+				RelayMode: relayconstant.RelayModeChatCompletions, RequestURLPath: "/v1/chat/completions",
+				ChannelMeta: &relaycommon.ChannelMeta{ChannelBaseUrl: server.URL, UpstreamModelName: "gpt-5", ChannelType: constant.ChannelTypeOpenAI},
+			}
+			adaptor := &openaichannel.Adaptor{}
+			adaptor.Init(info)
+			body, closer, err := relaycommon.NewOutboundJSONBody([]byte(tt.input))
+			require.NoError(t, err)
+			defer closer.Close()
+			_, err = io.Copy(io.Discard, body)
+			require.NoError(t, err)
+			rejection := relaytypes.NewErrorWithStatusCode(errors.New(tt.rejection), relaytypes.ErrorCodeBadResponse, http.StatusBadRequest)
+			usage, apiErr, retried := retryChatCompatibility(c, info, adaptor, body, rejection)
+			require.True(t, retried)
+			require.Nil(t, apiErr)
+			require.IsType(t, &dto.Usage{}, usage)
+			assert.Equal(t, 3, usage.(*dto.Usage).TotalTokens)
+			fields := <-captured
+			if tt.path == "/v1/responses" {
+				assert.Contains(t, string(fields["tools"]), "lookup")
+				assert.JSONEq(t, `{"effort":"high","summary":"detailed"}`, string(fields["reasoning"]))
+			} else {
+				assert.Equal(t, `"off"`, string(fields["reasoning_effort"]))
+				assert.NotContains(t, fields, "temperature")
+				assert.Contains(t, string(fields["messages"]), "keep this")
+				assert.Contains(t, string(fields["messages"]), "signed")
+				assert.Contains(t, string(fields["messages"]), "lookup")
+			}
 		})
 	}
 }

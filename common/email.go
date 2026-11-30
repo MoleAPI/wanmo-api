@@ -80,15 +80,20 @@ func SendEmail(subject string, receiver string, content string) error {
 	provider := OptionMap["EmailProvider"]
 	resendKey := OptionMap["ResendApiKey"]
 	resendFrom := OptionMap["ResendFrom"]
+	gentleMailKey := OptionMap["GentleMailApiKey"]
+	gentleMailFrom := OptionMap["GentleMailFrom"]
+	gentleMailBaseURL := OptionMap["GentleMailBaseURL"]
 	OptionMapRWMutex.RUnlock()
 	// One selector controls delivery. Never fall back to a second provider:
 	// a failed response does not prove that the first provider did not send.
 	switch provider {
 	case "resend":
 		return sendResendEmail(resendKey, resendFrom, subject, receiver, content)
+	case "gentlemail":
+		return sendGentleMailEmail(gentleMailKey, gentleMailFrom, gentleMailBaseURL, subject, receiver, content)
 	case "", "smtp": // Preserve existing installations without a selector.
 	default:
-		return NewMessage("Email sending method must be SMTP or Resend")
+		return NewMessage("Email sending method must be SMTP, Resend, or GentleMail")
 	}
 	return SendEmailWithBcc(subject, receiver, "", content)
 }

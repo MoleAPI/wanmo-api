@@ -127,8 +127,9 @@ func TestGapsChainedRequests(t *testing.T) {
 
 		outcome := harness.post(t, "/v1/chat/completions", relayTestBody)
 
-		assert.GreaterOrEqual(t, outcome.status, http.StatusBadRequest, outcome.body)
-		assert.Contains(t, outcome.body, fmt.Sprintf("chained more than %d requests", providerplugin.MaxFollowUps))
+		assert.Equal(t, http.StatusServiceUnavailable, outcome.status, outcome.body)
+		assert.Equal(t, "upstream_unavailable", gjson.Get(outcome.body, "error.code").String())
+		assert.NotContains(t, outcome.body, fmt.Sprintf("chained more than %d requests", providerplugin.MaxFollowUps))
 		assert.Len(t, harness.upstream.captured(), 1+providerplugin.MaxFollowUps)
 		assert.Zero(t, outcome.quota)
 		assert.Zero(t, consumeLogCount(t))
@@ -433,10 +434,10 @@ func TestGapsKeyExchange(t *testing.T) {
 	}{
 		"a token serves many requests":        {posts: 2, status: http.StatusOK, exchanges: 1, sends: 2},
 		"a rejected token is exchanged again": {rejected: func(bearer string) bool { return bearer == "Bearer tok-1" }, posts: 1, status: http.StatusOK, exchanges: 2, sends: 2},
-		"a second rejection is an error":      {rejected: func(string) bool { return true }, posts: 1, status: http.StatusUnauthorized, exchanges: 2, sends: 2, disabled: true},
+		"a second rejection is an error":      {rejected: func(string) bool { return true }, posts: 1, status: http.StatusServiceUnavailable, exchanges: 2, sends: 2, disabled: true},
 		// Prod's rate gate keeps a channel after one failure unless the fault is a known credential fault.
-		"a returned error is a channel error": {tokenStatus: http.StatusForbidden, posts: 1, status: http.StatusUnauthorized, exchanges: 1},
-		"a throw keeps the channel":           {tokenStatus: http.StatusBadGateway, posts: 1, status: http.StatusInternalServerError, exchanges: 1},
+		"a returned error is a channel error": {tokenStatus: http.StatusForbidden, posts: 1, status: http.StatusServiceUnavailable, exchanges: 1},
+		"a throw keeps the channel":           {tokenStatus: http.StatusBadGateway, posts: 1, status: http.StatusServiceUnavailable, exchanges: 1},
 	} {
 		t.Run(name, func(t *testing.T) {
 			harness := newRelayHarness(t)
@@ -632,7 +633,8 @@ export function convertStreamEvent(ctx, input) {
 		outcome := newVendor(t, eventStreamFrame("exception", "throttlingException", `{"message":"slow down"}`))
 
 		assert.Equal(t, http.StatusTooManyRequests, outcome.status, outcome.body)
-		assert.Contains(t, outcome.body, "slow down")
+		assert.Equal(t, "rate_limit_exceeded", gjson.Get(outcome.body, "error.code").String())
+		assert.NotContains(t, outcome.body, "slow down")
 		assert.Zero(t, outcome.quota)
 	})
 

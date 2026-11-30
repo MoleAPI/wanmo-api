@@ -97,6 +97,7 @@ func TestFixedPriceBillingDatabaseMatrix(t *testing.T) {
 func runFixedPriceAccountingCases(t *testing.T, db, logDB *gorm.DB) {
 	t.Helper()
 	const mixed = `len <= 32000 ? tier("short", fixed(0.01)) : tier("long", p * 2)`
+	const realtimeExpression = `tier("audio", p * 2 + c * 2 + cr * 2 + ai * 8 + ao * 8)`
 	const flat = `tier("request", fixed(0.01))`
 	const startingQuota = 2_000_000
 	const imageExpression = `tier("standard", p * 5 + cr * 1.25 + img * 8 + img_cr * 2 + c * 30)`
@@ -110,6 +111,8 @@ func runFixedPriceAccountingCases(t *testing.T, db, logDB *gorm.DB) {
 		usage                                     *dto.Usage
 		audio, stream, refund, insufficient, tool bool
 		realtime, reserveInsufficient             bool
+		realtimeReservation, realtimeQuota        int
+		realtimeOverflow                          bool
 		wallet, outboundImages, retryReservation  int
 		groupRatio                                float64
 		want                                      int
@@ -131,7 +134,23 @@ func runFixedPriceAccountingCases(t *testing.T, db, logDB *gorm.DB) {
 		{name: "insufficient wallet never reserves tokens", expression: flat, insufficient: true},
 		{name: "image cache stream settles usage and refunds unused reservation", expression: imageExpression, estimate: 10000, usage: imageUsage, stream: true, want: 4113, unit: billingexpr.BillingUnitToken},
 		{name: "audio settlement records image cache billing inputs", expression: imageExpression, estimate: 10000, usage: imageUsage, audio: true, want: 4113, unit: billingexpr.BillingUnitToken},
-		{name: "realtime records actual expression inputs", expression: imageExpression, estimate: 10000, usage: imageUsage, realtime: true, want: 4000, unit: billingexpr.BillingUnitToken},
+		{name: "realtime records actual expression inputs", expression: imageExpression, estimate: 10000, usage: imageUsage, realtime: true, want: 4113, unit: billingexpr.BillingUnitToken},
+		{name: "Realtime grows reservation and settles remainder", expression: realtimeExpression, estimate: 80,
+			realtime: true, realtimeReservation: 100, realtimeQuota: 400,
+			usage: &dto.Usage{PromptTokens: 200, CompletionTokens: 80, TotalTokens: 280,
+				PromptTokensDetails:    dto.InputTokenDetails{AudioTokens: 100, CachedTokens: 20, CachedTokensDetails: &dto.CachedTokenDetails{AudioTokens: common.GetPointer(20)}},
+				CompletionTokenDetails: dto.OutputTokenDetails{AudioTokens: 40}},
+			want: 640, unit: billingexpr.BillingUnitToken},
+		{name: "Realtime refunds unused reservation", expression: realtimeExpression, estimate: 700,
+			realtime: true, realtimeReservation: 100, realtimeQuota: 400,
+			usage: &dto.Usage{PromptTokens: 100, TotalTokens: 100}, want: 100, unit: billingexpr.BillingUnitToken},
+		{name: "Realtime zero usage refunds reservation", expression: realtimeExpression, estimate: 700,
+			realtime: true, usage: &dto.Usage{}, unit: billingexpr.BillingUnitToken},
+		{name: "Realtime rejects reservation above wallet balance", expression: realtimeExpression, estimate: 80,
+			realtime: true, realtimeReservation: 100, wallet: 200, reserveInsufficient: true, refund: true},
+		{name: "Realtime rejects saturated reservation", expression: `tier("audio", p * 1000000)`,
+			realtime: true, realtimeReservation: common.MaxQuota, reserveInsufficient: true, realtimeOverflow: true, refund: true},
+
 		{name: "image cache insufficient wallet never reserves tokens", expression: imageExpression, estimate: 10000, insufficient: true},
 		{name: "image quantity refunds missing images", expression: `tier("image", fixed(0.04)) * image_count`, requestedImages: 3, actualImages: 2, want: 40000, unit: billingexpr.BillingUnitRequest},
 		{name: "image quantity keeps request when actual missing", expression: `tier("image", fixed(0.04)) * image_count`, requestedImages: 3, want: 60000, unit: billingexpr.BillingUnitRequest},
@@ -178,6 +197,10 @@ func runFixedPriceAccountingCases(t *testing.T, db, logDB *gorm.DB) {
 			snapshot := &billingexpr.BillingSnapshot{BillingMode: "tiered_expr", ExprString: tc.expression, ExprHash: billingexpr.ExprHashString(tc.expression), QuotaPerUnit: common.QuotaPerUnit, GroupRatio: group, EstimatedTier: trace.MatchedTier, EstimatedBillingUnit: trace.BillingUnit, EstimatedFixedPrice: trace.FixedPrice, EstimatedQuotaAfterGroup: reservation}
 			snapshot.EstimatedImageCount = trace.ImageCount
 			info := &relaycommon.RelayInfo{UserId: user.Id, TokenId: token.Id, TokenKey: token.Key, ChannelMeta: &relaycommon.ChannelMeta{ChannelId: channel.Id}, OriginModelName: "fixed-test", UsingGroup: "default", UserGroup: "default", UserSetting: hosttypes.UserSetting{BillingPreference: "wallet_only"}, ForcePreConsume: true, StartTime: time.Now(), IsStream: tc.stream, RelayFormat: types.RelayFormatOpenAI, PriceData: hosttypes.PriceData{GroupRatioInfo: hosttypes.GroupRatioInfo{GroupRatio: group}}, TieredBillingSnapshot: snapshot, BillingRequestInput: request}
+			if tc.realtime {
+				info.RelayFormat = types.RelayFormatOpenAIRealtime
+				info.ForcePreConsume = false
+			}
 			info.SetEstimatePromptTokens(tc.estimate)
 			ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
 			ctx.Request = httptest.NewRequest("POST", "/v1/chat/completions", nil)
@@ -216,7 +239,40 @@ func runFixedPriceAccountingCases(t *testing.T, db, logDB *gorm.DB) {
 						assert.Equal(t, tc.retryReservation, info.Billing.GetPreConsumedQuota())
 					}
 				}
-				if tc.refund {
+				if tc.realtime {
+					require.Error(t, info.Billing.Settle(-1))
+					require.Error(t, info.Billing.Settle(common.MaxQuota+1))
+					require.Error(t, info.Billing.ReserveBeforeSubmit(common.MaxQuota+1))
+				}
+				if tc.realtimeReservation > 0 {
+					usage := &dto.RealtimeUsage{InputTokens: tc.realtimeReservation,
+						InputTokenDetails: dto.InputTokenDetails{AudioTokens: tc.realtimeReservation}}
+					running, reserveErr := PreWssConsumeQuota(ctx, info, usage)
+					heldQuota := reservation
+					if tc.reserveInsufficient {
+						var apiErr *types.NewAPIError
+						require.ErrorAs(t, reserveErr, &apiErr)
+						assert.Equal(t, types.ErrorCodeInsufficientUserQuota, apiErr.GetErrorCode())
+						if tc.realtimeOverflow {
+							require.NotNil(t, info.QuotaClamp)
+							assert.Equal(t, common.QuotaClampOverflow, info.QuotaClamp.Kind)
+						}
+					} else {
+						require.NoError(t, reserveErr)
+						assert.Equal(t, tc.realtimeQuota, running)
+						heldQuota = max(reservation, running)
+						_, err := PreWssConsumeQuota(ctx, info, usage)
+						require.NoError(t, err, "reserving the same usage twice must hold only the running cost")
+					}
+					assert.Equal(t, heldQuota, info.Billing.GetPreConsumedQuota())
+					held, err := model.GetUserQuota(user.Id, true)
+					require.NoError(t, err)
+					assert.Equal(t, quota-heldQuota, held)
+					var reservedToken model.Token
+					require.NoError(t, db.First(&reservedToken, token.Id).Error)
+					assert.Equal(t, startingQuota-heldQuota, reservedToken.RemainQuota)
+				}
+				if tc.refund && !tc.realtimeOverflow {
 					refunded := make(chan struct{}, 1)
 					const callback = "fixed_billing_refund_observed"
 					require.NoError(t, db.Callback().Update().After("gorm:commit_or_rollback_transaction").Register(callback, func(tx *gorm.DB) {
@@ -232,10 +288,13 @@ func runFixedPriceAccountingCases(t *testing.T, db, logDB *gorm.DB) {
 					info.Billing.Refund(ctx)
 					select {
 					case <-refunded:
+						if tc.realtime {
+							require.Error(t, info.Billing.Settle(0), "settling after a refund cannot refund the reservation again")
+						}
 					case <-time.After(5 * time.Second):
 						t.Fatal("refund did not finish")
 					}
-				} else {
+				} else if !tc.realtimeOverflow {
 					info.UpdateImageCount(int64(tc.actualImages))
 					if tc.tool {
 						info.ResponsesUsageInfo = &relaycommon.ResponsesUsageInfo{BuiltInTools: map[string]*relaycommon.BuildInToolInfo{"fixed_billing_tool": {CallCount: 1}}}
@@ -243,6 +302,7 @@ func runFixedPriceAccountingCases(t *testing.T, db, logDB *gorm.DB) {
 					if tc.realtime {
 						PostWssConsumeQuota(ctx, info, info.OriginModelName, &dto.RealtimeUsage{
 							InputTokens: tc.usage.PromptTokens, OutputTokens: tc.usage.CompletionTokens, TotalTokens: tc.usage.TotalTokens,
+							InputTokenDetails: tc.usage.PromptTokensDetails, OutputTokenDetails: tc.usage.CompletionTokenDetails,
 						}, nil)
 					} else if tc.audio {
 						PostAudioConsumeQuota(ctx, info, tc.usage, nil)
@@ -272,20 +332,11 @@ func runFixedPriceAccountingCases(t *testing.T, db, logDB *gorm.DB) {
 					if tc.expression == imageExpression {
 						billable, ok := other["billing_tokens"].(map[string]any)
 						require.True(t, ok)
-						if tc.realtime {
-							assert.Equal(t, float64(0), other["image_cache_tokens"])
-							assert.Equal(t, float64(1000), billable["p"])
-							assert.Equal(t, float64(0), billable["cr"])
-							assert.Equal(t, float64(0), billable["img"])
-						} else {
-							if !tc.audio {
-								assert.Equal(t, float64(300), other["cache_tokens"])
-							}
-							assert.Equal(t, float64(200), other["image_cache_tokens"])
-							assert.Equal(t, float64(300), billable["p"])
-							assert.Equal(t, float64(100), billable["cr"])
-							assert.Equal(t, float64(400), billable["img"])
-						}
+						assert.Equal(t, float64(200), other["image_cache_tokens"])
+						assert.Equal(t, float64(300), billable["p"])
+						assert.Equal(t, float64(100), billable["cr"])
+						assert.Equal(t, float64(400), billable["img"])
+						assert.Equal(t, float64(200), billable["img_cr"])
 					} else {
 						assert.NotContains(t, other, "billing_tokens")
 						assert.NotContains(t, other, "image_cache_tokens")
@@ -304,7 +355,11 @@ func runFixedPriceAccountingCases(t *testing.T, db, logDB *gorm.DB) {
 			assert.Equal(t, tc.want, user.UsedQuota)
 			assert.Equal(t, tc.want, token.UsedQuota)
 			if !tc.refund && !tc.insufficient {
-				assert.Equal(t, 1, user.RequestCount)
+				requests := 1
+				if tc.realtime && tc.usage.TotalTokens == 0 && tc.unit == billingexpr.BillingUnitToken {
+					requests = 0
+				}
+				assert.Equal(t, requests, user.RequestCount)
 			}
 		})
 	}

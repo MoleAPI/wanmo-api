@@ -20,6 +20,7 @@ type TopUpInfoData struct {
 	EnableOnlineTopup       bool `json:"enable_online_topup"`
 	EnableStripeTopup       bool `json:"enable_stripe_topup"`
 	EnableCreemTopup        bool `json:"enable_creem_topup"`
+	EnableLanTuTopup        bool `json:"enable_lantu_topup"`
 	EnableWaffoTopup        bool `json:"enable_waffo_topup"`
 	EnableWaffoPancakeTopup bool `json:"enable_waffo_pancake_topup"`
 	EnableNowPaymentsTopup  bool `json:"enable_nowpayments_topup"`
@@ -40,6 +41,7 @@ type TopUpInfoData struct {
 	PayMethods                    []map[string]string `json:"pay_methods" validate:"required"`
 	MinTopup                      int                 `json:"min_topup"`
 	StripeMinTopup                int                 `json:"stripe_min_topup"`
+	LanTuMinTopup                 int                 `json:"lantu_min_topup"`
 	WaffoMinTopup                 int                 `json:"waffo_min_topup"`
 	WaffoPancakeMinTopup          int                 `json:"waffo_pancake_min_topup"`
 	NowPaymentsMinTopup           int                 `json:"nowpayments_min_topup"`

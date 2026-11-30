@@ -194,6 +194,7 @@ func main() {
 		return a
 	}
 	service.ReportTaskFunc = requestplugin.ReportTask
+	service.GetTaskArtifactStore() // A failed storage probe degrades without stopping the gateway.
 
 	// Register the periodic channel test, balance update, upstream model update,
 	// and async task polling (Midjourney / Suno / video) jobs as scheduled system tasks

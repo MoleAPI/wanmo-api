@@ -136,6 +136,30 @@ func ParseEffort(value string) (Effort, error) {
 	}
 }
 
+var clientEffortSeparators = strings.NewReplacer("_", "", "-", "", " ", "")
+
+// ParseClientEffort translates client aliases. Model modifiers use ParseEffort.
+func ParseClientEffort(value string) Effort {
+	switch clientEffortSeparators.Replace(strings.ToLower(strings.TrimSpace(value))) {
+	case "", "default", "auto", "adaptive":
+		return ""
+	case "off", "disabled", "disable", "false", "0", "none":
+		return EffortNone
+	case "minimal", "minimum", "min":
+		return EffortMinimal
+	case "low", "light", "lite":
+		return EffortLow
+	case "high", "full":
+		return EffortHigh
+	case "xhigh", "extrahigh", "veryhigh":
+		return EffortXHigh
+	case "max", "maximum", "ultra":
+		return EffortMax
+	default:
+		return EffortMedium
+	}
+}
+
 // reasoningDiagnostic describes a best-effort resolution between reasoning
 // controls that is not tied to a single provider's field layout. The target
 // format is filled in by the conversion pipeline.
@@ -368,14 +392,11 @@ func FromOpenAIChat(req *dto.GeneralOpenAIRequest) (Intent, []types.ConversionDi
 	var intent Intent
 	intent.Source = SourceExplicit
 	if req.ReasoningEffort != "" {
-		effort, err := ParseEffort(req.ReasoningEffort)
-		if err != nil {
-			return Intent{}, nil, err
-		}
+		effort := ParseClientEffort(req.ReasoningEffort)
 		intent.Effort = effort
 		if effort == EffortNone {
 			intent.Mode = ModeDisabled
-		} else {
+		} else if effort != "" {
 			intent.Mode = ModeEnabled
 		}
 	}
@@ -396,14 +417,13 @@ func FromOpenAIChat(req *dto.GeneralOpenAIRequest) (Intent, []types.ConversionDi
 			}
 		}
 		if raw.Effort != "" {
-			effort, err := ParseEffort(raw.Effort)
-			if err != nil {
-				return Intent{}, nil, err
+			effort := ParseClientEffort(raw.Effort)
+			if effort != "" {
+				nested.Effort = effort
 			}
-			nested.Effort = effort
 			if effort == EffortNone {
 				nested.Mode = ModeDisabled
-			} else if nested.Mode == ModeUnset {
+			} else if effort != "" && nested.Mode == ModeUnset {
 				nested.Mode = ModeEnabled
 			}
 		}
@@ -520,18 +540,18 @@ func FromOpenAIResponses(req *dto.OpenAIResponsesRequest) (Intent, []types.Conve
 	if req.Reasoning != nil {
 		intent.Source = SourceExplicit
 		if req.Reasoning.Effort != "" {
-			effort, err := ParseEffort(req.Reasoning.Effort)
-			if err != nil {
-				return Intent{}, nil, err
-			}
+			effort := ParseClientEffort(req.Reasoning.Effort)
 			intent.Effort = effort
-			intent.Mode = ModeEnabled
+			if effort != "" {
+				intent.Mode = ModeEnabled
+			}
 			if effort == EffortNone {
 				intent.Mode = ModeDisabled
 			}
 		}
 		if req.Reasoning.Summary != "" {
-			include := true
+			summary := strings.ToLower(strings.TrimSpace(req.Reasoning.Summary))
+			include := summary != "none" && summary != "off" && summary != "disabled"
 			intent.IncludeThoughts = &include
 		}
 	}

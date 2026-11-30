@@ -10,6 +10,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/pkg/channelprobe"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 
@@ -328,11 +329,17 @@ func UpdateScheduledChannelLocked(ctx context.Context, channelID int, update fun
 				if group2model2channels == nil {
 					group2model2channels = make(map[string]map[string][]int)
 				}
+				// A paused or disabled model stays out of routing, as its
+				// ability row says (syncChannelAbilityStatus).
+				probeState := channelprobe.StateFromOtherInfo(cached.OtherInfo)
 				for group := range strings.SplitSeq(cached.Group, ",") {
 					if group2model2channels[group] == nil {
 						group2model2channels[group] = make(map[string][]int)
 					}
 					for _, model := range cached.GetModels() {
+						if probeState.IsBlocked(model) {
+							continue
+						}
 						ids := group2model2channels[group][model]
 						if slices.Contains(ids, channelID) {
 							continue
@@ -393,7 +400,7 @@ func SetScheduledChannelKeyStatus(channel *Channel, keyIndex, status int, reason
 		return false
 	}
 	if channel.ChannelInfo.IsMultiKey {
-		handlerMultiKeyUpdate(channel, keys[keyIndex], status, reason)
+		handlerMultiKeyUpdate(channel, keys[keyIndex], status, reason, "")
 		if status == common.ChannelStatusEnabled {
 			delete(channel.ChannelInfo.MultiKeyDisabledReason, keyIndex)
 			delete(channel.ChannelInfo.MultiKeyDisabledTime, keyIndex)

@@ -158,6 +158,10 @@ func PurgeSubscriptionPlanCache() error {
 type SubscriptionPlan struct {
 	Id int `json:"id"`
 
+	// TierKey is a stable storefront identifier. Empty keeps legacy plans
+	// compatible with clients that still infer an order from the list.
+	TierKey string `json:"tier_key" gorm:"type:varchar(32);default:''"`
+
 	Title    string `json:"title" gorm:"type:varchar(128);not null"`
 	Subtitle string `json:"subtitle" gorm:"type:varchar(255);default:''"`
 
@@ -230,10 +234,12 @@ func (p *SubscriptionPlan) NormalizeDefaults() {
 
 // Subscription order (payment -> webhook -> create UserSubscription)
 type SubscriptionOrder struct {
-	Id     int     `json:"id"`
-	UserId int     `json:"user_id" gorm:"index"`
-	PlanId int     `json:"plan_id" gorm:"index"`
-	Money  float64 `json:"money"`
+	Id           int     `json:"id"`
+	UserId       int     `json:"user_id" gorm:"index"`
+	PlanId       int     `json:"plan_id" gorm:"index"`
+	Money        float64 `json:"money"`
+	ChargedMoney float64 `json:"charged_money" gorm:"default:0"`
+	PaymentCheckout
 
 	TradeNo         string `json:"trade_no" gorm:"unique;type:varchar(255);index"`
 	PaymentMethod   string `json:"payment_method" gorm:"type:varchar(50)"`
@@ -261,23 +267,23 @@ func (o *SubscriptionOrder) Update() error {
 }
 
 func GetSubscriptionOrderByTradeNo(tradeNo string) *SubscriptionOrder {
+	order, _ := FindSubscriptionOrderByTradeNo(tradeNo)
+	return order
+}
+
+func FindSubscriptionOrderByTradeNo(tradeNo string) (*SubscriptionOrder, error) {
 	if tradeNo == "" {
-		return nil
+		return nil, gorm.ErrRecordNotFound
 	}
 	var order SubscriptionOrder
 	if err := DB.Where("trade_no = ?", tradeNo).First(&order).Error; err != nil {
-		return nil
+		return nil, err
 	}
-	return &order
+	return &order, nil
 }
 
 func SetSubscriptionOrderProviderPaymentId(tradeNo string, paymentId string) error {
-	if tradeNo == "" || paymentId == "" {
-		return nil
-	}
-	return DB.Model(&SubscriptionOrder{}).
-		Where("trade_no = ? AND provider_payment_id = ?", tradeNo, "").
-		Update("provider_payment_id", paymentId).Error
+	return bindProviderPaymentID(&SubscriptionOrder{}, tradeNo, paymentId)
 }
 
 func GetPendingSubscriptionOrdersWithProviderPaymentId(provider string, newerThan int64, olderThan int64, limit int) ([]*SubscriptionOrder, error) {
@@ -745,6 +751,8 @@ func upsertSubscriptionTopUpTx(tx *gorm.DB, order *SubscriptionOrder) (int, erro
 				UserId:          order.UserId,
 				Amount:          0,
 				Money:           order.Money,
+				ChargedMoney:    order.ChargedMoney,
+				PaymentCheckout: order.PaymentCheckout,
 				TradeNo:         order.TradeNo,
 				PaymentMethod:   order.PaymentMethod,
 				PaymentProvider: order.PaymentProvider,

@@ -1470,14 +1470,12 @@ func (user *User) ValidateAndFill() (err error) {
 	err = DB.Where("username = ? OR email = ?", username, username).First(user).Error
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
+			common.VerifyLoginPassword(password, "")
 			return ErrInvalidCredentials
 		}
 		return fmt.Errorf("%w: %v", ErrDatabase, err)
 	}
-	if user.Password == "" {
-		return ErrInvalidCredentials
-	}
-	if !common.ValidatePasswordAndHash(password, user.Password) {
+	if !common.VerifyLoginPassword(password, user.Password) {
 		return ErrInvalidCredentials
 	}
 	// Only a caller who proved the password learns the account is suspended: a

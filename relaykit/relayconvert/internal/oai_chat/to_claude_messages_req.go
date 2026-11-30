@@ -26,9 +26,10 @@ func OpenAIChatRequestToClaudeMessages(c context.Context, info convmeta.Meta, te
 		}
 		inputSchema, _ := sharedclaude.FunctionParametersToInputSchema(tool.Function.Parameters)
 		claudeTools = append(claudeTools, &dto.Tool{
-			Name:        tool.Function.Name,
-			Description: tool.Function.Description,
-			InputSchema: inputSchema,
+			Name:         tool.Function.Name,
+			Description:  tool.Function.Description,
+			InputSchema:  inputSchema,
+			CacheControl: tool.CacheControl,
 		})
 	}
 
@@ -71,6 +72,7 @@ func OpenAIChatRequestToClaudeMessages(c context.Context, info convmeta.Meta, te
 		Model:         textRequest.Model,
 		StopSequences: nil,
 		Temperature:   textRequest.Temperature,
+		CacheControl:  textRequest.CacheControl,
 	}
 	if len(claudeTools) > 0 {
 		claudeRequest.Tools = claudeTools
@@ -145,11 +147,18 @@ func OpenAIChatRequestToClaudeMessages(c context.Context, info convmeta.Meta, te
 		}
 		if message.Role == "tool" {
 			fmtMessage.ToolCallId = message.ToolCallId
+			fmtMessage.CacheControl = message.CacheControl
 		}
-		if message.Role == "assistant" && message.ToolCalls != nil {
+		if message.Role == "assistant" {
 			fmtMessage.ToolCalls = message.ToolCalls
+			fmtMessage.ReasoningContent = message.ReasoningContent
+			fmtMessage.Reasoning = message.Reasoning
+			fmtMessage.ReasoningText = message.ReasoningText
+			fmtMessage.ReasoningDetails = message.ReasoningDetails
 		}
-		if lastMessage.Role == message.Role && lastMessage.Role != "tool" {
+		hasReasoning := fmtMessage.GetReasoningContent() != "" || len(fmtMessage.ReasoningDetails) > 0
+		lastHasReasoning := lastMessage.GetReasoningContent() != "" || len(lastMessage.ReasoningDetails) > 0
+		if lastMessage.Role == message.Role && lastMessage.Role != "tool" && !hasReasoning && !lastHasReasoning {
 			if lastMessage.IsStringContent() && message.IsStringContent() {
 				previousToolCalls := lastMessage.ParseToolCalls()
 				currentToolCalls := fmtMessage.ParseToolCalls()
@@ -174,7 +183,7 @@ func OpenAIChatRequestToClaudeMessages(c context.Context, info convmeta.Meta, te
 			}
 		}
 		hasPlaceholder := fmtMessage.Content == nil || (fmtMessage.IsStringContent() && fmtMessage.StringContent() == "")
-		if hasPlaceholder {
+		if hasPlaceholder && !hasReasoning {
 			fmtMessage.SetStringContent("...")
 		}
 		formatMessages = append(formatMessages, fmtMessage)
@@ -240,9 +249,10 @@ func OpenAIChatRequestToClaudeMessages(c context.Context, info convmeta.Meta, te
 					}
 				}
 				lastClaudeMessage.Content = append(lastClaudeMessage.Content.([]dto.ClaudeMediaMessage), dto.ClaudeMediaMessage{
-					Type:      "tool_result",
-					ToolUseId: message.ToolCallId,
-					Content:   message.Content,
+					Type:         "tool_result",
+					ToolUseId:    message.ToolCallId,
+					Content:      message.Content,
+					CacheControl: message.CacheControl,
 				})
 				claudeMessages[len(claudeMessages)-1] = lastClaudeMessage
 				continue
@@ -251,12 +261,13 @@ func OpenAIChatRequestToClaudeMessages(c context.Context, info convmeta.Meta, te
 			claudeMessage.Role = "user"
 			claudeMessage.Content = []dto.ClaudeMediaMessage{
 				{
-					Type:      "tool_result",
-					ToolUseId: message.ToolCallId,
-					Content:   message.Content,
+					Type:         "tool_result",
+					ToolUseId:    message.ToolCallId,
+					Content:      message.Content,
+					CacheControl: message.CacheControl,
 				},
 			}
-		} else if message.IsStringContent() && message.ToolCalls == nil {
+		} else if message.IsStringContent() && message.ToolCalls == nil && message.GetReasoningContent() == "" && len(message.ReasoningDetails) == 0 {
 			text := message.StringContent()
 			if text == "" {
 				text = "..."
@@ -264,6 +275,21 @@ func OpenAIChatRequestToClaudeMessages(c context.Context, info convmeta.Meta, te
 			claudeMessage.Content = text
 		} else {
 			claudeMediaMessages := make([]dto.ClaudeMediaMessage, 0)
+			if message.Role == "assistant" {
+				var blocks []dto.ClaudeMediaMessage
+				if err := kitutil.Unmarshal(message.ReasoningDetails, &blocks); err == nil {
+					for _, block := range blocks {
+						if block.Type != "thinking" && block.Type != "redacted_thinking" {
+							blocks = nil
+							break
+						}
+					}
+					claudeMediaMessages = append(claudeMediaMessages, blocks...)
+				}
+				if text := message.GetReasoningContent(); len(claudeMediaMessages) == 0 && text != "" {
+					claudeMediaMessages = append(claudeMediaMessages, dto.ClaudeMediaMessage{Type: "thinking", Thinking: &text})
+				}
+			}
 			for _, mediaMessage := range message.ParseContent() {
 				switch mediaMessage.Type {
 				case "text":
@@ -299,6 +325,7 @@ func OpenAIChatRequestToClaudeMessages(c context.Context, info convmeta.Meta, te
 						})
 						continue
 					}
+					block.CacheControl = mediaMessage.CacheControl
 					claudeMediaMessages = append(claudeMediaMessages, block)
 					continue
 				}
@@ -313,10 +340,11 @@ func OpenAIChatRequestToClaudeMessages(c context.Context, info convmeta.Meta, te
 						}
 					}
 					claudeMediaMessages = append(claudeMediaMessages, dto.ClaudeMediaMessage{
-						Type:  "tool_use",
-						Id:    toolCall.ID,
-						Name:  toolCall.Function.Name,
-						Input: inputObj,
+						Type:         "tool_use",
+						Id:           toolCall.ID,
+						Name:         toolCall.Function.Name,
+						Input:        inputObj,
+						CacheControl: toolCall.CacheControl,
 					})
 				}
 			}

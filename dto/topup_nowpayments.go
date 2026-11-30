@@ -1,5 +1,12 @@
 package dto
 
+import (
+	"math"
+	"strconv"
+
+	"github.com/QuantumNous/new-api/common"
+)
+
 type NowPaymentsPayRequest struct {
 	Amount        int64  `json:"amount"`
 	PaymentMethod string `json:"payment_method"`
@@ -24,9 +31,11 @@ type NowPaymentsInvoiceRequest struct {
 }
 
 type NowPaymentsInvoiceResponse struct {
-	Id         string `json:"id"`
-	InvoiceURL string `json:"invoice_url"`
-	OrderId    string `json:"order_id"`
+	Id            common.RawMessage `json:"id"`
+	InvoiceURL    string            `json:"invoice_url"`
+	OrderId       string            `json:"order_id"`
+	PriceAmount   common.RawMessage `json:"price_amount"`
+	PriceCurrency string            `json:"price_currency"`
 }
 
 type NowPaymentsWebhookEvent struct {
@@ -34,6 +43,7 @@ type NowPaymentsWebhookEvent struct {
 	PaymentStatus    string  `json:"payment_status"`
 	PayAddress       string  `json:"pay_address"`
 	PriceAmount      float64 `json:"price_amount"`
+	PriceAmountText  string  `json:"-"`
 	PriceCurrency    string  `json:"price_currency"`
 	PayAmount        float64 `json:"pay_amount"`
 	PayCurrency      string  `json:"pay_currency"`
@@ -44,4 +54,49 @@ type NowPaymentsWebhookEvent struct {
 	OutcomeCurrency  string  `json:"outcome_currency"`
 	InvoiceId        int64   `json:"invoice_id"`
 	SubscriptionId   int64   `json:"subscription_id"`
+}
+
+// UnmarshalJSON accepts the numeric and quoted numeric forms used by the
+// provider's webhook and payment lookup.
+func (event *NowPaymentsWebhookEvent) UnmarshalJSON(data []byte) error {
+	type fields NowPaymentsWebhookEvent
+	wire := struct {
+		*fields
+		PaymentID    common.RawMessage `json:"payment_id"`
+		InvoiceID    common.RawMessage `json:"invoice_id"`
+		PriceAmount  common.RawMessage `json:"price_amount"`
+		PayAmount    common.RawMessage `json:"pay_amount"`
+		ActuallyPaid common.RawMessage `json:"actually_paid"`
+	}{fields: (*fields)(event)}
+	if err := common.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	for _, id := range []struct {
+		raw common.RawMessage
+		out *int64
+	}{{wire.PaymentID, &event.PaymentId}, {wire.InvoiceID, &event.InvoiceId}} {
+		if len(id.raw) == 0 || string(id.raw) == "null" {
+			continue
+		}
+		value, err := strconv.ParseInt(common.JsonRawMessageToString(id.raw), 10, 64)
+		if err != nil || value < 0 {
+			return common.NewMessage("Invalid parameters")
+		}
+		*id.out = value
+	}
+	for _, amount := range []struct {
+		raw common.RawMessage
+		out *float64
+	}{{wire.PriceAmount, &event.PriceAmount}, {wire.PayAmount, &event.PayAmount}, {wire.ActuallyPaid, &event.ActuallyPaid}} {
+		if len(amount.raw) == 0 || string(amount.raw) == "null" {
+			continue
+		}
+		value, err := strconv.ParseFloat(common.JsonRawMessageToString(amount.raw), 64)
+		if err != nil || value < 0 || math.IsNaN(value) || math.IsInf(value, 0) {
+			return common.NewMessage("Invalid parameters")
+		}
+		*amount.out = value
+	}
+	event.PriceAmountText = common.JsonRawMessageToString(wire.PriceAmount)
+	return nil
 }

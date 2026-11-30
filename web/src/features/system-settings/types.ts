@@ -274,6 +274,7 @@ export type ModelSettings = {
 }
 
 export type BillingSettings = {
+  'group_tier_setting.tiers': string
   QuotaForNewUser: number
   QuotaForInviter: number
   QuotaForInvitee: number
@@ -348,6 +349,10 @@ export type BillingSettings = {
   'payment_setting.compliance_confirmed_at': number
   'payment_setting.compliance_confirmed_by': number
   'payment_setting.compliance_confirmed_ip': string
+  LantuEnabled: boolean
+  LantuMchId: string
+  LantuSecretKey: string
+  LantuMinTopUp: number
   StripeEnabled: boolean
   StripeApiSecret: string
   StripeWebhookSecret: string
@@ -376,6 +381,7 @@ export type BillingSettings = {
   ModerationMaxInputChars: number
   CreemProducts: string
   NowPaymentsEnabled: boolean
+  NowPaymentsCurrency: string
   NowPaymentsApiKey: string
   NowPaymentsIpnSecret: string
   NowPaymentsSandbox: boolean
@@ -463,10 +469,15 @@ export type OperationsSettings = {
   'monitor_setting.channel_cooldown_max_seconds': number
   'monitor_setting.provider_cooldown_seconds': number
   QuotaRemindEnabled: boolean
-  EmailProvider: 'smtp' | 'resend'
+  EmailProvider: 'smtp' | 'resend' | 'gentlemail'
   ResendApiKey: string
   ResendKeyConfigured: boolean
   ResendFrom: string
+  GentleMailApiKey: string
+  GentleMailKeyConfigured: boolean
+  GentleMailBaseURL: string
+  GentleMailFrom: string
+  GentleMailWebhookSecret: string
   SMTPServer: string
   SMTPPort: string
   SMTPAccount: string

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -16,6 +17,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/logger"
+	"github.com/QuantumNous/new-api/pkg/channelprobe"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
@@ -805,7 +807,26 @@ func WithPluginCredentialRefreshLock(ctx context.Context, channelID int, refresh
 // another refresh of the channel longer than it may.
 var ErrPluginRefreshLockTimeout = errors.New("timed out waiting for another credential refresh of the channel")
 
-func handlerMultiKeyUpdate(channel *Channel, usingKey string, status int, reason string) {
+// isAutomaticChannelStatusChange reports a status change no operator asked
+// for: a request failure, a scheduled probe, a balance check, model health or
+// another system job. Only an operator may lift a manual disable. A change
+// with no trigger counts as automatic when it names the key it used, since a
+// status set by hand names none.
+func isAutomaticChannelStatusChange(trigger, usingKey string) bool {
+	switch trigger {
+	case ChannelStatusTriggerManual, ChannelStatusTriggerByTag:
+		return false
+	case "":
+		return usingKey != ""
+	default:
+		return true
+	}
+}
+
+// handlerMultiKeyUpdate applies status to the key usingKey names, or to the
+// whole channel when it names none. It reports false when it left the channel
+// as it was: an automatic enable never brings back a key an operator disabled.
+func handlerMultiKeyUpdate(channel *Channel, usingKey string, status int, reason string, trigger string) bool {
 	keys := channel.GetKeys()
 	if len(keys) == 0 {
 		channel.Status = status
@@ -820,17 +841,21 @@ func handlerMultiKeyUpdate(channel *Channel, usingKey string, status int, reason
 		if keyIndex < 0 {
 			if usingKey != "" {
 				common.SysLog(common.LogText("failed to update multi-key status: channel_id=%d, using key not found", channel.Id))
-				return
+				return false
 			}
 			channel.Status = status
 			info := channel.GetOtherInfo()
 			info["status_reason"] = reason
 			info["status_time"] = common.GetTimestamp()
 			channel.SetOtherInfo(info)
-			return
+			return true
 		}
 		if channel.ChannelInfo.MultiKeyStatusList == nil {
 			channel.ChannelInfo.MultiKeyStatusList = make(map[int]int)
+		}
+		if status == common.ChannelStatusEnabled && isAutomaticChannelStatusChange(trigger, usingKey) &&
+			channel.ChannelInfo.MultiKeyStatusList[keyIndex] == common.ChannelStatusManuallyDisabled {
+			return false
 		}
 		if status == common.ChannelStatusEnabled {
 			delete(channel.ChannelInfo.MultiKeyStatusList, keyIndex)
@@ -855,6 +880,7 @@ func handlerMultiKeyUpdate(channel *Channel, usingKey string, status int, reason
 			channel.Status = common.ChannelStatusEnabled
 		}
 	}
+	return true
 }
 
 func hasEnabledMultiKey(keys []string, statusList map[int]int) bool {
@@ -933,6 +959,7 @@ func UpdateChannelStatus(channelId int, usingKey string, status int, reason stri
 	// periodic channel sync: the keys of busy channels change status often, and
 	// each bump reloads the whole channel cache on every node.
 	bump := usingKey == "" && status != common.ChannelStatusAutoDisabled
+	automatic := isAutomaticChannelStatusChange(meta.triggerSource, usingKey)
 	// Runs after the ability update deferred below.
 	defer func() {
 		if changed && bump {
@@ -951,8 +978,9 @@ func UpdateChannelStatus(channelId int, usingKey string, status int, reason stri
 	pollingLock.Lock()
 	defer pollingLock.Unlock()
 
+	var channelCache *Channel
 	if common.MemoryCacheEnabled {
-		channelCache, _ := CacheGetChannel(channelId)
+		channelCache, _ = CacheGetChannel(channelId)
 		if channelCache == nil {
 			return false
 		}
@@ -961,10 +989,16 @@ func UpdateChannelStatus(channelId int, usingKey string, status int, reason stri
 		if status == common.ChannelStatusAutoDisabled && channelCache.Status == common.ChannelStatusManuallyDisabled {
 			return false
 		}
+		// Nor may an automatic recovery lift it.
+		if status == common.ChannelStatusEnabled && automatic && channelCache.Status == common.ChannelStatusManuallyDisabled {
+			return false
+		}
 		if channelCache.ChannelInfo.IsMultiKey {
 			beforeStatus := channelCache.Status
 			// 如果是多Key模式，更新缓存中的状态
-			handlerMultiKeyUpdate(channelCache, usingKey, status, reason)
+			if !handlerMultiKeyUpdate(channelCache, usingKey, status, reason, meta.triggerSource) {
+				return false
+			}
 			if beforeStatus != channelCache.Status {
 				CacheUpdateChannelStatus(channelId, channelCache.Status)
 			}
@@ -991,13 +1025,19 @@ func UpdateChannelStatus(channelId int, usingKey string, status int, reason stri
 	}()
 	var alreadyInStatus, statusChanged bool
 	var fromStatus int
-	var diagChannel *Channel
+	var diagChannel, refusedEnable *Channel
 	// The status, the key statuses and the status reason are written from the
 	// stored row, keeping what another writer stores in other_info meanwhile.
 	written, err := UpdateChannelOtherInfo(channelId, func(channel *Channel) (map[string]any, error) {
-		shouldUpdateAbilities, alreadyInStatus, statusChanged = false, false, false
+		shouldUpdateAbilities, alreadyInStatus, statusChanged, refusedEnable = false, false, false, nil
 		// Check the stored row too, since this node's cache may be stale.
 		if status == common.ChannelStatusAutoDisabled && channel.Status == common.ChannelStatusManuallyDisabled {
+			return nil, nil
+		}
+		// An automatic enable decided from an earlier read, such as a probe
+		// that started before an admin disabled the channel, loses here.
+		if status == common.ChannelStatusEnabled && automatic && channel.Status == common.ChannelStatusManuallyDisabled {
+			refusedEnable = channel
 			return nil, nil
 		}
 		// The master runs a plugin's scheduled hook when a key is disabled
@@ -1018,7 +1058,12 @@ func UpdateChannelStatus(channelId int, usingKey string, status int, reason stri
 		fromStatus = channel.Status
 		if channel.ChannelInfo.IsMultiKey {
 			beforeStatus := channel.Status
-			handlerMultiKeyUpdate(channel, usingKey, status, reason)
+			if !handlerMultiKeyUpdate(channel, usingKey, status, reason, meta.triggerSource) {
+				if status == common.ChannelStatusEnabled {
+					refusedEnable = channel
+				}
+				return nil, nil
+			}
 			statusChanged = beforeStatus != channel.Status
 			shouldUpdateAbilities = statusChanged
 		} else {
@@ -1038,6 +1083,15 @@ func UpdateChannelStatus(channelId int, usingKey string, status int, reason stri
 		return updates, nil
 	})
 	shouldUpdateAbilities = shouldUpdateAbilities && written
+	// The stale cache already took the refused enable; put back what is stored.
+	if refusedEnable != nil && channelCache != nil {
+		if channelCache.ChannelInfo.IsMultiKey {
+			channelCache.ChannelInfo.MultiKeyStatusList = refusedEnable.ChannelInfo.MultiKeyStatusList
+			channelCache.ChannelInfo.MultiKeyDisabledReason = refusedEnable.ChannelInfo.MultiKeyDisabledReason
+			channelCache.ChannelInfo.MultiKeyDisabledTime = refusedEnable.ChannelInfo.MultiKeyDisabledTime
+		}
+		CacheUpdateChannelStatus(channelId, refusedEnable.Status)
+	}
 	// Already in the target status, but abilities can still disagree (a partial
 	// earlier write). Routing reads abilities, so reconcile them anyway.
 	if alreadyInStatus && err == nil {
@@ -1479,4 +1533,193 @@ func CountChannelsGroupByType() (map[int64]int64, error) {
 		counts[r.Type] = r.Count
 	}
 	return counts, nil
+}
+
+// ProbeStateSource says who changes a channel's probe state.
+type ProbeStateSource int
+
+const (
+	// ProbeStateAutomatic is the model breaker or a scheduled probe. It never
+	// changes a manually disabled model, nor anything on a manually disabled
+	// channel.
+	ProbeStateAutomatic ProbeStateSource = iota
+	// ProbeStateManual is an operator's action, the only source that may set
+	// or clear a manual disable.
+	ProbeStateManual
+)
+
+// ErrProbeStateDiscarded reports an automatic probe state change that left
+// nothing to write: every change it made touched a manually disabled model,
+// or the channel itself is manually disabled.
+var ErrProbeStateDiscarded = errors.New("automatic probe state change discarded by a manual disable")
+
+// errProbeStateRaced is an other_info write that lost to another writer.
+var errProbeStateRaced = errors.New("channel other_info changed during the probe state write")
+
+// SaveProbeState applies update to the stored probe state of a channel and
+// saves the result together with its routing effect: in one transaction the
+// channel row is locked and read, update runs on the state stored there,
+// other_info is written only while it is still the one read, and the
+// abilities follow (syncChannelAbilityStatus). The routing cache is then
+// adjusted model by model and the pricing cache invalidated.
+//
+// update may run more than once and must not wait on the network. A probe
+// writer compares the model's Rev in the state it is given with the Rev it
+// read before probing, and leaves the state alone when it moved on.
+//
+// An automatic source is held to the manual disables, checked on the locked
+// row: on a manually disabled channel nothing is written, and the changes to
+// a manually disabled model, or that set a manual disable, are dropped while
+// the rest are saved. ErrProbeStateDiscarded reports that nothing was left.
+func SaveProbeState(channelID int, source ProbeStateSource, update func(state *channelprobe.State) error) (channelprobe.State, error) {
+	if common.UsingMainDatabase(common.DatabaseTypeSQLite) {
+		lock := sqliteChannelKeyLock(channelID)
+		lock.Lock()
+		defer lock.Unlock()
+	}
+	var before, after channelprobe.State
+	var status int
+	var raw string
+	written, raced := false, false
+	for range channelOtherInfoAttempts {
+		written, raced = false, false
+		err := DB.Transaction(func(tx *gorm.DB) error {
+			var current Channel
+			if err := lockForUpdate(tx).Select("id", "status", "other_info").First(&current, channelID).Error; err != nil {
+				return err
+			}
+			status = current.Status
+			if source == ProbeStateAutomatic && current.Status == common.ChannelStatusManuallyDisabled {
+				return ErrProbeStateDiscarded
+			}
+			// Parsed twice so that update cannot reach before through shared maps.
+			before = channelprobe.StateFromOtherInfo(current.OtherInfo)
+			after = channelprobe.StateFromOtherInfo(current.OtherInfo)
+			if err := update(&after); err != nil {
+				return err
+			}
+			discarded := false
+			if source == ProbeStateAutomatic {
+				for modelName, next := range after.Models {
+					previous, existed := before.Models[modelName]
+					if next.ManualDisabled == previous.ManualDisabled && !previous.ManualDisabled {
+						continue
+					}
+					if reflect.DeepEqual(next, previous) {
+						continue
+					}
+					discarded = true
+					if existed {
+						after.Models[modelName] = previous
+					} else {
+						delete(after.Models, modelName)
+					}
+				}
+				for modelName, previous := range before.Models {
+					if _, kept := after.Models[modelName]; previous.ManualDisabled && !kept {
+						if after.Models == nil {
+							after.Models = make(map[string]channelprobe.ModelState)
+						}
+						after.Models[modelName] = previous
+						discarded = true
+					}
+				}
+			}
+			if reflect.DeepEqual(before.Models, after.Models) {
+				if discarded {
+					return ErrProbeStateDiscarded
+				}
+				return nil
+			}
+			next, err := channelprobe.StateIntoOtherInfo(current.OtherInfo, after)
+			if err != nil {
+				return err
+			}
+			query := tx.Model(&Channel{}).Where("id = ?", channelID)
+			if current.OtherInfo == "" {
+				query = query.Where("(other_info IS NULL OR other_info = ?)", "")
+			} else {
+				query = query.Where("other_info = ?", current.OtherInfo)
+			}
+			result := query.Update("other_info", next)
+			if result.Error != nil {
+				return result.Error
+			}
+			if result.RowsAffected == 0 {
+				return errProbeStateRaced
+			}
+			if err := syncChannelAbilityStatus(tx, &current, after); err != nil {
+				return err
+			}
+			raw, written = next, true
+			return nil
+		})
+		if errors.Is(err, errProbeStateRaced) {
+			raced = true
+			continue
+		}
+		if err != nil {
+			return before, err
+		}
+		break
+	}
+	if raced {
+		return before, ErrChannelOtherInfoBusy
+	}
+	if !written {
+		return after, nil
+	}
+
+	if common.MemoryCacheEnabled {
+		channelSyncLock.Lock()
+		if cached, ok := channelsIDM[channelID]; ok {
+			updated := *cached
+			updated.OtherInfo = raw
+			channelsIDM[channelID] = &updated
+		}
+		channelSyncLock.Unlock()
+	}
+	changedModels := make(map[string]bool)
+	for modelName := range before.Models {
+		changedModels[modelName] = true
+	}
+	for modelName := range after.Models {
+		changedModels[modelName] = true
+	}
+	for modelName := range changedModels {
+		blocked := after.IsBlocked(modelName)
+		if blocked == before.IsBlocked(modelName) {
+			continue
+		}
+		if blocked || status == common.ChannelStatusEnabled {
+			CacheSetChannelModelBlocked(channelID, modelName, blocked)
+		}
+	}
+	InvalidatePricingCache()
+	if source == ProbeStateManual {
+		BumpSyncTopic(SyncTopicChannels)
+	}
+	return after, nil
+}
+
+// ListChannelsByTagPrefix pages through the channels whose tag starts with
+// tagPrefix (every channel when it is empty), ordered by id, with the fields
+// a health summary needs: id, name, tag, status, models and other_info.
+func ListChannelsByTagPrefix(tagPrefix string, offset int, limit int) ([]*Channel, int64, error) {
+	base := func() *gorm.DB {
+		query := DB.Model(&Channel{})
+		if tagPrefix != "" {
+			pattern := strings.NewReplacer("!", "!!", "%", "!%", "_", "!_").Replace(tagPrefix) + "%"
+			query = query.Where("tag LIKE ? ESCAPE '!'", pattern)
+		}
+		return query
+	}
+	var total int64
+	if err := base().Count(&total).Error; err != nil {
+		return nil, 0, err
+	}
+	channels := make([]*Channel, 0, limit)
+	err := base().Select("id", "name", "tag", "status", "models", "other_info").
+		Order("id").Offset(offset).Limit(limit).Find(&channels).Error
+	return channels, total, err
 }

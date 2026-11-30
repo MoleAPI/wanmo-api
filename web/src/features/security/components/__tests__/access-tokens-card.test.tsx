@@ -215,6 +215,73 @@ async function openRevoke(user: ReturnType<typeof userEvent.setup>) {
 }
 
 describe('access tokens card', () => {
+  it('rotates only after confirmation and verifies creation and revocation separately', async () => {
+    const original = tokenItem({ id: 7 })
+    list = { items: [original], legacy: null }
+    const post = vi.mocked(api.post)
+    const verify = post.getMockImplementation()
+    post.mockImplementation(async (url, data, config) => {
+      if (url === '/api/user/access_tokens') {
+        const replacement = tokenItem({ id: 8, token_hint: 'Cd34' })
+        list = { items: [original, replacement], legacy: null }
+        return {
+          data: {
+            success: true,
+            data: { token: 'nap_test_replacement', item: replacement },
+          },
+        }
+      }
+      return verify?.(url, data, config)
+    })
+    renderCard()
+    const user = userEvent.setup()
+    await user.click(await screen.findByRole('button', { name: 'Open menu' }))
+    await user.click(
+      await screen.findByRole('menuitem', { name: 'Rotate token' })
+    )
+    const confirmation = await screen.findByRole('alertdialog', {
+      name: 'Rotate access token?',
+    })
+    expect(post).not.toHaveBeenCalled()
+    await user.click(
+      within(confirmation).getByRole('button', { name: 'Create replacement' })
+    )
+    await verifyPassword(user)
+    expect(
+      await screen.findByDisplayValue('nap_test_replacement')
+    ).toBeVisible()
+    expect(post).toHaveBeenCalledWith(
+      '/api/user/access_tokens',
+      {
+        name: original.name,
+        scopes: original.scopes,
+        expires_at: original.expires_at,
+      },
+      expect.objectContaining({
+        headers: { 'X-Security-Proof': 'one-use-proof-1' },
+        singleUseAuthorization: true,
+      })
+    )
+    expect(api.delete).not.toHaveBeenCalled()
+    await user.click(screen.getByRole('button', { name: 'Revoke old token' }))
+    const revoke = await screen.findByRole('alertdialog', { name: 'Revoke' })
+    expect(within(revoke).getByText(/Ab12/)).toBeVisible()
+    expect(
+      screen.queryByDisplayValue('nap_test_replacement')
+    ).not.toBeInTheDocument()
+    await user.click(within(revoke).getByRole('button', { name: 'Revoke' }))
+    await verifyPassword(user)
+    await waitFor(() =>
+      expect(api.delete).toHaveBeenCalledWith(
+        '/api/user/access_tokens/7',
+        expect.objectContaining({
+          headers: { 'X-Security-Proof': 'one-use-proof-2' },
+          singleUseAuthorization: true,
+        })
+      )
+    )
+  })
+
   it('lists tokens with their permissions and expiry state', async () => {
     list = {
       items: [

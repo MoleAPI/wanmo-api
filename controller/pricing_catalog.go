@@ -2,7 +2,9 @@ package controller
 
 import (
 	"fmt"
+	"maps"
 	"math"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -191,6 +193,22 @@ func catalogPricing(m model.Pricing, groupRatio map[string]float64, showOriginal
 // rather than a name or tag heuristic. The endpoint check stays as the
 // authority on chat-eligibility: a model routed to /embeddings cannot serve a
 // chat completion no matter what modality it claims.
+func inferCatalogModality(modelName string) (string, bool) {
+	name := strings.ToLower(strings.TrimSpace(modelName))
+	switch {
+	case strings.HasPrefix(name, "veo-"), strings.HasPrefix(name, "sora"), strings.HasPrefix(name, "kling"), strings.Contains(name, "wan-") && strings.Contains(name, "video"), strings.HasPrefix(name, "seedance"):
+		return "video", true
+	case strings.Contains(name, "-image"), strings.HasPrefix(name, "gpt-image"), strings.HasPrefix(name, "seedream"), strings.HasPrefix(name, "flux"), strings.HasPrefix(name, "imagen"), strings.HasPrefix(name, "nano-banana"), strings.HasPrefix(name, "dall-e"):
+		return "image", true
+	case strings.Contains(name, "-audio"), strings.Contains(name, "-transcribe"), strings.HasPrefix(name, "tts-"), strings.HasPrefix(name, "whisper"), strings.HasPrefix(name, "suno"):
+		return "audio", true
+	case strings.Contains(name, "embedding"):
+		return "embedding", true
+	default:
+		return "text", false
+	}
+}
+
 func catalogModality(m model.Pricing, md dto.ModelMetadata) (modelType string, chat bool) {
 	for _, want := range []string{"image", "video", "audio", "embedding"} {
 		for _, got := range md.OutputModalities {
@@ -206,6 +224,11 @@ func catalogModality(m model.Pricing, md dto.ModelMetadata) (modelType string, c
 	if strings.HasPrefix(md.Mode, "audio") {
 		return "audio", false
 	}
+	if len(md.OutputModalities) == 0 && md.Mode == "" {
+		if inferred, nonChat := inferCatalogModality(m.ModelName); inferred != "text" {
+			return inferred, !nonChat
+		}
+	}
 	for _, ep := range m.SupportedEndpointTypes {
 		if nonChatEndpoints[string(ep)] {
 			return "text", false
@@ -218,7 +241,8 @@ func catalogModality(m model.Pricing, md dto.ModelMetadata) (modelType string, c
 // property of their group, so the filter belongs with the fetch rather than at
 // each call site. Group ratios come back too, since prices need them.
 func visiblePricing(c fuego.ContextNoBody) ([]model.Pricing, map[string]float64) {
-	return visibleCatalogPricing(c, false)
+	pricing, groupRatio, _ := visibleCatalogPricing(c, false)
+	return pricing, groupRatio
 }
 
 // visibleCatalogPricing adds the models whose every lane is currently down.
@@ -232,12 +256,12 @@ func visiblePricing(c fuego.ContextNoBody) ([]model.Pricing, map[string]float64)
 // A model nobody can route to has no enable_groups, so the usable-group filter
 // would drop it on that alone. The group rule still decides every ONLINE model:
 // a lane the caller may not use stays hidden.
-func visibleCatalogPricing(c fuego.ContextNoBody, includeOffline bool) ([]model.Pricing, map[string]float64) {
+func visibleCatalogPricing(c fuego.ContextNoBody, includeOffline bool) ([]model.Pricing, map[string]float64, map[string]string) {
 	groupRatio := ratio_setting.GetGroupRatioCopy()
 	group := applyUserGroupRatio(c, groupRatio)
 	usableGroup := service.GetUserUsableGroups(group)
 	if !includeOffline {
-		return filterPricingByUsableGroups(model.GetPricing(), usableGroup), groupRatio
+		return filterPricingByUsableGroups(model.GetPricing(), usableGroup), groupRatio, usableGroup
 	}
 	all := model.GetPricingWithOffline()
 	online := make([]model.Pricing, 0, len(all))
@@ -249,7 +273,7 @@ func visibleCatalogPricing(c fuego.ContextNoBody, includeOffline bool) ([]model.
 		}
 		offline = append(offline, item)
 	}
-	return append(filterPricingByUsableGroups(online, usableGroup), offline...), groupRatio
+	return append(filterPricingByUsableGroups(online, usableGroup), offline...), groupRatio, usableGroup
 }
 
 // A model's vendor name, defaulted: a row with no resolvable vendor still has to
@@ -259,6 +283,18 @@ func catalogVendorName(vendorByID map[int]model.PricingVendor, vendorID int) str
 		return name
 	}
 	return "Unknown"
+}
+
+func inferCatalogVendor(modelName string) string {
+	name := strings.ToLower(strings.TrimSpace(modelName))
+	switch {
+	case strings.HasPrefix(name, "veo-"):
+		return "Google"
+	case strings.HasPrefix(name, "doubao-"), strings.HasPrefix(name, "seedream"), strings.HasPrefix(name, "seedance"):
+		return "ByteDance"
+	default:
+		return "Unknown"
+	}
 }
 
 // The URL-safe form of a vendor name, matching the slug the model pages are
@@ -419,6 +455,7 @@ type catalogCtx struct {
 	groupRatio   map[string]float64
 	showOriginal bool
 	rel          reliability
+	public       publicPricingView
 	// Groups listing each offline model, for the countries its consent names.
 	offlineGroups map[string][]string
 }
@@ -443,11 +480,15 @@ type derived struct {
 func (ctx catalogCtx) derive(m model.Pricing) derived {
 	md := parseCatalogMetadata(m.Metadata)
 	modelType, chat := catalogModality(m, md)
+	vendorName := catalogVendorName(ctx.vendorByID, m.VendorID)
+	if strings.EqualFold(vendorName, "unknown") {
+		vendorName = inferCatalogVendor(m.ModelName)
+	}
 	return derived{
 		md:         md,
 		modelType:  modelType,
 		chat:       chat,
-		vendorName: catalogVendorName(ctx.vendorByID, m.VendorID),
+		vendorName: vendorName,
 	}
 }
 
@@ -460,6 +501,7 @@ func catalogRow(
 	icon := ctx.vendorByID[m.VendorID].Icon
 	groupRatio, showOriginal, rel := ctx.groupRatio, ctx.showOriginal, ctx.rel
 	price := catalogPricing(m, groupRatio, showOriginal)
+	publicPrice, publicOffers := ctx.public.offers(m)
 	uptime, hasUptime := rel.uptime[m.ModelName]
 	success, hasSuccess := rel.success[m.ModelName]
 	latency, hasLatency := rel.latency[m.ModelName]
@@ -472,6 +514,8 @@ func catalogRow(
 		Tags:                   catalogTags(m.Tags),
 		ReleaseTs:              md.ReleaseTs,
 		IsFree:                 modelIsFree(m, groupRatio),
+		PublicPrice:            publicPrice,
+		PublicOffers:           publicOffers,
 		Online:                 m.Online,
 		Chat:                   chat,
 		InputPrice:             price.input,
@@ -574,7 +618,7 @@ const pricingCatalogTTL = 30 * time.Second
 // key wait for the one build. Keys must come from a bounded set, never from raw user input.
 func pricingCached[T any](c fuego.ContextNoBody, key string, build func() (T, error)) (T, error) {
 	group, known := pricingCallerGroup(c)
-	return memoryCached(fmt.Sprintf("pricing:%s:%t:%s", group, known, key), pricingCatalogTTL, build)
+	return memoryCached(fmt.Sprintf("pricing:%q:%t:%d:%q:%s", group, known, model.PricingCacheRevision(), model.PublicPriceUpdatedAt(), key), pricingCatalogTTL, build)
 }
 
 func GetPricingCatalog(c fuego.ContextNoBody) (dto.PricingCatalogData, error) {
@@ -595,7 +639,7 @@ func buildPricingCatalog(c fuego.ContextNoBody) (dto.PricingCatalogData, error) 
 	// only. The sitemap is the caller that does not: a page that answers 200 today
 	// belongs in it whether or not a lane happens to be up this minute.
 	includeOffline, _ := strconv.ParseBool(dto.GinCtx(c).Query("include_offline"))
-	pricing, groupRatio := visibleCatalogPricing(c, includeOffline)
+	pricing, groupRatio, usable := visibleCatalogPricing(c, includeOffline)
 
 	// The picker needs a name, a badge and a price; the browse page also filters
 	// on metadata and renders a blurb. Off by default so the chat path is not
@@ -627,6 +671,7 @@ func buildPricingCatalog(c fuego.ContextNoBody) (dto.PricingCatalogData, error) 
 	}
 
 	ctx := newCatalogCtx(groupRatio)
+	ctx.public = newPublicPricingView(groupRatio, usable)
 	var offline []string
 	for _, m := range pricing {
 		if len(m.EnableGroup) == 0 {
@@ -827,6 +872,7 @@ func GetPricingModelGroups(c fuego.ContextNoBody) (dto.PricingModelGroupsData, e
 		EnableGroups:   groups,
 		GroupRatio:     groupRatio,
 		AutoChain:      chain,
+		GroupTiers:     ratio_setting.PublicGroupTiers(slices.Collect(maps.Keys(groupRatio))),
 		GroupProviders: providers,
 		OwnPurpose:     ownPurposeSummary(model.ConsentScopeForGroups(pricing.ModelName, groups)),
 	}, nil
@@ -837,12 +883,20 @@ func GetPricingModelGroups(c fuego.ContextNoBody) (dto.PricingModelGroupsData, e
 // even when every channel is offline, so a detail page still renders for a model
 // nothing can currently route.
 func GetPricingCatalogModel(c fuego.ContextNoBody) (dto.PricingCatalogDetail, error) {
+	revision := model.PricingCacheRevision()
 	pricing, ok := model.GetPricingByModelName(dto.GinCtx(c).Query("model"))
 	if !ok {
 		return dto.PricingCatalogDetail{}, fuego.NotFoundError{Title: "model not found"}
 	}
 	// Keyed by the resolved name, so only models that exist can occupy the cache.
 	return pricingCached(c, "model:"+pricing.ModelName, func() (dto.PricingCatalogDetail, error) {
+		if revision != model.PricingCacheRevision() {
+			current, found := model.GetPricingByModelName(pricing.ModelName)
+			if !found {
+				return dto.PricingCatalogDetail{}, fuego.NotFoundError{Title: "model not found"}
+			}
+			pricing = current
+		}
 		return buildPricingCatalogModel(c, pricing), nil
 	})
 }
@@ -850,6 +904,8 @@ func GetPricingCatalogModel(c fuego.ContextNoBody) (dto.PricingCatalogDetail, er
 func buildPricingCatalogModel(c fuego.ContextNoBody, pricing model.Pricing) dto.PricingCatalogDetail {
 	groups, groupRatio, chain, providers := modelGroups(c, pricing)
 	ctx := newCatalogCtx(groupRatio)
+	callerGroup, _ := pricingCallerGroup(c)
+	ctx.public = newPublicPricingView(groupRatio, service.GetUserUsableGroups(callerGroup))
 	d := ctx.derive(pricing)
 	md, modelType := d.md, d.modelType
 	if len(groups) == 0 {
@@ -870,6 +926,7 @@ func buildPricingCatalogModel(c fuego.ContextNoBody, pricing model.Pricing) dto.
 		EnableGroups:        groups,
 		GroupRatio:          groupRatio,
 		AutoChain:           chain,
+		GroupTiers:          ratio_setting.PublicGroupTiers(slices.Collect(maps.Keys(groupRatio))),
 		GroupProviders:      providers,
 		ModelRatio:          pricing.ModelRatio,
 		CompletionRatio:     pricing.CompletionRatio,

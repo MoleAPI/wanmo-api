@@ -1,6 +1,8 @@
 package service
 
 import (
+	"strings"
+
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/model"
@@ -23,39 +25,64 @@ func BuildTaskPluginView(task *model.Task) (dto.TaskView, error) {
 		UpdatedAt:  task.UpdatedAt,
 		FinishedAt: task.FinishTime,
 	}
+	if task.Status == model.TaskStatusFailure {
+		view.FailReason = PublicTaskFailureMessage(task.FailReason)
+	}
 	if len(task.Data) > 0 {
 		if err := common.Unmarshal(task.Data, &view.Data); err != nil {
+			if task.Status == model.TaskStatusFailure {
+				view.Data = nil
+				return view, nil
+			}
 			return dto.TaskView{}, err
 		}
-		view.Data = replacePrivateTaskID(view.Data, task.PrivateData.UpstreamTaskID, task.TaskID)
+		publicFailure := ""
+		if task.Status == model.TaskStatusFailure {
+			publicFailure = view.FailReason
+			if _, ok := view.Data.(string); ok {
+				view.Data = publicFailure
+			}
+		} else if task.PrivateData.UpstreamTaskID == "" || task.PrivateData.UpstreamTaskID == task.TaskID {
+			return view, nil
+		}
+		view.Data = publicTaskPluginData(view.Data, task.PrivateData.UpstreamTaskID, task.TaskID, publicFailure)
 	}
 	return view, nil
 }
 
-// replacePrivateTaskID rewrites exact private IDs only in known task-ID fields.
-// Map keys and opaque strings, including URLs containing the ID, are preserved.
-func replacePrivateTaskID(value any, privateTaskID, publicTaskID string) any {
-	if privateTaskID == "" || privateTaskID == publicTaskID {
-		return value
-	}
+// publicTaskPluginData replaces private IDs and failure fields in a decoded snapshot.
+func publicTaskPluginData(value any, privateTaskID, publicTaskID, publicFailure string) any {
 	switch typed := value.(type) {
 	case []any:
-		replaced := make([]any, len(typed))
 		for index, item := range typed {
-			replaced[index] = replacePrivateTaskID(item, privateTaskID, publicTaskID)
+			typed[index] = publicTaskPluginData(item, privateTaskID, publicTaskID, publicFailure)
 		}
-		return replaced
 	case map[string]any:
-		replaced := make(map[string]any, len(typed))
 		for key, item := range typed {
-			if (key == "id" || key == "task_id" || key == "taskId") && item == privateTaskID {
-				replaced[key] = publicTaskID
+			if privateTaskID != "" && (key == "id" || key == "task_id" || key == "taskId") && item == privateTaskID {
+				typed[key] = publicTaskID
 				continue
 			}
-			replaced[key] = replacePrivateTaskID(item, privateTaskID, publicTaskID)
+			if publicFailure != "" && item != nil {
+				switch strings.ToLower(key) {
+				case "error":
+					if _, ok := item.(map[string]any); ok {
+						typed[key] = map[string]any{"code": "task_failed", "message": publicFailure}
+					} else {
+						typed[key] = publicFailure
+					}
+					continue
+				case "errors", "err", "message", "msg", "reason", "detail", "fail_reason", "failreason", "failure_reason",
+					"error_message", "errormessage", "error_msg", "exception", "stack":
+					typed[key] = publicFailure
+					continue
+				case "error_code", "errorcode":
+					typed[key] = "task_failed"
+					continue
+				}
+			}
+			typed[key] = publicTaskPluginData(item, privateTaskID, publicTaskID, publicFailure)
 		}
-		return replaced
-	default:
-		return value
 	}
+	return value
 }

@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -27,6 +28,22 @@ type PricingPluginVariant struct {
 	BillingMode          string                               `json:"billing_mode"`
 	BillingUsageSchema   map[string]jsplugin.UsageFieldSchema `json:"billing_usage_schema"`
 	BillingUsageExamples []jsplugin.UsageExample              `json:"billing_usage_examples,omitempty"`
+}
+
+type PublicPriceRoute struct {
+	FlatRate       bool
+	TrainingPolicy string
+}
+
+func MergePublicTrainingPolicies(a, b string) string {
+	switch {
+	case a == b:
+		return a
+	case a == "may_train" || b == "may_train":
+		return "may_train"
+	default:
+		return ""
+	}
 }
 
 type Pricing struct {
@@ -60,7 +77,10 @@ type Pricing struct {
 	// OrdinaryPricing reports that requests outside the plugin variants still
 	// pay the model-level price: chat requests to a plugin relaying the model,
 	// or requests to ordinary channels.
-	OrdinaryPricing bool `json:"ordinary_pricing,omitempty"`
+	OrdinaryPricing   bool                        `json:"ordinary_pricing,omitempty"`
+	PublicPriceRoutes map[string]PublicPriceRoute `json:"-"`
+	HasPublicBaseRate bool                        `json:"-"`
+	PublicPerImage    bool                        `json:"-"`
 }
 
 type PricingVendor struct {
@@ -92,7 +112,10 @@ var (
 var (
 	modelSupportEndpointTypes = make(map[string][]constant.EndpointType)
 	modelSupportEndpointsLock = sync.RWMutex{}
+	pricingCacheRevision      atomic.Uint64
 )
+
+func PricingCacheRevision() uint64 { return pricingCacheRevision.Load() }
 
 func GetPricing() []Pricing {
 	if time.Since(lastGetPricingTime) > time.Minute*1 || len(pricingMap) == 0 {
@@ -133,6 +156,7 @@ func InvalidatePricingCache() {
 	pricingMapWithOffline = nil
 	lastGetPricingWithOfflineTime = time.Time{}
 
+	pricingCacheRevision.Add(1)
 	notify.MarkDirty("pricing")
 }
 
@@ -392,6 +416,8 @@ func buildPricing(enableAbilities []AbilityWithChannel, hasEnabled map[string]bo
 	}
 
 	modelGroupsMap := make(map[string]*types.Set[string])
+	publicPriceRoutes := make(map[string]map[string]PublicPriceRoute)
+	channelPricingRoutes := make(map[int]PublicPriceRoute)
 	pluginGeneration := jsplugin.DefaultRegistry.Generation()
 	// Models an ordinary channel serves: neither a task plugin channel nor a
 	// legacy channel type that one of the model's plugins claims.
@@ -412,25 +438,59 @@ func buildPricing(enableAbilities []AbilityWithChannel, hasEnabled map[string]bo
 			modelGroupsMap[ability.Model] = groups
 		}
 		groups.Add(ability.Group)
-		if ability.ChannelType == constant.ChannelTypeTaskPlugin || ordinaryChannelModels[ability.Model] {
-			continue
+		taskPlugin := ability.ChannelType == constant.ChannelTypeTaskPlugin
+		if !taskPlugin {
+			taskPlugin = slices.ContainsFunc(pluginGeneration.PluginsByModel(ability.Model), func(plugin *jsplugin.LoadedPlugin) bool {
+				return slices.Contains(plugin.Meta.ChannelTypes, ability.ChannelType)
+			})
 		}
-		claimed := slices.ContainsFunc(pluginGeneration.PluginsByModel(ability.Model), func(plugin *jsplugin.LoadedPlugin) bool {
-			return slices.Contains(plugin.Meta.ChannelTypes, ability.ChannelType)
-		})
-		if !claimed {
+		if !taskPlugin {
 			ordinaryChannelModels[ability.Model] = true
 		}
+		if ability.ChannelStatus != common.ChannelStatusEnabled {
+			continue
+		}
+		route, checked := channelPricingRoutes[ability.ChannelId]
+		if !checked {
+			var settings dto.ChannelSettings
+			route.FlatRate = ability.ChannelType != constant.ChannelTypeRunware
+			if ability.ChannelSetting != nil && *ability.ChannelSetting != "" {
+				err := common.UnmarshalJsonStr(*ability.ChannelSetting, &settings)
+				route.FlatRate = route.FlatRate && err == nil && settings.UpstreamCostMarkup <= 0
+				if err == nil {
+					switch settings.DataPolicy.Practice() {
+					case dto.DataPolicyPromptsNone:
+						route.TrainingPolicy = "no_training"
+					case dto.DataPolicyPromptsTrains:
+						route.TrainingPolicy = "may_train"
+					}
+				}
+			}
+			channelPricingRoutes[ability.ChannelId] = route
+		}
+		route.FlatRate = route.FlatRate && !taskPlugin
+		if publicPriceRoutes[ability.Model] == nil {
+			publicPriceRoutes[ability.Model] = make(map[string]PublicPriceRoute)
+		}
+		if other, seen := publicPriceRoutes[ability.Model][ability.Group]; seen {
+			route.FlatRate = route.FlatRate && other.FlatRate
+			route.TrainingPolicy = MergePublicTrainingPolicies(route.TrainingPolicy, other.TrainingPolicy)
+		}
+		publicPriceRoutes[ability.Model][ability.Group] = route
 	}
 
 	//这里使用切片而不是Set，因为一个模型可能支持多个端点类型，并且第一个端点是优先使用端点
 	modelSupportEndpointsStr := make(map[string][]string)
+	publicPerImage := make(map[string]bool)
 	advancedCustomConfigs := loadPricingAdvancedCustomConfigs(enableAbilities)
 
 	// 先根据已有能力填充原生端点
 	for _, ability := range enableAbilities {
 		endpoints := modelSupportEndpointsStr[ability.Model]
 		channelTypes := getPricingEndpointTypesForAbility(ability, advancedCustomConfigs)
+		if ability.Enabled && ability.ChannelStatus == common.ChannelStatusEnabled && slices.Contains(channelTypes, constant.EndpointTypeImageGeneration) {
+			publicPerImage[ability.Model] = true
+		}
 		for _, channelType := range channelTypes {
 			if !common.StringsContains(endpoints, string(channelType)) {
 				endpoints = append(endpoints, string(channelType))
@@ -537,6 +597,8 @@ func buildPricing(enableAbilities []AbilityWithChannel, hasEnabled map[string]bo
 			EnableGroup:            enableGroup,
 			SupportedEndpointTypes: endpointTypesByModel[model],
 			Online:                 hasEnabled[model],
+			PublicPriceRoutes:      publicPriceRoutes[model],
+			PublicPerImage:         publicPerImage[model],
 		}
 
 		// 补充模型元数据（描述、标签、供应商、状态）
@@ -658,6 +720,14 @@ func applyPricingRatios(model string, pricing *Pricing) {
 	// Override with custom quota type if set (e.g. 3=flat custom, 4=grid pricing)
 	if override, ok := ratio_setting.GetModelQuotaTypeOverride(model); ok {
 		pricing.QuotaType = override
+	}
+	switch pricing.QuotaType {
+	case 0:
+		configured := ratio_setting.HasConfiguredModelRatio(model) ||
+			strings.HasSuffix(model, ratio_setting.CompactModelSuffix) && ratio_setting.HasConfiguredModelRatio(ratio_setting.CompactWildcardModelKey)
+		pricing.HasPublicBaseRate = !findPrice && (configured || ratio_setting.IsFreeModelName(model))
+	case 1, 3:
+		pricing.HasPublicBaseRate = findPrice
 	}
 	// Attach grid pricing if available (works with any quota type)
 	if gridInfo := ratio_setting.GetGridPricingInfo(model); gridInfo != nil {

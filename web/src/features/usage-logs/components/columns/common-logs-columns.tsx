@@ -66,6 +66,7 @@ import {
   logTokenName,
   renderAuditContent,
   renderLogContent,
+  getAdminUpstreamError,
 } from '../../lib/format'
 import {
   isDisplayableLogType,
@@ -945,6 +946,27 @@ export function useCommonLogsColumns(
         maxSize: 200,
       }
     )
+
+    if (isAdmin) {
+      columns.push({
+        id: 'upstream_error',
+        header: t('Upstream Error'),
+        size: 200,
+        cell: ({ row }) => {
+          const error = getAdminUpstreamError(parseLogOther(row.original.other))
+          return error ? (
+            <span
+              className='text-destructive block max-w-[200px] truncate text-xs'
+              title={error}
+            >
+              {error}
+            </span>
+          ) : (
+            <span className='text-muted-foreground'>—</span>
+          )
+        },
+      })
+    }
 
     return columns
     // Log formatters read currency settings from the store.

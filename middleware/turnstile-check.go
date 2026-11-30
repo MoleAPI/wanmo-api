@@ -1,63 +1,84 @@
 package middleware
 
 import (
+	"io"
 	"net/http"
+	"net/netip"
 	"net/url"
+	"strings"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/logger"
 	"github.com/gin-gonic/gin"
 )
 
+var turnstileClient = &http.Client{
+	Timeout: 10 * time.Second,
+	CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+		return http.ErrUseLastResponse
+	},
+}
+
 type turnstileCheckResponse struct {
-	Success bool `json:"success"`
+	Success    bool     `json:"success"`
+	ErrorCodes []string `json:"error-codes"`
+}
+
+func verifyTurnstile(c *gin.Context) bool {
+	response := c.Query("turnstile")
+	if response == "" || len(response) > 2048 || common.TurnstileSecretKey == "" {
+		return false
+	}
+	form := url.Values{"secret": {common.TurnstileSecretKey}, "response": {response}}
+	if ip, err := netip.ParseAddr(c.ClientIP()); err == nil {
+		ip = ip.Unmap()
+		if ip.IsGlobalUnicast() && !ip.IsPrivate() {
+			form.Set("remoteip", ip.String())
+		}
+	}
+	req, err := http.NewRequestWithContext(c.Request.Context(), http.MethodPost,
+		"https://challenges.cloudflare.com/turnstile/v0/siteverify", strings.NewReader(form.Encode()))
+	if err != nil {
+		return false
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	resp, err := turnstileClient.Do(req)
+	if err != nil {
+		logger.LogWarn(c, common.LogText("Turnstile verification unavailable"))
+		return false
+	}
+	defer resp.Body.Close()
+	const maxBody = 16 << 10
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBody+1))
+	var result turnstileCheckResponse
+	if err != nil || len(body) > maxBody || common.Unmarshal(body, &result) != nil {
+		logger.LogWarn(c, common.LogText("Turnstile verification returned an invalid response"))
+		return false
+	}
+	if resp.StatusCode == http.StatusOK && result.Success {
+		return c.Request.Context().Err() == nil
+	}
+	for i, code := range result.ErrorCodes {
+		switch code {
+		case "missing-input-secret", "invalid-input-secret", "missing-input-response", "invalid-input-response",
+			"bad-request", "timeout-or-duplicate", "internal-error":
+		default:
+			result.ErrorCodes[i] = "unknown-error"
+		}
+	}
+	logger.LogWarn(c, common.LogText("Turnstile verification rejected (http_status=%d, error_codes=%s)", resp.StatusCode, strings.Join(result.ErrorCodes, ",")))
+	return false
 }
 
 func TurnstileCheck() gin.HandlerFunc {
 	return func(c *gin.Context) {
-		if common.TurnstileCheckEnabled {
-			response := c.Query("turnstile")
-			if response == "" {
-				c.JSON(http.StatusOK, gin.H{
-					"success": false,
-					"message": "Turnstile token is empty",
-				})
-				c.Abort()
-				return
-			}
-			rawRes, err := http.PostForm("https://challenges.cloudflare.com/turnstile/v0/siteverify", url.Values{
-				"secret":   {common.TurnstileSecretKey},
-				"response": {response},
-				"remoteip": {c.ClientIP()},
+		if common.TurnstileCheckEnabled && !verifyTurnstile(c) {
+			c.AbortWithStatusJSON(http.StatusOK, gin.H{
+				"success": false,
+				"message": "Turnstile verification failed, please refresh and try again!",
 			})
-			if err != nil {
-				common.SysLog(err.Error())
-				c.JSON(http.StatusOK, gin.H{
-					"success": false,
-					"message": err.Error(),
-				})
-				c.Abort()
-				return
-			}
-			defer rawRes.Body.Close()
-			var res turnstileCheckResponse
-			err = common.DecodeJson(rawRes.Body, &res)
-			if err != nil {
-				common.SysLog(err.Error())
-				c.JSON(http.StatusOK, gin.H{
-					"success": false,
-					"message": err.Error(),
-				})
-				c.Abort()
-				return
-			}
-			if !res.Success {
-				c.JSON(http.StatusOK, gin.H{
-					"success": false,
-					"message": "Turnstile verification failed, please refresh and try again!",
-				})
-				c.Abort()
-				return
-			}
+			return
 		}
 		c.Next()
 	}

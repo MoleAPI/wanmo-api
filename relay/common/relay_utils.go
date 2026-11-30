@@ -76,6 +76,7 @@ func isSensitiveURLQueryKey(key string) bool {
 		"apikey",
 		"x-api-key",
 		"access_token",
+		"turnstile",
 		"refresh_token",
 		"id_token",
 		"token",

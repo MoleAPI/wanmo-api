@@ -21,11 +21,19 @@ import * as z from 'zod'
 export const createEmailSchema = (t: (key: string) => string) =>
   z
     .object({
-      EmailProvider: z.enum(['smtp', 'resend']),
+      EmailProvider: z.enum(['smtp', 'resend', 'gentlemail']),
       ResendApiKey: z.string(),
       ResendKeyConfigured: z.boolean(),
       ResendFrom: z.string(),
       ResendSenderName: z.string(),
+      GentleMailApiKey: z.string(),
+      GentleMailKeyConfigured: z.boolean(),
+      GentleMailBaseURL: z.string(),
+      GentleMailFrom: z.string(),
+      GentleMailWebhookSecret: z.string().refine((value) => {
+        const secret = value.trim()
+        return !secret || (/^whsec_\S+$/.test(secret) && !secret.includes('\0'))
+      }, t('Enter a valid GentleMail webhook signing secret')),
       SMTPServer: z.string(),
       SMTPPort: z.string(),
       SMTPAccount: z.string(),
@@ -68,6 +76,38 @@ export const createEmailSchema = (t: (key: string) => string) =>
             message: t(
               'Sender name must not contain line breaks or null characters'
             ),
+          })
+        }
+        return
+      }
+      if (values.EmailProvider === 'gentlemail') {
+        const key = values.GentleMailApiKey.trim()
+        if (
+          (!key && !values.GentleMailKeyConfigured) ||
+          /[\r\n]/.test(key) ||
+          key.includes('\0')
+        ) {
+          context.addIssue({
+            code: 'custom',
+            path: ['GentleMailApiKey'],
+            message: t('GentleMail API key is not configured or invalid'),
+          })
+        }
+        if (!z.email().safeParse(values.GentleMailFrom.trim()).success) {
+          context.addIssue({
+            code: 'custom',
+            path: ['GentleMailFrom'],
+            message: t('Enter a valid sender email address'),
+          })
+        }
+        const rawURL = values.GentleMailBaseURL.trim()
+        const parsed = z.url({ protocol: /^https$/ }).safeParse(rawURL)
+        const url = parsed.success ? new URL(parsed.data) : null
+        if (!url || url.username || url.password || /[?#]/.test(rawURL)) {
+          context.addIssue({
+            code: 'custom',
+            path: ['GentleMailBaseURL'],
+            message: t('Enter a valid HTTPS base URL'),
           })
         }
         return

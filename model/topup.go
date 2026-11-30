@@ -41,6 +41,7 @@ type TopUp struct {
 	// Quota a refund already took back. A partial refund flips the order to refunded,
 	// and without this a later chargeback had nothing left to say it should take.
 	ReversedQuota int64 `json:"reversed_quota" gorm:"default:0"`
+	CreditedQuota int64 `json:"credited_quota,omitempty" gorm:"default:0"`
 	// Funds the provider reports as RECEIVED, in the order's own currency, from
 	// the webhook rather than from our own record of what we asked for. Nothing
 	// else in this table distinguishes a paid-but-uncredited order from a
@@ -50,12 +51,22 @@ type TopUp struct {
 	// those apart reports money owed that was never sent (27 orders / $142, all
 	// of them abandoned, Aug 2026).
 	PaidAmount float64 `json:"paid_amount" gorm:"default:0;index"`
+	PaymentCheckout
+}
+
+// PaymentCheckout holds immutable facts recorded before returning a checkout link.
+type PaymentCheckout struct {
+	CheckoutID        string `json:"-" gorm:"type:varchar(128);default:''"`
+	CheckoutCurrency  string `json:"payment_currency,omitempty" gorm:"type:varchar(12);default:''"`
+	CheckoutMode      string `json:"-" gorm:"type:varchar(24);default:''"`
+	CheckoutProductID string `json:"-" gorm:"type:varchar(128);default:''"`
 }
 
 const (
 	PaymentMethodBalance      = "balance"
 	PaymentMethodStripe       = "stripe"
 	PaymentMethodCreem        = "creem"
+	PaymentMethodLanTu        = "lantu"
 	PaymentMethodWaffo        = "waffo"
 	PaymentMethodWaffoPancake = "waffo_pancake"
 	PaymentMethodNowPayments  = "nowpayments"
@@ -69,6 +80,7 @@ const (
 	PaymentProviderBalance      = "balance"
 	PaymentProviderStripe       = "stripe"
 	PaymentProviderCreem        = "creem"
+	PaymentProviderLanTu        = "lantu"
 	PaymentProviderWaffo        = "waffo"
 	PaymentProviderWaffoPancake = "waffo_pancake"
 	PaymentProviderNowPayments  = "nowpayments"
@@ -233,13 +245,19 @@ func (topUp *TopUp) Update() error {
 }
 
 func GetTopUpByTradeNo(tradeNo string) *TopUp {
-	var topUp *TopUp
-	var err error
-	err = DB.Where("trade_no = ?", tradeNo).First(&topUp).Error
-	if err != nil {
-		return nil
+	order, _ := FindTopUpByTradeNo(tradeNo)
+	return order
+}
+
+func FindTopUpByTradeNo(tradeNo string) (*TopUp, error) {
+	if tradeNo == "" {
+		return nil, gorm.ErrRecordNotFound
 	}
-	return topUp
+	var order TopUp
+	if err := DB.Where("trade_no = ?", tradeNo).First(&order).Error; err != nil {
+		return nil, err
+	}
+	return &order, nil
 }
 
 // SetPaymentInvoiceUrl stores a provider-hosted invoice link against a paid
@@ -277,12 +295,24 @@ func GetPendingTopUpsWithProviderPaymentId(provider string, newerThan int64, old
 }
 
 func SetTopUpProviderPaymentId(tradeNo string, paymentId string) error {
-	if tradeNo == "" || paymentId == "" {
+	return bindProviderPaymentID(&TopUp{}, tradeNo, paymentId)
+}
+
+func bindProviderPaymentID(order any, tradeNo, paymentID string) error {
+	if tradeNo == "" || paymentID == "" {
 		return nil
 	}
-	return DB.Model(&TopUp{}).
-		Where("trade_no = ? AND provider_payment_id = ?", tradeNo, "").
-		Update("provider_payment_id", paymentId).Error
+	result := DB.Model(order).Where("trade_no = ? AND provider_payment_id = ?", tradeNo, "").
+		Update("provider_payment_id", paymentID)
+	if result.Error != nil || result.RowsAffected > 0 {
+		return result.Error
+	}
+	var matches int64
+	err := DB.Model(order).Where("trade_no = ? AND provider_payment_id = ?", tradeNo, paymentID).Count(&matches).Error
+	if err == nil && matches == 0 {
+		return ErrPaymentMethodMismatch
+	}
+	return err
 }
 
 // SetTopUpPaidAmount records funds the provider says it RECEIVED. Written from
@@ -332,6 +362,18 @@ func UpdatePendingTopUpStatus(tradeNo string, expectedPaymentProvider string, ta
 // alreadyDone=true 表示订单此前已完成，本次为幂等重复回调。
 // 进程内的 LockOrder 只是优化，正确性由本函数的数据库行锁保证。
 func RechargeEpay(tradeNo string, actualPaymentMethod string, callerIp string) (alreadyDone bool, err error) {
+	return rechargeAmountTopUp(tradeNo, PaymentProviderEpay, actualPaymentMethod, "", callerIp)
+}
+
+func RechargeLanTu(tradeNo string, providerPaymentID string, callerIP string) error {
+	if providerPaymentID == "" || len(providerPaymentID) > 64 {
+		return errors.New("invalid Lantu payment identifier")
+	}
+	_, err := rechargeAmountTopUp(tradeNo, PaymentProviderLanTu, PaymentMethodLanTu, providerPaymentID, callerIP)
+	return err
+}
+
+func rechargeAmountTopUp(tradeNo, provider, actualPaymentMethod, providerPaymentID, callerIP string) (alreadyDone bool, err error) {
 	if tradeNo == "" {
 		return false, errors.New("payment order number not provided")
 	}
@@ -348,10 +390,13 @@ func RechargeEpay(tradeNo string, actualPaymentMethod string, callerIp string) (
 		if err := lockForUpdate(tx).Where(refCol+" = ?", tradeNo).First(topUp).Error; err != nil {
 			return ErrTopUpNotFound
 		}
-		if topUp.PaymentProvider != PaymentProviderEpay {
+		if topUp.PaymentProvider != provider {
 			return ErrPaymentMethodMismatch
 		}
 		if topUp.Status == common.TopUpStatusSuccess {
+			if providerPaymentID != "" && topUp.ProviderPaymentId != "" && topUp.ProviderPaymentId != providerPaymentID {
+				return ErrPaymentMethodMismatch
+			}
 			alreadyDone = true
 			return nil
 		}
@@ -361,6 +406,10 @@ func RechargeEpay(tradeNo string, actualPaymentMethod string, callerIp string) (
 		if actualPaymentMethod != "" && topUp.PaymentMethod != actualPaymentMethod {
 			topUp.PaymentMethod = actualPaymentMethod
 		}
+		if providerPaymentID != "" {
+			topUp.ProviderPaymentId = providerPaymentID
+			topUp.PaidAmount = topUp.Money
+		}
 		var quotaErr error
 		quotaToAdd, quotaErr = common.WalletQuotaFromDecimalStrict(
 			decimal.NewFromInt(topUp.Amount).Mul(decimal.NewFromFloat(common.QuotaPerUnit)),
@@ -369,6 +418,7 @@ func RechargeEpay(tradeNo string, actualPaymentMethod string, callerIp string) (
 			return ErrInvalidTopUpQuota
 		}
 		quotaToAdd, bonusPercent = applyTopUpBonus(tx, topUp.UserId, quotaToAdd)
+		topUp.CreditedQuota = int64(quotaToAdd)
 		topUp.CompleteTime = common.GetTimestamp()
 		topUp.Status = common.TopUpStatusSuccess
 		if err := tx.Save(topUp).Error; err != nil {
@@ -378,17 +428,16 @@ func RechargeEpay(tradeNo string, actualPaymentMethod string, callerIp string) (
 	})
 	if err != nil {
 		if !errors.Is(err, ErrTopUpNotFound) && !errors.Is(err, ErrPaymentMethodMismatch) && !errors.Is(err, ErrTopUpStatusInvalid) {
-			common.SysError(common.LogText("epay topup failed: %s", err.Error()))
+			common.SysError(fmt.Sprintf("%s top-up settlement failed: %s", provider, err.Error()))
 		}
 		return false, err
 	}
 	if alreadyDone {
 		return true, nil
 	}
-	syncCreditUserQuotaCache(topUp.UserId, quotaToAdd, common.LogText("epay topup"))
+	syncCreditUserQuotaCache(topUp.UserId, quotaToAdd, provider+" topup")
 
-	common.SysLog(common.LogText("Epay top-up succeeded trade_no=%s user_id=%d quota_to_add=%d money=%.2f", topUp.TradeNo, topUp.UserId, quotaToAdd, topUp.Money))
-	RecordTopupLog(topUp.UserId, withTopUpBonus(common.NewMessage("Online top-up succeeded, amount added: {{quota}}, payment amount: {{amount}}", map[string]any{"quota": logger.FormatQuota(quotaToAdd), "amount": fmt.Sprintf("%f", topUp.Money)}), bonusPercent), callerIp, topUp.PaymentMethod, PaymentProviderEpay)
+	RecordTopupLog(topUp.UserId, withTopUpBonus(common.NewMessage("Online top-up succeeded, amount added: {{quota}}, payment amount: {{amount}}", map[string]any{"quota": logger.FormatQuota(quotaToAdd), "amount": fmt.Sprintf("%f", topUp.Money)}), bonusPercent), callerIP, topUp.PaymentMethod, provider)
 	return false, nil
 }
 
@@ -416,16 +465,15 @@ func Recharge(referenceId string, customerId string, callerIp string) (err error
 			return ErrPaymentMethodMismatch
 		}
 
+		if topUp.Status == common.TopUpStatusSuccess {
+			return nil
+		}
 		if topUp.Status != common.TopUpStatusPending {
 			return errors.New("top-up order status error")
 		}
 
 		topUp.CompleteTime = common.GetTimestamp()
 		topUp.Status = common.TopUpStatusSuccess
-		err = tx.Save(topUp).Error
-		if err != nil {
-			return err
-		}
 
 		quota, err = common.WalletQuotaFromDecimalStrict(
 			decimal.NewFromFloat(topUp.Money).Mul(decimal.NewFromFloat(common.QuotaPerUnit)),
@@ -434,6 +482,10 @@ func Recharge(referenceId string, customerId string, callerIp string) (err error
 			return ErrInvalidTopUpQuota
 		}
 		quota, bonusPercent = applyTopUpBonus(tx, topUp.UserId, quota)
+		topUp.CreditedQuota = int64(quota)
+		if err := tx.Save(topUp).Error; err != nil {
+			return err
+		}
 		return creditTopUpQuota(tx, topUp.UserId, quota, map[string]interface{}{
 			"stripe_customer": customerId,
 		})
@@ -442,6 +494,9 @@ func Recharge(referenceId string, customerId string, callerIp string) (err error
 	if err != nil {
 		common.SysError("topup failed: " + err.Error())
 		return errors.New("top-up failed, please try again later")
+	}
+	if quota == 0 {
+		return nil
 	}
 	syncCreditUserQuotaCache(topUp.UserId, quota, common.LogText("stripe topup"))
 
@@ -771,6 +826,7 @@ type TopUpReversalInput struct {
 	PaidCents     int // what the buyer paid for the charge being reversed
 	ReversedCents int // how much of it went back
 	Dispute       bool
+	Cumulative    bool // reversed amount is the running total, as in Stripe
 	// MatchByAmount lets a customer-only match fall back to that customer's
 	// latest successful top-up of the paid amount. Only safe when the event is
 	// known to be about a one-time top-up.
@@ -810,47 +866,27 @@ func ReverseTopUp(in TopUpReversalInput) (TopUpReversalResult, error) {
 		}
 		res.TopUpId = topUp.Id
 		credited := reversibleQuota(topUp)
-		if topUp.Status == common.TopUpStatusRefunded && in.Dispute && topUp.ReversedQuota > 0 && credited > topUp.ReversedQuota {
-			// A chargeback after a partial refund takes the rest. Rows refunded before
-			// ReversedQuota existed carry 0 and stay as they are rather than risk a double take.
-			quota := credited - topUp.ReversedQuota
-			flip := tx.Model(&TopUp{}).Where("id = ? AND status = ?", topUp.Id, common.TopUpStatusRefunded).
-				Updates(map[string]any{"status": status, "reversed_quota": credited})
-			if flip.Error != nil {
-				return flip.Error
-			}
-			if flip.RowsAffected == 0 {
-				res.AlreadyDone = true
-				return nil
-			}
-			if err := tx.Model(&User{}).Where("id = ?", topUp.UserId).Update("quota", gorm.Expr("quota - ?", quota)).Error; err != nil {
-				return err
-			}
-			res.QuotaRemoved = int(quota)
-			return nil
-		}
-		if topUp.Status == common.TopUpStatusRefunded || topUp.Status == common.TopUpStatusDisputed {
+		if topUp.Status == common.TopUpStatusDisputed ||
+			(topUp.Status == common.TopUpStatusRefunded && (topUp.ReversedQuota == 0 || (!in.Cumulative && !in.Dispute))) {
 			res.AlreadyDone = true
 			return nil
 		}
-		if topUp.Status != common.TopUpStatusSuccess {
-			// Never credited (abandoned or still pending): nothing to take back.
+		if (topUp.Status != common.TopUpStatusSuccess && topUp.Status != common.TopUpStatusRefunded) || credited <= 0 {
+			// Pending orders and subscription ledger rows have no wallet credit to reverse.
 			return tx.Model(&TopUp{}).Where("id = ?", topUp.Id).Update("status", status).Error
 		}
-		quota := credited
-		if quota <= 0 {
-			// A subscription purchase carries its value in the plan, not in Amount: mark it
-			// and let the caller end the subscription instead of failing the webhook forever.
-			return tx.Model(&TopUp{}).Where("id = ?", topUp.Id).Update("status", status).Error
-		}
+		total := credited
 		if !in.Dispute && in.PaidCents > 0 && in.ReversedCents > 0 && in.ReversedCents < in.PaidCents {
-			quota = int64(math.Round(float64(credited) * float64(in.ReversedCents) / float64(in.PaidCents)))
+			total = decimal.NewFromInt(credited).Mul(decimal.NewFromInt(int64(in.ReversedCents))).
+				DivRound(decimal.NewFromInt(int64(in.PaidCents)), 0).IntPart()
 		}
+		quota := total - topUp.ReversedQuota
 		if quota <= 0 {
-			return ErrInvalidTopUpQuota
+			res.AlreadyDone = true
+			return nil
 		}
-		flip := tx.Model(&TopUp{}).Where("id = ? AND status = ?", topUp.Id, common.TopUpStatusSuccess).
-			Updates(map[string]any{"status": status, "reversed_quota": quota})
+		flip := tx.Model(&TopUp{}).Where("id = ? AND status = ? AND reversed_quota = ?", topUp.Id, topUp.Status, topUp.ReversedQuota).
+			Updates(map[string]any{"status": status, "reversed_quota": total})
 		if flip.Error != nil {
 			return flip.Error
 		}
@@ -879,8 +915,16 @@ func ReverseTopUp(in TopUpReversalInput) (TopUpReversalResult, error) {
 // Stripe credits Money*QuotaPerUnit and keeps the typed dollar count in Amount, so
 // reversing Amount took back $0.002 of a $1000 top-up.
 func reversibleQuota(topUp *TopUp) int64 {
-	if topUp.PaymentMethod == "stripe" || topUp.PaymentMethod == PaymentMethodFreemius || topUp.PaymentMethod == PaymentMethodDigistore {
-		return decimal.NewFromFloat(topUp.Money).Mul(decimal.NewFromFloat(common.QuotaPerUnit)).Round(0).IntPart()
+	if topUp.CreditedQuota > 0 {
+		return topUp.CreditedQuota
+	}
+	if topUp.Amount == 0 {
+		return 0
+	}
+	switch topUp.PaymentMethod {
+	case PaymentMethodStripe, PaymentMethodNowPayments, PaymentMethodFreemius, PaymentMethodDigistore:
+		quota, _ := common.WalletQuotaFromDecimalStrict(decimal.NewFromFloat(topUp.Money).Mul(decimal.NewFromFloat(common.QuotaPerUnit)))
+		return int64(quota)
 	}
 	return topUp.Amount
 }
@@ -888,8 +932,10 @@ func reversibleQuota(topUp *TopUp) int64 {
 func resolveReversalTopUp(tx *gorm.DB, in TopUpReversalInput) (*TopUp, int, error) {
 	var t TopUp
 	if in.Reference != "" {
-		if err := lockForUpdate(tx).Where("trade_no = ?", in.Reference).First(&t).Error; err == nil {
+		if err := lockForUpdate(tx).Where("trade_no = ? AND payment_provider = ?", in.Reference, in.Provider).First(&t).Error; err == nil {
 			return &t, t.UserId, nil
+		} else if !errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, 0, err
 		}
 	}
 	for _, id := range []string{in.OrderId, in.TransactionId} {
@@ -898,6 +944,8 @@ func resolveReversalTopUp(tx *gorm.DB, in TopUpReversalInput) (*TopUp, int, erro
 		}
 		if err := lockForUpdate(tx).Where("provider_payment_id = ? AND payment_provider = ?", id, in.Provider).First(&t).Error; err == nil {
 			return &t, t.UserId, nil
+		} else if !errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, 0, err
 		}
 	}
 	if in.CustomerId == "" {
@@ -909,7 +957,10 @@ func resolveReversalTopUp(tx *gorm.DB, in TopUpReversalInput) (*TopUp, int, erro
 	}
 	var user User
 	if err := tx.Where(customerCol+" = ?", in.CustomerId).First(&user).Error; err != nil {
-		return nil, 0, ErrReversalUnmatched
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, 0, ErrReversalUnmatched
+		}
+		return nil, 0, err
 	}
 	if !in.MatchByAmount || in.PaidCents <= 0 {
 		return nil, user.Id, nil
@@ -920,6 +971,9 @@ func resolveReversalTopUp(tx *gorm.DB, in TopUpReversalInput) (*TopUp, int, erro
 			user.Id, in.Provider, common.TopUpStatusSuccess, paid, paid, paid).
 		Order("complete_time desc, id desc").First(&t).Error
 	if err != nil {
+		if !errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, user.Id, err
+		}
 		return nil, user.Id, nil
 	}
 	return &t, t.UserId, nil
@@ -1096,10 +1150,6 @@ func RechargeNowPayments(referenceId string, payerCurrency string, actuallyPaid 
 
 		topUp.CompleteTime = common.GetTimestamp()
 		topUp.Status = common.TopUpStatusSuccess
-		err = tx.Save(topUp).Error
-		if err != nil {
-			return err
-		}
 
 		// Convert through the shared helper like every other gateway: a raw
 		// float64 multiplication reaches the UPDATE unrounded and skips the
@@ -1112,6 +1162,10 @@ func RechargeNowPayments(referenceId string, payerCurrency string, actuallyPaid 
 			return ErrInvalidTopUpQuota
 		}
 		quota, bonusPercent = applyTopUpBonus(tx, topUp.UserId, quota)
+		topUp.CreditedQuota = int64(quota)
+		if err := tx.Save(topUp).Error; err != nil {
+			return err
+		}
 		return creditTopUpQuota(tx, topUp.UserId, quota, nil)
 	})
 

@@ -50,6 +50,14 @@ func TestTokenCountMetaCountsAgentLoopContent(t *testing.T) {
 			contains: []string{"Be brief.\nUse tools.", "Reading it now.", "read_file", `{"path":"main.go"}`, toolOutput, "apply_patch", "*** Begin Patch", "Done!"},
 		},
 		{
+			name: "responses compaction",
+			raw: `{"model":"m","instructions":"Summarize.\nKeep context.","input":[
+				{"type":"message","role":"user","content":[{"type":"input_text","text":"describe"},{"type":"input_image","image_url":"data:image/png;base64,` + imageData + `"}]}]}`,
+			request:  &OpenAIResponsesCompactionRequest{},
+			contains: []string{"Summarize.\nKeep context.", "describe"},
+			files:    1,
+		},
+		{
 			name: "claude",
 			raw: `{"model":"m","max_tokens":1,"messages":[
 				{"role":"user","content":"show main.go"},

@@ -714,3 +714,21 @@ func TestApplyReasoningModelSuffixRequestPluginSetsEffort(t *testing.T) {
 		}
 	})
 }
+
+func TestChatReasoningConflictKeepsOnlyExplicitStrength(t *testing.T) {
+	for _, tc := range []struct{ effort, nested, want string }{
+		{"off", `{"enabled":true,"max_tokens":1024,"exclude":true,"extension":{"x":1}}`, "none"},
+		{"extra-high", `{"enabled":false,"exclude":true,"extension":{"x":1}}`, "xhigh"},
+	} {
+		t.Run(tc.effort, func(t *testing.T) {
+			original := &dto.GeneralOpenAIRequest{ReasoningEffort: tc.effort, Reasoning: []byte(tc.nested)}
+			info := &relaycommon.RelayInfo{Request: original, ChannelMeta: &relaycommon.ChannelMeta{}}
+			outbound := *original
+			mustApplyReasoningModelSuffix(t, info, &outbound)
+			assert.Equal(t, tc.want, outbound.ReasoningEffort)
+			assert.JSONEq(t, `{"exclude":true,"extension":{"x":1}}`, string(outbound.Reasoning))
+			assert.Equal(t, tc.effort, original.ReasoningEffort)
+			assert.Equal(t, tc.nested, string(original.Reasoning))
+		})
+	}
+}

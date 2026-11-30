@@ -36,6 +36,7 @@ import {
 } from '@/components/ui/form'
 import { Input } from '@/components/ui/input'
 import { sendPasswordResetEmail } from '@/features/auth/api'
+import { TurnstileStatus } from '@/features/auth/components/turnstile-status'
 import {
   forgotPasswordFormSchema,
   PASSWORD_RESET_COUNTDOWN,
@@ -59,6 +60,7 @@ export function ForgotPasswordForm({
     turnstileSiteKey,
     turnstileToken,
     setTurnstileToken,
+    clearTurnstileToken,
     validateTurnstile,
   } = useTurnstile()
   const {
@@ -134,7 +136,9 @@ export function ForgotPasswordForm({
             <Turnstile
               siteKey={turnstileSiteKey}
               onVerify={setTurnstileToken}
+              onExpire={clearTurnstileToken}
             />
+            <TurnstileStatus verified={Boolean(turnstileToken)} />
           </div>
         )}
       </form>

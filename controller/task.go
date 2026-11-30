@@ -1,12 +1,14 @@
 package controller
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -24,10 +26,13 @@ import (
 )
 
 type taskArtifactResponse struct {
-	Key        string `json:"key"`
-	Type       string `json:"type"`
-	MimeType   string `json:"mime_type,omitempty"`
-	ContentURL string `json:"content_url"`
+	Key                 string `json:"key"`
+	Type                string `json:"type"`
+	MimeType            string `json:"mime_type,omitempty"`
+	ContentURL          string `json:"content_url"`
+	StorageState        string `json:"storage_state"`
+	RetentionGuaranteed bool   `json:"retention_guaranteed"`
+	ExpiresAt           int64  `json:"expires_at,omitempty"`
 }
 
 var (
@@ -107,14 +112,19 @@ func writeTaskArtifacts(c *gin.Context, task *model.Task, dashboard bool) {
 			writeTaskArtifactError(c, http.StatusInternalServerError, "artifact_url_error", "Failed to build artifact content URL")
 			return
 		}
+		state, guaranteed, expiry := "upstream", false, int64(0)
+		if ref, err := service.GetTaskArtifactStore().Resolve(task, artifact.Key); err == nil && ref != nil {
+			state, guaranteed, expiry = "s3", ref.ExpiresAt > time.Now().Unix(), ref.ExpiresAt
+		}
 		items = append(items, taskArtifactResponse{
+			StorageState: state, RetentionGuaranteed: guaranteed, ExpiresAt: expiry,
 			Key:        artifact.Key,
 			Type:       artifact.Type,
 			MimeType:   artifact.MimeType,
 			ContentURL: contentURL,
 		})
 	}
-	response := gin.H{"task_id": task.TaskID, "artifacts": items}
+	response := gin.H{"task_id": task.TaskID, "artifacts": items, "storage_degraded": service.TaskArtifactStoreDegraded()}
 	if dashboard && task.Status == model.TaskStatusSuccess && task.Platform == constant.TaskPlatformSuno {
 		response["legacy_audio_clips"] = legacySunoAudioClips(task.Data)
 	}
@@ -337,6 +347,10 @@ func TaskArtifactContent(c *gin.Context) {
 		writeTaskArtifactError(c, http.StatusConflict, "artifact_not_ready", "Task artifacts are not ready")
 		return
 	}
+	if serveStoredTaskArtifact(c, task, types.TaskArtifact{Key: artifactKey}, nil) {
+		return
+	}
+
 	if !taskHasPluginExecution(task) {
 		if artifactKey != "video" || !legacyVideoAvailable(task) {
 			writeTaskArtifactError(c, http.StatusNotFound, "artifact_not_found", "Task or artifact not found")
@@ -346,6 +360,9 @@ func TaskArtifactContent(c *gin.Context) {
 			URL:            task.GetResultURL(),
 			Method:         c.Request.Method,
 			Credentialless: true,
+		}
+		if serveStoredTaskArtifact(c, task, types.TaskArtifact{Key: artifactKey, Type: "video", MimeType: "video/mp4"}, descriptor) {
+			return
 		}
 		if err := proxyTaskMedia(c, task, descriptor); err != nil {
 			writeTaskMediaProxyError(c, err)
@@ -366,11 +383,6 @@ func TaskArtifactContent(c *gin.Context) {
 	}
 	if !found {
 		writeTaskArtifactError(c, http.StatusNotFound, "artifact_not_found", "Task or artifact not found")
-		return
-	}
-	artifactStore := service.GetTaskArtifactStore()
-	if ref, resolveErr := artifactStore.Resolve(task, artifactKey); resolveErr == nil && ref != nil {
-		_ = artifactStore.Serve(c, task, ref)
 		return
 	}
 
@@ -396,6 +408,12 @@ func TaskArtifactContent(c *gin.Context) {
 		writeTaskArtifactError(c, http.StatusInternalServerError, "artifact_plugin_error", "Artifact content plugin failed")
 		return
 	}
+	for _, artifact := range artifacts {
+		if artifact.Key == artifactKey && serveStoredTaskArtifact(c, task, artifact, descriptor) {
+			return
+		}
+	}
+
 	if err := proxyTaskMedia(c, task, descriptor); err != nil {
 		writeTaskMediaProxyError(c, err)
 	}
@@ -546,4 +564,71 @@ func taskFailReasonIsLegacyResultURL(value string) bool {
 	return len(value) >= len("https://") && strings.EqualFold(value[:len("https://")], "https://") ||
 		len(value) >= len("http://") && strings.EqualFold(value[:len("http://")], "http://") ||
 		len(value) >= len("data:") && strings.EqualFold(value[:len("data:")], "data:")
+}
+
+// Storage errors never change task status or invoke settlement.
+func serveStoredTaskArtifact(c *gin.Context, task *model.Task, artifact types.TaskArtifact, descriptor *relaychannel.TaskContentRequest) bool {
+	store := service.GetTaskArtifactStore()
+	if !store.Enabled() {
+		return false
+	}
+	ref, err := store.Resolve(task, artifact.Key)
+	if err == nil && ref != nil {
+		if store.Serve(c, task, ref) == nil || c.Writer.Written() {
+			return true
+		}
+		service.MarkTaskArtifactStorageDegraded()
+		return false
+	}
+	if descriptor == nil || len(descriptor.ContentPath) > 0 || len(descriptor.Body) > 0 || (descriptor.Method != "" && descriptor.Method != "GET" && descriptor.Method != "HEAD") {
+		return false
+	}
+	ref, err = service.FetchAndPersistTaskArtifact(c.Request.Context(), task, artifact, descriptor.URL, descriptor.Headers)
+	if err != nil {
+		service.MarkTaskArtifactStorageDegraded()
+		return false
+	}
+	return store.Serve(c, task, ref) == nil || c.Writer.Written()
+}
+
+func init() { service.StoreFinishedTaskArtifactsFunc = storeFinishedTaskArtifacts }
+func storeFinishedTaskArtifacts(task *model.Task) {
+	store := service.GetTaskArtifactStore()
+	if !store.Enabled() {
+		return
+	}
+	artifacts, err := projectTaskArtifacts(task)
+	if err != nil {
+		return
+	}
+	var provider relaychannel.TaskContentRequestProvider
+	if taskHasPluginExecution(task) {
+		adaptor, err := initTaskArtifactAdaptor(task)
+		if err != nil {
+			return
+		}
+		provider, _ = adaptor.(relaychannel.TaskContentRequestProvider)
+	}
+	if legacyVideoAvailable(task) {
+		artifacts = append(artifacts, types.TaskArtifact{Key: "video", Type: "video", MimeType: "video/mp4"})
+	}
+	for _, artifact := range artifacts {
+		if ref, err := store.Resolve(task, artifact.Key); err != nil || ref != nil {
+			continue
+		}
+		descriptor := &relaychannel.TaskContentRequest{URL: task.GetResultURL(), Method: "GET", Credentialless: true}
+		if provider != nil {
+			descriptor, err = provider.BuildContentRequest(context.Background(), task, artifact.Key, relaychannel.TaskArtifactClientRequest{Method: "GET"})
+			if err != nil {
+				continue
+			}
+		}
+		if descriptor == nil || len(descriptor.Body) > 0 || len(descriptor.ContentPath) > 0 || (descriptor.Method != "" && descriptor.Method != "GET") {
+			continue
+		}
+		_, err = service.FetchAndPersistTaskArtifact(context.Background(), task, artifact, descriptor.URL, descriptor.Headers)
+		if err != nil {
+			service.MarkTaskArtifactStorageDegraded()
+		}
+	}
 }

@@ -390,6 +390,14 @@ func TestDisabledArtifactStorePreservesPluginUpstreamContent(t *testing.T) {
 	require.NoError(t, model.DB.Save(task).Error)
 	require.False(t, service.GetTaskArtifactStore().Enabled())
 
+	listing := httptest.NewRecorder()
+	listingCtx, _ := gin.CreateTestContext(listing)
+	listingCtx.Request = httptest.NewRequest("GET", "/v1/tasks/"+task.TaskID+"/artifacts", nil)
+	writeTaskArtifacts(listingCtx, task, false)
+	require.Equal(t, http.StatusOK, listing.Code)
+	assert.Contains(t, listing.Body.String(), `"storage_state":"upstream"`)
+	assert.Contains(t, listing.Body.String(), `"retention_guaranteed":false`)
+
 	recorder := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(recorder)
 	c.Set(middleware.TaskArtifactAccessContextKey, true)

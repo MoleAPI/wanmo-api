@@ -3,7 +3,9 @@ package service
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -49,6 +51,7 @@ var _ TaskArtifactStore = disabledArtifactStore{}
 type fakeArtifactS3 struct {
 	objects       map[string][]byte
 	fail          error
+	failManifest  bool
 	streamFailure bool
 	gets          int
 	heads         int
@@ -57,6 +60,9 @@ type fakeArtifactS3 struct {
 func (f *fakeArtifactS3) PutObject(ctx context.Context, in *s3.PutObjectInput, _ ...func(*s3.Options)) (*s3.PutObjectOutput, error) {
 	if f.fail != nil {
 		return nil, f.fail
+	}
+	if f.failManifest && strings.Contains(*in.Key, "/refs/") {
+		return nil, errors.New("manifest write failed")
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -127,10 +133,18 @@ func TestS3ArtifactLifecycle(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, ref)
 	assert.NotContains(t, ref.ObjectKey, task.TaskID)
+	assert.Equal(t, fmt.Sprintf("tasks/ttl-7d/output/%x/17/image/%x.png", sha256.Sum256([]byte("task-artifact-user:8")), sha256.Sum256(data)), ref.ObjectKey)
 	assert.Equal(t, task.FinishTime+7*86400, ref.ExpiresAt)
 	resolved, err := store.Resolve(task, "image")
 	require.NoError(t, err)
 	assert.Equal(t, ref, resolved)
+	fake.failManifest = true
+	_, err = store.Persist(t.Context(), task, artifact, bytes.NewReader(data))
+	require.ErrorContains(t, err, "manifest write failed")
+	fake.failManifest = false
+	resolved, err = store.Resolve(task, "image")
+	require.NoError(t, err)
+	assert.Equal(t, ref, resolved, "a failed retry must preserve previously referenced content")
 	for _, tc := range []struct {
 		method, ran  string
 		status       int
@@ -230,6 +244,37 @@ func TestS3ArtifactLifecycle(t *testing.T) {
 	missing, err = store.Resolve(task, "image")
 	require.NoError(t, err)
 	assert.Nil(t, missing)
+}
+
+func TestS3ArtifactObjectKeyContract(t *testing.T) {
+	data := []byte{137, 80, 78, 71, 13, 10, 26, 10}
+	for _, tc := range []struct {
+		days                   int
+		prefix, ttl, mime, ext string
+	}{
+		{7, "tasks/", "ttl-7d", "image/png", "png"},
+		{30, "", "ttl-30d", "image/png", "png"},
+		{8, "tasks", "ttl-30d", "image/x-unknown", "bin"},
+	} {
+		store := newS3ArtifactStore(system_setting.TaskArtifactStoreConfig{S3Bucket: "artifacts", S3Prefix: tc.prefix, RetentionDays: tc.days, ImageMaxBytes: 1024, Concurrency: 1, PerUserConcurrency: 1, FetchTimeoutSeconds: 10}, &fakeArtifactS3{objects: make(map[string][]byte)})
+		task := &model.Task{ID: 17, UserId: 8, TaskID: "provider/path?secret", FinishTime: time.Now().Unix()}
+		artifact := types.TaskArtifact{Key: "image-1", Type: "image", MimeType: tc.mime}
+		ref, err := store.Persist(t.Context(), task, artifact, bytes.NewReader(data))
+		require.NoError(t, err)
+		prefix := strings.Trim(tc.prefix, "/")
+		if prefix != "" {
+			prefix += "/"
+		}
+		assert.Equal(t, fmt.Sprintf("%s%s/output/%x/17/image-1/%x.%s", prefix, tc.ttl, sha256.Sum256([]byte("task-artifact-user:8")), sha256.Sum256(data), tc.ext), ref.ObjectKey)
+		retry, err := store.Persist(t.Context(), task, artifact, bytes.NewReader(data))
+		require.NoError(t, err)
+		assert.Equal(t, ref.ObjectKey, retry.ObjectKey)
+		for _, key := range []string{"", "../image", "image/path", "image?token", ".", ".."} {
+			artifact.Key = key
+			_, err := store.Persist(t.Context(), task, artifact, bytes.NewReader(data))
+			require.ErrorContains(t, err, "identity")
+		}
+	}
 }
 func TestArtifactFetchRejectsPrivateTargets(t *testing.T) {
 	for _, url := range []string{"http://127.0.0.1/a", "http://169.254.169.254/latest/meta-data", "http://[::1]/", "file:///etc/passwd", "http://user:pass@example.com/"} {

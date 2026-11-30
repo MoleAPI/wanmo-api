@@ -114,7 +114,7 @@ func writeTaskArtifacts(c *gin.Context, task *model.Task, dashboard bool) {
 		}
 		state, guaranteed, expiry := "upstream", false, int64(0)
 		if ref, err := service.GetTaskArtifactStore().Resolve(task, artifact.Key); err == nil && ref != nil {
-			state, guaranteed, expiry = "s3", ref.ExpiresAt > time.Now().Unix(), ref.ExpiresAt
+			state, guaranteed, expiry = "stored", ref.ExpiresAt > time.Now().Unix(), ref.ExpiresAt
 		}
 		items = append(items, taskArtifactResponse{
 			StorageState: state, RetentionGuaranteed: guaranteed, ExpiresAt: expiry,

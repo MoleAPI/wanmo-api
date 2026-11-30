@@ -3,7 +3,6 @@ package service
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
 	"crypto/sha256"
 	"errors"
 	"fmt"
@@ -13,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -54,6 +54,8 @@ type TaskArtifactStore interface {
 }
 
 var ErrTaskArtifactStoreDisabled = errors.New("task artifact store is disabled")
+
+var storedArtifactKeyPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$`)
 
 type disabledArtifactStore struct{}
 
@@ -195,6 +197,9 @@ func (s *s3ArtifactStore) acquire(userID int) (func(), error) {
 	}, nil
 }
 func (s *s3ArtifactStore) persist(ctx context.Context, task *model.Task, artifact types.TaskArtifact, content io.Reader) (*StoredArtifactRef, error) {
+	if task.ID <= 0 || task.UserId <= 0 || !storedArtifactKeyPattern.MatchString(artifact.Key) {
+		return nil, errors.New("invalid artifact identity")
+	}
 	ctx, cancel := context.WithTimeout(ctx, time.Duration(s.cfg.FetchTimeoutSeconds)*time.Second)
 	defer cancel()
 	limit := s.cfg.ImageMaxBytes
@@ -214,7 +219,8 @@ func (s *s3ArtifactStore) persist(ctx context.Context, task *model.Task, artifac
 	}
 	defer os.Remove(f.Name())
 	defer f.Close()
-	n, err := io.Copy(f, io.LimitReader(content, int64(limit)+1))
+	digest := sha256.New()
+	n, err := io.Copy(io.MultiWriter(f, digest), io.LimitReader(content, int64(limit)+1))
 	if err != nil {
 		return nil, err
 	}
@@ -250,7 +256,39 @@ func (s *s3ArtifactStore) persist(ctx context.Context, task *model.Task, artifac
 	if expiry <= time.Now().Unix() {
 		return nil, errors.New("artifact expired")
 	}
-	ref := &StoredArtifactRef{Backend: "s3", Bucket: s.cfg.S3Bucket, ObjectKey: strings.Trim(s.cfg.S3Prefix, "/") + "/objects/" + rand.Text(), MimeType: mt, Size: n, OwnerID: task.UserId, TaskID: task.TaskID, ExpiresAt: expiry}
+	ttl := "ttl-30d"
+	if s.cfg.RetentionDays <= 7 {
+		ttl = "ttl-7d"
+	}
+	ext := "bin"
+	switch mt {
+	case "image/png":
+		ext = "png"
+	case "image/jpeg":
+		ext = "jpg"
+	case "image/webp":
+		ext = "webp"
+	case "image/gif":
+		ext = "gif"
+	case "video/mp4", "audio/mp4":
+		ext = "mp4"
+	case "video/webm", "audio/webm":
+		ext = "webm"
+	case "audio/mpeg":
+		ext = "mp3"
+	case "audio/wav", "audio/x-wav":
+		ext = "wav"
+	case "audio/ogg", "video/ogg":
+		ext = "ogg"
+	case "audio/flac":
+		ext = "flac"
+	}
+	// Use only internal identity and a MIME allowlist, never provider paths or filenames.
+	objectKey := fmt.Sprintf("%s/output/%x/%d/%s/%x.%s", ttl, sha256.Sum256([]byte(fmt.Sprintf("task-artifact-user:%d", task.UserId))), task.ID, artifact.Key, digest.Sum(nil), ext)
+	if prefix := strings.Trim(s.cfg.S3Prefix, "/"); prefix != "" {
+		objectKey = prefix + "/" + objectKey
+	}
+	ref := &StoredArtifactRef{Backend: "s3", Bucket: s.cfg.S3Bucket, ObjectKey: objectKey, MimeType: mt, Size: n, OwnerID: task.UserId, TaskID: task.TaskID, ExpiresAt: expiry}
 	_, err = s.client.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String(ref.Bucket), Key: aws.String(ref.ObjectKey), Body: f, ContentLength: aws.Int64(n), ContentType: aws.String(mt), CacheControl: aws.String("private, no-store")})
 	if err != nil {
 		return nil, err
@@ -261,7 +299,7 @@ func (s *s3ArtifactStore) persist(ctx context.Context, task *model.Task, artifac
 	}
 	_, err = s.client.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String(ref.Bucket), Key: aws.String(s.manifestKey(task, artifact.Key)), Body: bytes.NewReader(data), ContentType: aws.String("application/json")})
 	if err != nil {
-		_, _ = s.client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: aws.String(ref.Bucket), Key: aws.String(ref.ObjectKey)})
+		// A concurrent writer may already reference this content-addressed object; lifecycle cleans orphans.
 		return nil, err
 	}
 	return ref, nil

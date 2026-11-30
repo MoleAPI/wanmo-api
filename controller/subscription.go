@@ -261,6 +261,9 @@ func AdminCreateSubscriptionPlan(c fuego.ContextWithBody[AdminUpsertSubscription
 	if req.Plan.QuotaResetPeriod == model.SubscriptionResetCustom && req.Plan.QuotaResetCustomSeconds <= 0 {
 		return dto.Fail[model.SubscriptionPlan]("Custom reset cycle must be greater than 0 seconds")
 	}
+	if _, err := model.ParseSubscriptionModelCaps(req.Plan.ModelCapsJSON); err != nil {
+		return dto.Fail[model.SubscriptionPlan](err.Error())
+	}
 	if err := model.DB.Create(&req.Plan).Error; err != nil {
 		return dto.Fail[model.SubscriptionPlan](err.Error())
 	}
@@ -327,10 +330,14 @@ func AdminUpdateSubscriptionPlan(c fuego.ContextWithBody[AdminUpsertSubscription
 		return dto.FailMsg("Custom reset cycle must be greater than 0 seconds")
 	}
 
+	if _, err := model.ParseSubscriptionModelCaps(req.Plan.ModelCapsJSON); err != nil {
+		return dto.FailMsg(err.Error())
+	}
 	txErr := model.DB.Transaction(func(tx *gorm.DB) error {
 		// update plan (allow zero values updates with map)
 		updateMap := map[string]any{
 			"tier_key":                   req.Plan.TierKey,
+			"model_caps_json":            req.Plan.ModelCapsJSON,
 			"title":                      req.Plan.Title,
 			"subtitle":                   req.Plan.Subtitle,
 			"price_amount":               req.Plan.PriceAmount,

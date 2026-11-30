@@ -233,6 +233,7 @@ func InitOptionMap() {
 	common.OptionMap["QuotaRemindEnabled"] = strconv.FormatBool(common.QuotaRemindEnabled)
 	common.OptionMap["QuotaRemindThreshold"] = strconv.Itoa(common.QuotaRemindThreshold)
 	common.OptionMap["PreConsumedQuota"] = strconv.Itoa(common.PreConsumedQuota)
+	common.OptionMap[setting.UserRateLimitTiersOption] = setting.UserRateLimitTiersJSON()
 	common.OptionMap["ModelRequestRateLimitCount"] = strconv.Itoa(setting.ModelRequestRateLimitCount)
 	common.OptionMap["ModelRequestRateLimitDurationMinutes"] = strconv.Itoa(setting.ModelRequestRateLimitDurationMinutes)
 	common.OptionMap["ModelRequestRateLimitSuccessCount"] = strconv.Itoa(setting.ModelRequestRateLimitSuccessCount)
@@ -371,6 +372,10 @@ func SyncOptions(frequency int) {
 }
 
 func validateOptionValue(key string, value string) error {
+	if key == setting.UserRateLimitTiersOption {
+		_, err := setting.ParseUserRateLimitTiers(value)
+		return err
+	}
 	if key == ratio_setting.OfficialModelPricingOptionKey {
 		_, err := ratio_setting.ParseOfficialModelPricing(value)
 		return err
@@ -640,6 +645,11 @@ func UpdateOptionsBulk(values map[string]string) error {
 }
 
 func updateOptionMap(key string, value string) (err error) {
+	if key == setting.UserRateLimitTiersOption {
+		if err := setting.UpdateUserRateLimitTiers(value); err != nil {
+			return err
+		}
+	}
 	if key == ratio_setting.OfficialModelPricingOptionKey {
 		if err := ratio_setting.UpdateOfficialModelPricing(value); err != nil {
 			return err

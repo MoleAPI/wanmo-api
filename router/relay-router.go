@@ -169,7 +169,7 @@ func SetRelayRouter(router *gin.Engine, engine *fuego.Engine) {
 	playgroundRouter.Use(middleware.RouteTag("relay"))
 	playgroundRouter.Use(middleware.InflightLimit(middleware.InflightRelay))
 	playgroundRouter.Use(middleware.SystemPerformanceCheck())
-	playgroundRouter.Use(middleware.UserAuth(), middleware.ModelRequestRateLimit(), middleware.Distribute())
+	playgroundRouter.Use(middleware.UserAuth(), middleware.UserRequestRateLimit(), middleware.ModelRequestRateLimit(), middleware.Distribute())
 	pg := dto.NewRouter(engine, playgroundRouter, "Playground", secDashboard())
 	{
 		pg.GinPost("/chat/completions", controller.Playground, dto.GinResp[dto.ChatCompletionResponse]())
@@ -181,7 +181,7 @@ func SetRelayRouter(router *gin.Engine, engine *fuego.Engine) {
 	relayV1Router.Use(middleware.InflightLimit(middleware.InflightRelay))
 	relayV1Router.Use(middleware.SystemPerformanceCheck())
 	relayV1Router.Use(middleware.TokenAuth())
-	relayV1Router.Use(middleware.ModelRequestRateLimit())
+	relayV1Router.Use(middleware.UserRequestRateLimit(), middleware.ModelRequestRateLimit())
 
 	// WebSocket route
 	wsRouter := relayV1Router.Group("")
@@ -282,7 +282,7 @@ func SetRelayRouter(router *gin.Engine, engine *fuego.Engine) {
 	relayGeminiRouter.Use(middleware.InflightLimit(middleware.InflightRelay))
 	relayGeminiRouter.Use(middleware.SystemPerformanceCheck())
 	relayGeminiRouter.Use(middleware.TokenAuth())
-	relayGeminiRouter.Use(middleware.ModelRequestRateLimit())
+	relayGeminiRouter.Use(middleware.UserRequestRateLimit(), middleware.ModelRequestRateLimit())
 	relayGeminiRouter.Use(middleware.Distribute())
 	gemini := dto.NewRouter(engine, relayGeminiRouter, "Relay", secToken())
 	{

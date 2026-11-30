@@ -13,6 +13,7 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/plugins"
+	"github.com/QuantumNous/new-api/setting"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -162,6 +163,10 @@ func TestGeminiRelayHandsLongRunningPredictionToPluginRoute(t *testing.T) {
 }
 
 func setupRelayRouterTestDB(t *testing.T) {
+	savedTiers := setting.UserRateLimitTiersJSON()
+	t.Cleanup(func() { require.NoError(t, setting.UpdateUserRateLimitTiers(savedTiers)) })
+	require.NoError(t, setting.UpdateUserRateLimitTiers(`{"free":{"rpm":100000,"tpm":1000000000000,"concurrency":1000},"payg":{"rpm":100000,"tpm":1000000000000,"concurrency":1000},"subscription":{"rpm":100000,"tpm":1000000000000,"concurrency":1000}}`))
+
 	t.Helper()
 
 	gin.SetMode(gin.TestMode)
@@ -179,7 +184,7 @@ func setupRelayRouterTestDB(t *testing.T) {
 	require.NoError(t, os.Setenv("SQL_DSN", "local"))
 	require.NoError(t, model.InitDB())
 	model.LOG_DB = model.DB
-	require.NoError(t, model.DB.AutoMigrate(&model.User{}, &model.Token{}, &model.Ability{}))
+	require.NoError(t, model.DB.AutoMigrate(&model.User{}, &model.Token{}, &model.Ability{}, &model.SubscriptionPlan{}, &model.UserSubscription{}, &model.TopUp{}))
 
 	t.Cleanup(func() {
 		if sqlDB, err := model.DB.DB(); err == nil {

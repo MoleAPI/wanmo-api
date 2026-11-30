@@ -29,7 +29,7 @@ func SetVideoRouter(router *gin.Engine, engine *fuego.Engine) {
 	videoSubmit := dto.NewRouter(engine, videoSharedRouter.Group("",
 		// Limited on every request, not only plugin-claimed ones: free image models are
 		// unclaimed and ran unlimited here while /v1/images held them to the free tier.
-		middleware.ModelRequestRateLimit(),
+		middleware.UserRequestRateLimit(), middleware.ModelRequestRateLimit(),
 		middleware.PinTaskPluginEndpoint(),
 		middleware.PrepareTaskPluginEndpoint(),
 		middleware.Distribute(),

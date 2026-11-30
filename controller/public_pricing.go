@@ -111,7 +111,7 @@ func (view publicPricingView) offers(m model.Pricing) (*dto.PublicPriceOffer, []
 		if offer, exists := best[tier]; exists {
 			if officialKnown && ratio_setting.ValidOfficialPriceSource(official.SourceURL) && officialComparisonApplies(offer, official) {
 				offer.Comparison = &dto.PublicPriceComparison{
-					Kind: "provider_official", Rates: dto.PublicPriceRates{Input: official.Input, Output: official.Output, CacheRead: official.CacheRead, Fixed: official.Fixed},
+					Kind: "provider_official", Rates: dto.PublicPriceRates{Input: official.Input, Output: official.Output, CacheRead: official.CacheRead, CacheWrite: official.CacheWrite, Fixed: official.Fixed},
 					SourceURL: official.SourceURL, SourceCheckedAt: official.SourceCheckedAt,
 				}
 			}
@@ -127,11 +127,11 @@ func officialComparisonApplies(offer dto.PublicPriceOffer, official ratio_settin
 		if official.Input == nil || official.Output == nil || official.Fixed != nil {
 			return false
 		}
-	} else if official.Fixed == nil || official.Input != nil || official.Output != nil || official.CacheRead != nil {
+	} else if official.Fixed == nil || official.Input != nil || official.Output != nil || official.CacheRead != nil || official.CacheWrite != nil {
 		return false
 	}
 	cheaper := false
-	for _, pair := range [][2]*float64{{offer.Rates.Input, official.Input}, {offer.Rates.Output, official.Output}, {offer.Rates.CacheRead, official.CacheRead}, {offer.Rates.Fixed, official.Fixed}} {
+	for _, pair := range [][2]*float64{{offer.Rates.Input, official.Input}, {offer.Rates.Output, official.Output}, {offer.Rates.Fixed, official.Fixed}} {
 		if pair[0] == nil {
 			continue
 		}
@@ -140,11 +140,19 @@ func officialComparisonApplies(offer dto.PublicPriceOffer, official ratio_settin
 		}
 		cheaper = cheaper || *pair[0] < *pair[1]
 	}
-	// The official registry cannot establish a cache-write reference price.
-	if offer.Rates.CacheWrite != nil {
-		return false
+	if offer.Rates.CacheRead != nil && official.CacheRead != nil {
+		if *offer.Rates.CacheRead > *official.CacheRead {
+			return false
+		}
+		cheaper = cheaper || *offer.Rates.CacheRead < *official.CacheRead
 	}
-	return cheaper || offer.Ratio < 1
+	if offer.Rates.CacheWrite != nil && official.CacheWrite != nil {
+		if *offer.Rates.CacheWrite > *official.CacheWrite {
+			return false
+		}
+		cheaper = cheaper || *offer.Rates.CacheWrite < *official.CacheWrite
+	}
+	return cheaper
 }
 
 func (view publicPricingView) baseRates(m model.Pricing) (rates dto.PublicPriceRates, unit string) {

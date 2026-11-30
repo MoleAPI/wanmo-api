@@ -17,6 +17,7 @@ type OfficialModelPriceEntry struct {
 	Input           *float64 `json:"input,omitempty"`
 	Output          *float64 `json:"output,omitempty"`
 	CacheRead       *float64 `json:"cache_read,omitempty"`
+	CacheWrite      *float64 `json:"cache_write,omitempty"`
 	Fixed           *float64 `json:"fixed,omitempty"`
 	SourceURL       string   `json:"source_url"`
 	SourceCheckedAt string   `json:"source_checked_at"`
@@ -41,7 +42,7 @@ func ParseOfficialModelPricing(value string) (map[string]OfficialModelPriceEntry
 		if strings.TrimSpace(name) == "" || (entry.SourceURL != "" && !ValidOfficialPriceSource(entry.SourceURL)) {
 			return nil, errors.New("official model pricing requires model names and HTTP(S) source URLs")
 		}
-		for _, rate := range []*float64{entry.Input, entry.Output, entry.CacheRead, entry.Fixed} {
+		for _, rate := range []*float64{entry.Input, entry.Output, entry.CacheRead, entry.CacheWrite, entry.Fixed} {
 			if rate != nil && (*rate < 0 || math.IsNaN(*rate) || math.IsInf(*rate, 0)) {
 				return nil, errors.New("official model rates must be finite and non-negative")
 			}

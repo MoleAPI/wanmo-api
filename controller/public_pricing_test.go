@@ -102,7 +102,7 @@ func TestPublicPricingOfficialComparisonAndExplicitTiers(t *testing.T) {
 	assert.Nil(t, cheapest.Comparison, "a reference must have a live route")
 	input, output, cache, fixed := 4.0, 12.0, .4, .5
 	assert.True(t, officialComparisonApplies(dto.PublicPriceOffer{Unit: "usd_per_call", Ratio: .5, Rates: dto.PublicPriceRates{Fixed: &cache}}, ratio_setting.OfficialModelPriceEntry{Fixed: &fixed}))
-	assert.True(t, officialComparisonApplies(dto.PublicPriceOffer{Unit: "usd_per_million_tokens", Ratio: .5, Rates: dto.PublicPriceRates{Input: &input, Output: &output, CacheRead: &cache}}, ratio_setting.OfficialModelPriceEntry{Input: &input, Output: &output, CacheRead: &cache}))
+	assert.False(t, officialComparisonApplies(dto.PublicPriceOffer{Unit: "usd_per_million_tokens", Ratio: .5, Rates: dto.PublicPriceRates{Input: &input, Output: &output, CacheRead: &cache}}, ratio_setting.OfficialModelPriceEntry{Input: &input, Output: &output, CacheRead: &cache}))
 	assert.False(t, officialComparisonApplies(dto.PublicPriceOffer{Unit: "usd_per_million_tokens", Ratio: 1, Rates: dto.PublicPriceRates{Input: &input, Output: &output}}, ratio_setting.OfficialModelPriceEntry{Input: &input, Output: &output}))
 }
 
@@ -148,4 +148,33 @@ func TestOfficialPricingOptionsPersistenceSyncAndRedaction(t *testing.T) {
 			assert.Contains(t, recorder.Body.String(), key)
 		})
 	}
+}
+
+func TestOfficialCacheWriteComparison(t *testing.T) {
+	saved := ratio_setting.OfficialModelPricingJSON()
+	t.Cleanup(func() { require.NoError(t, ratio_setting.UpdateOfficialModelPricing(saved)) })
+	require.NoError(t, ratio_setting.UpdateOfficialModelPricing(`{"cache-write-copy":{"input":4,"output":12,"cache_write":6,"source_url":"https://maker.example/pricing"}}`))
+	cacheRatio := 2.5
+	view := publicPricingView{ratios: map[string]float64{"default": .5}, usable: map[string]string{"default": "Default"}, usdPerMillion: 2}
+	best, _ := view.offers(model.Pricing{ModelName: "cache-write-copy", Online: true, HasPublicBaseRate: true, ModelRatio: 2, CompletionRatio: 3, CreateCacheRatio: &cacheRatio, PublicPriceRoutes: map[string]model.PublicPriceRoute{"default": {FlatRate: true}}})
+	require.NotNil(t, best)
+	require.NotNil(t, best.Comparison)
+	assert.Equal(t, "provider_official", best.Comparison.Kind)
+	require.NotNil(t, best.Comparison.Rates.CacheWrite)
+	assert.Equal(t, 6.0, *best.Comparison.Rates.CacheWrite)
+
+	input, output, cheap, write, high := 4.0, 12.0, 2.0, 5.0, 6.0
+	offer := dto.PublicPriceOffer{Unit: "usd_per_million_tokens", Ratio: 0.5, Rates: dto.PublicPriceRates{Input: &cheap, Output: &output, CacheWrite: &write}}
+	official := ratio_setting.OfficialModelPriceEntry{Input: &input, Output: &output, CacheWrite: &high}
+	assert.True(t, officialComparisonApplies(offer, official))
+	official.CacheWrite = nil
+	assert.True(t, officialComparisonApplies(offer, official))
+	official.CacheWrite = &cheap
+	assert.False(t, officialComparisonApplies(offer, official))
+	official.CacheWrite = &write
+	assert.True(t, officialComparisonApplies(offer, official))
+	_, err := ratio_setting.ParseOfficialModelPricing(`{"x":{"cache_write":-1}}`)
+	require.Error(t, err)
+	_, err = ratio_setting.ParseOfficialModelPricing(`{"x":{"cache_write":0}}`)
+	require.NoError(t, err)
 }

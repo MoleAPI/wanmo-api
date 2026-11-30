@@ -119,6 +119,9 @@ func taskIsSubscription(task *model.Task) bool {
 // taskAdjustFunding 调整任务的资金来源（钱包或订阅），delta > 0 表示扣费，delta < 0 表示退还。
 func taskAdjustFunding(task *model.Task, delta int) error {
 	if taskIsSubscription(task) {
+		if task.PrivateData.SubscriptionRequestID != "" {
+			return model.AdjustSubscriptionRequest(task.PrivateData.SubscriptionRequestID, int64(delta))
+		}
 		return model.PostConsumeUserSubscriptionDelta(task.PrivateData.SubscriptionId, int64(delta))
 	}
 	if delta > 0 {
@@ -271,7 +274,13 @@ func RefundTaskQuota(ctx context.Context, task *model.Task, reason string) bool 
 	}
 
 	// 1. 退还资金来源（钱包或订阅）
-	if err := taskAdjustFunding(task, -quota); err != nil {
+	var fundingErr error
+	if taskIsSubscription(task) && task.PrivateData.SubscriptionRequestID != "" {
+		fundingErr = model.RefundSubscriptionPreConsume(task.PrivateData.SubscriptionRequestID)
+	} else {
+		fundingErr = taskAdjustFunding(task, -quota)
+	}
+	if err := fundingErr; err != nil {
 		logger.LogWarn(ctx, fmt.Sprintf("failed to refund funding source task %s: %s", task.TaskID, err.Error()))
 		return false
 	}

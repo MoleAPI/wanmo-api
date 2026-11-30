@@ -688,6 +688,7 @@ func canManageTargetRole(myRole int, targetRole int) bool {
 // Read actions and the bot's rate-limit action are unaffected; a real dashboard
 // session still performs all of these normally.
 var patDeniedManageActions = map[string]bool{
+	"set_rate_limit_tier":            true,
 	"delete":                         true,
 	"promote":                        true,
 	"demote":                         true,
@@ -1517,6 +1518,27 @@ func ManageUser(c fuego.ContextWithBody[dto.ManageRequest]) (*dto.Response[dto.M
 		return dto.Fail[dto.ManageUserData]("Unauthorized, insufficient privileges")
 	}
 	switch req.Action {
+	case "set_rate_limit_tier":
+		if user.DeletedAt.Valid {
+			return dto.Fail[dto.ManageUserData]("User does not exist")
+		}
+		if req.RateLimitTierOverride == nil {
+			return dto.Fail[dto.ManageUserData]("Invalid parameters")
+		}
+		tierKey := *req.RateLimitTierOverride
+		if _, exists := setting.FindUserRateLimitTier(tierKey); tierKey != "" && !exists {
+			return dto.Fail[dto.ManageUserData]("Invalid parameters")
+		}
+		s := user.GetSetting()
+		previous := s.RateLimitTierOverride
+		s.RateLimitTierOverride = tierKey
+		if err := model.UpdateUserSetting(user.Id, s); err != nil {
+			return dto.Fail[dto.ManageUserData](err.Error())
+		}
+		recordManageAuditFor(ginCtx, user.Id, "user.manage", map[string]any{
+			"action": req.Action, "from": previous, "to": tierKey,
+		})
+		return dto.Ok(dto.ManageUserData{Role: user.Role, Status: user.Status})
 	case "disable":
 		user.Status = common.UserStatusDisabled
 		if user.Role == common.RoleRootUser {

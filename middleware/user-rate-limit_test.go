@@ -15,6 +15,7 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/setting"
+	"github.com/QuantumNous/new-api/types"
 	"github.com/alicebob/miniredis/v2"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
@@ -124,6 +125,7 @@ func TestUserRateRedisAtomicPath(t *testing.T) {
 
 func TestUserRateTiersHeadersFailureAndFallback(t *testing.T) {
 	savedDB, savedRedis, savedRDB := model.DB, common.RedisEnabled, common.RDB
+	common.RedisEnabled = false
 	saved := setting.UserRateLimitTiersJSON()
 	t.Cleanup(func() {
 		model.DB = savedDB
@@ -159,6 +161,38 @@ func TestUserRateTiersHeadersFailureAndFallback(t *testing.T) {
 	tier, err = resolveUserRateTier(c)
 	require.NoError(t, err)
 	assert.EqualValues(t, 9, tier.RPM)
+	// A stored admin override beats an active subscription and wallet balance.
+	user := model.User{Id: 12345, Username: "tier-user", Setting: `{"language":"ja","rate_limit_tier_override":"free"}`}
+	require.NoError(t, db.Create(&user).Error)
+	common.SetContextKey(c, constant.ContextKeyUserQuota, 1)
+	tier, err = resolveUserRateTier(c)
+	require.NoError(t, err)
+	assert.EqualValues(t, 3, tier.RPM)
+	for _, raw := range []string{`{"rate_limit_tier_override":"missing"}`, `{"rate_limit_tier_override":""}`, `{"language":"ja"}`, ""} {
+		require.NoError(t, db.Model(&user).Update("setting", raw).Error)
+		tier, err = resolveUserRateTier(c)
+		require.NoError(t, err)
+		assert.EqualValues(t, 9, tier.RPM, raw)
+	}
+	// Request settings use the current tier map, including hot reloads and removals.
+	for _, tc := range []struct {
+		key string
+		rpm int64
+	}{{"free", 3}, {"missing", 9}, {"", 9}} {
+		common.SetContextKey(c, constant.ContextKeyUserSetting, types.UserSetting{RateLimitTierOverride: tc.key})
+		tier, err = resolveUserRateTier(c)
+		require.NoError(t, err)
+		assert.Equal(t, tc.rpm, tier.RPM)
+	}
+	common.SetContextKey(c, constant.ContextKeyUserSetting, types.UserSetting{RateLimitTierOverride: "pro"})
+	require.NoError(t, setting.UpdateUserRateLimitTiers(`{"free":{"rpm":3,"tpm":10000,"concurrency":1},"payg":{"rpm":5,"tpm":20000,"concurrency":2},"subscription":{"rpm":8,"tpm":30000,"concurrency":3},"pro":{"rpm":12,"tpm":40000,"concurrency":4}}`))
+	tier, err = resolveUserRateTier(c)
+	require.NoError(t, err)
+	assert.EqualValues(t, 12, tier.RPM)
+	require.NoError(t, setting.UpdateUserRateLimitTiers(`{"free":{"rpm":3,"tpm":10000,"concurrency":1},"payg":{"rpm":5,"tpm":20000,"concurrency":2},"subscription":{"rpm":8,"tpm":30000,"concurrency":3}}`))
+	tier, err = resolveUserRateTier(c)
+	require.NoError(t, err)
+	assert.EqualValues(t, 8, tier.RPM)
 	// An unavailable Redis uses the same local admission and deferred completion.
 	common.RedisEnabled = true
 	common.RDB = redis.NewClient(&redis.Options{Addr: "127.0.0.1:1", MaxRetries: -1, DialTimeout: time.Millisecond})

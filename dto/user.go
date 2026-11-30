@@ -70,11 +70,12 @@ type UpdateUserSettingRequest struct {
 
 // ManageRequest is the request body for POST /api/user/manage.
 type ManageRequest struct {
-	Id     int      `json:"id"`
-	Action string   `json:"action"`
-	Value  int      `json:"value"`
-	Mode   string   `json:"mode"`
-	Groups []string `json:"groups"` // for action=set_usable_groups
+	RateLimitTierOverride *string  `json:"rate_limit_tier_override,omitempty"` // for action=set_rate_limit_tier; empty clears the override
+	Id                    int      `json:"id"`
+	Action                string   `json:"action"`
+	Value                 int      `json:"value"`
+	Mode                  string   `json:"mode"`
+	Groups                []string `json:"groups"` // for action=set_usable_groups
 }
 
 // ManageUserData is the response data for POST /api/user/manage.

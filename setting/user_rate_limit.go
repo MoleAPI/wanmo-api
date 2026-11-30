@@ -67,3 +67,10 @@ func GetUserRateLimitTier(key string) UserRateLimitTier {
 	}
 	return userRateTiers.tiers["subscription"]
 }
+
+func FindUserRateLimitTier(key string) (UserRateLimitTier, bool) {
+	userRateTiers.RLock()
+	defer userRateTiers.RUnlock()
+	tier, ok := userRateTiers.tiers[key]
+	return tier, ok
+}

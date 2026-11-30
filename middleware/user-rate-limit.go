@@ -17,6 +17,7 @@ import (
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/tokenkit"
+	"github.com/QuantumNous/new-api/types"
 	"github.com/gin-gonic/gin"
 	"github.com/go-redis/redis/v8"
 )
@@ -134,6 +135,19 @@ func userRateKeys(user int) []string {
 }
 
 func resolveUserRateTier(c *gin.Context) (setting.UserRateLimitTier, error) {
+	userSetting, ok := common.GetContextKeyType[types.UserSetting](c, constant.ContextKeyUserSetting)
+	if !ok {
+		var err error
+		userSetting, err = model.GetUserSetting(c.GetInt("id"), false)
+		if err != nil {
+			return setting.UserRateLimitTier{}, err
+		}
+	}
+	if userSetting.RateLimitTierOverride != "" {
+		if tier, exists := setting.FindUserRateLimitTier(userSetting.RateLimitTierOverride); exists {
+			return tier, nil
+		}
+	}
 	var plan model.SubscriptionPlan
 	now := time.Now().Unix()
 	result := model.DB.Model(&model.SubscriptionPlan{}).Select("subscription_plans.*").

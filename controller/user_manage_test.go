@@ -15,6 +15,7 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/service/authz"
+	"github.com/QuantumNous/new-api/setting"
 
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
@@ -238,4 +239,63 @@ func createQuotaTestOperator(t *testing.T, db *gorm.DB, role int) model.User {
 	operator := model.User{Id: 9999, Username: "root-operator", Password: "root-operator-hash", Role: role, Status: common.UserStatusEnabled, AuthVersion: 1, AffCode: "root-operator-aff"}
 	require.NoError(t, db.Create(&operator).Error)
 	return operator
+}
+
+func TestManageUserRateLimitTierOverride(t *testing.T) {
+	db := setupManageUserTestDB(t)
+	createQuotaTestOperator(t, db, common.RoleRootUser)
+	saved := setting.UserRateLimitTiersJSON()
+	t.Cleanup(func() { require.NoError(t, setting.UpdateUserRateLimitTiers(saved)) })
+	require.NoError(t, setting.UpdateUserRateLimitTiers(`{"free":{"rpm":3,"tpm":100,"concurrency":1},"payg":{"rpm":5,"tpm":200,"concurrency":2},"subscription":{"rpm":8,"tpm":300,"concurrency":3},"custom":{"rpm":1,"tpm":50,"concurrency":1}}`))
+	user := model.User{Username: "managed-tier-user", Role: common.RoleCommonUser, Status: common.UserStatusEnabled, Setting: `{"language":"ja","unlimited_free_models":true}`}
+	require.NoError(t, db.Create(&user).Error)
+	for _, tc := range []struct {
+		field   string
+		want    string
+		success bool
+	}{
+		{`,"rate_limit_tier_override":"custom"`, "custom", true},
+		{`,"rate_limit_tier_override":"unknown"`, "custom", false},
+		{"", "custom", false},
+		{`,"rate_limit_tier_override":null`, "custom", false},
+		{`,"rate_limit_tier_override":42`, "custom", false},
+		{`,"rate_limit_tier_override":""`, "", true},
+	} {
+		recorder := performManageUserRequest(t, fmt.Sprintf(`{"id":%d,"action":"set_rate_limit_tier"%s}`, user.Id, tc.field))
+		assert.Contains(t, recorder.Body.String(), fmt.Sprintf(`"success":%t`, tc.success))
+		var stored model.User
+		require.NoError(t, db.First(&stored, user.Id).Error)
+		assert.Equal(t, tc.want, stored.GetSetting().RateLimitTierOverride)
+		assert.Equal(t, "ja", stored.GetSetting().Language)
+		assert.True(t, stored.GetSetting().UnlimitedFreeModels)
+	}
+	var audits []model.AuditLog
+	require.NoError(t, model.LOG_DB.Where("action = ?", "user.manage").Order("id asc").Find(&audits).Error)
+	require.Len(t, audits, 2)
+	for i, want := range []string{"custom", ""} {
+		assert.Equal(t, 9999, audits[i].UserId)
+		require.NotNil(t, audits[i].Other.Op)
+		encoded, err := common.Marshal(audits[i].Other.Op.Params["to"])
+		require.NoError(t, err)
+		assert.JSONEq(t, fmt.Sprintf(`%q`, want), string(encoded))
+		assert.Contains(t, audits[i].Content, "set_rate_limit_tier")
+	}
+	for _, credentialFlag := range []string{"use_access_token", "authenticated_via_bot_token"} {
+		engine := gin.New()
+		engine.Use(func(c *gin.Context) {
+			c.Set("id", 9999)
+			c.Set("role", common.RoleRootUser)
+			c.Set(credentialFlag, true)
+		})
+		router := dto.NewRouter(nil, engine.Group("/api/user"), "User")
+		dto.PostB(router, "/manage", ManageUser)
+		response := httptest.NewRecorder()
+		request := httptest.NewRequest(http.MethodPost, "/api/user/manage", strings.NewReader(fmt.Sprintf(`{"id":%d,"action":"set_rate_limit_tier","rate_limit_tier_override":"custom"}`, user.Id)))
+		request.Header.Set("Content-Type", "application/json")
+		engine.ServeHTTP(response, request)
+		assert.Contains(t, response.Body.String(), `"success":false`, credentialFlag)
+	}
+	var unchanged model.User
+	require.NoError(t, db.First(&unchanged, user.Id).Error)
+	assert.Empty(t, unchanged.GetSetting().RateLimitTierOverride)
 }

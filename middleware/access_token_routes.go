@@ -323,6 +323,7 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 	"DELETE /api/deployments/:id":                       accessTokenScopeRule("deployment:write"),
 
 	// prod-only routes; admin, bot and sign-in flow routes take no access token
+	"GET /api/admin/attribution/summary":           accessTokenSessionRule,
 	"GET /api/channel/diagnostics":                 accessTokenSessionRule,
 	"GET /api/channel/diagnostics/stats":           accessTokenSessionRule,
 	"GET /api/channel/diagnostics/prompt_capacity": accessTokenSessionRule,

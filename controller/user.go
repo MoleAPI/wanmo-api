@@ -900,6 +900,7 @@ func GetSelf(c fuego.ContextNoBody) (*dto.Response[dto.UserSelfData], error) {
 		AffHistoryQuota:           user.AffHistoryQuota,
 		AffCommissionRate:         effectiveCommissionRate(user.ReferralCommissionPercent),
 		TopUpBonusPercent:         effectiveTopUpBonus(user.TopUpBonusPercent),
+		EnterpriseVerified:        user.EnterpriseVerified,
 		AffCommissionMaxRecharges: common.ReferralCommissionMaxRecharges,
 		InviterId:                 user.InviterId,
 		LinuxDOId:                 user.LinuxDOId,

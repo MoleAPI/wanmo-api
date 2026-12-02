@@ -173,6 +173,7 @@ type UserSelfData struct {
 	// Negotiated enterprise top-up bonus, 0 when the account has none. Also what
 	// the dashboard keys the partner-only gift card section off.
 	TopUpBonusPercent         float64 `json:"topup_bonus_percent"`
+	EnterpriseVerified        bool    `json:"enterprise_verified"`
 	AffCommissionMaxRecharges int     `json:"aff_commission_max_recharges"`
 	InviterId                 int     `json:"inviter_id"`
 	LinuxDOId                 string  `json:"linux_do_id"`

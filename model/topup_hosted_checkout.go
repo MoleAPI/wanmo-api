@@ -173,9 +173,6 @@ func RechargeHostedCheckout(provider string, label string, referenceId string, p
 		topUp.CompleteTime = common.GetTimestamp()
 		topUp.Status = common.TopUpStatusSuccess
 		topUp.ProviderPaymentId = providerPaymentId
-		if err := tx.Save(topUp).Error; err != nil {
-			return err
-		}
 
 		quota, err = common.WalletQuotaFromDecimalStrict(
 			decimal.NewFromFloat(topUp.Money).Mul(decimal.NewFromFloat(common.QuotaPerUnit)),
@@ -183,7 +180,12 @@ func RechargeHostedCheckout(provider string, label string, referenceId string, p
 		if err != nil || quota <= 0 {
 			return ErrInvalidTopUpQuota
 		}
+		quota = applyPublicTopUpBonus(quota, topUp.PublicBonusRate)
 		quota, bonusPercent = applyTopUpBonus(tx, topUp.UserId, quota)
+		topUp.CreditedQuota = int64(quota)
+		if err := tx.Save(topUp).Error; err != nil {
+			return err
+		}
 		return creditTopUpQuota(tx, topUp.UserId, quota, nil)
 	})
 

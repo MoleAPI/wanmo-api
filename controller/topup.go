@@ -189,6 +189,9 @@ func GetTopUpInfo(c fuego.ContextNoBody) (*dto.Response[dto.TopUpInfoData], erro
 	}
 
 	data := dto.TopUpInfoData{
+		AmountBonus:                   operation_setting.GetTopupBonusMapForAPI(),
+		PartnerInvoiceFeePercent:      operation_setting.GetPartnerInvoiceFeePercent(),
+		PartnerInvoiceWaiveMinUSD:     operation_setting.GetPartnerInvoiceWaiveMinUSD(),
 		EnableOnlineTopup:             enableEpay,
 		EnableStripeTopup:             isStripeTopUpEnabled(),
 		EnableCreemTopup:              isCreemTopUpEnabled(),
@@ -492,7 +495,10 @@ func RequestEpay(c fuego.ContextWithBody[dto.EpayRequest]) (*dto.Response[dto.Ep
 	if err != nil {
 		return dto.Fail[dto.EpayPayResponse]("Failed to get user group")
 	}
-	payMoney := getPayMoney(req.Amount, group)
+	payMoney, invoiceFeeRate, err := partnerInvoicePrice(id, getPayMoney(req.Amount, group), amount, req.NeedInvoice)
+	if err != nil {
+		return dto.Fail[dto.EpayPayResponse](err.Error())
+	}
 	if payMoney < 0.01 || math.IsNaN(payMoney) || math.IsInf(payMoney, 0) {
 		return dto.Fail[dto.EpayPayResponse]("Top-up amount is too low")
 	}
@@ -534,6 +540,8 @@ func RequestEpay(c fuego.ContextWithBody[dto.EpayRequest]) (*dto.Response[dto.Ep
 		TradeNo:         tradeNo,
 		PaymentMethod:   req.PaymentMethod,
 		PaymentProvider: model.PaymentProviderEpay,
+		NeedInvoice:     req.NeedInvoice,
+		InvoiceFeeRate:  invoiceFeeRate,
 		CreateTime:      time.Now().Unix(),
 		Status:          common.TopUpStatusPending,
 	}
@@ -636,8 +644,15 @@ func RequestAmount(c fuego.ContextWithBody[dto.AmountRequest]) (*dto.Response[st
 	if err != nil {
 		return dto.Fail[string]("Failed to get user group")
 	}
-	payMoney := getPayMoney(req.Amount, group)
-	if payMoney <= 0.01 {
+	amountUSD, err := normalizeCurrencyTopUpAmount(req.Amount)
+	if err != nil {
+		return dto.Fail[string](err.Error())
+	}
+	payMoney, _, err := partnerInvoicePrice(id, getPayMoney(req.Amount, group), amountUSD, req.NeedInvoice)
+	if err != nil {
+		return dto.Fail[string](err.Error())
+	}
+	if payMoney < 0.01 {
 		return dto.Fail[string]("Top-up amount is too low")
 	}
 	return dto.Ok(strconv.FormatFloat(payMoney, 'f', 2, 64))
@@ -701,4 +716,29 @@ func AdminCompleteTopUp(c fuego.ContextWithBody[dto.AdminCompleteTopupRequest]) 
 		return dto.FailMsg(err.Error())
 	}
 	return dto.Msg("")
+}
+
+func applyPartnerInvoiceFee(basePayMoney float64, amountUSD int64, needInvoice bool, enterpriseVerified bool) (float64, float64) {
+	if !needInvoice || (enterpriseVerified && float64(amountUSD) >= operation_setting.GetPartnerInvoiceWaiveMinUSD()) {
+		return basePayMoney, 0
+	}
+	rate := operation_setting.GetPartnerInvoiceFeePercent()
+	if rate <= 0 {
+		return basePayMoney, 0
+	}
+	money := decimal.NewFromFloat(basePayMoney).Mul(decimal.NewFromInt(1).Add(decimal.NewFromFloat(rate))).RoundCeil(2)
+	return money.InexactFloat64(), rate
+}
+
+func partnerInvoicePrice(userID int, basePayMoney float64, amountUSD int64, needInvoice bool) (float64, float64, error) {
+	if math.IsNaN(basePayMoney) || math.IsInf(basePayMoney, 0) || basePayMoney <= 0 {
+		return 0, 0, errors.New("Invalid top-up amount")
+	}
+	basePayMoney = decimal.NewFromFloat(basePayMoney).Round(2).InexactFloat64()
+	var user model.User
+	if err := model.DB.Select("enterprise_verified").First(&user, userID).Error; err != nil {
+		return 0, 0, err
+	}
+	money, rate := applyPartnerInvoiceFee(basePayMoney, amountUSD, needInvoice, user.EnterpriseVerified)
+	return money, rate, nil
 }

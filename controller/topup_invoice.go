@@ -25,26 +25,30 @@ import (
 )
 
 type topUpInvoiceView struct {
-	SystemName      string                    `json:"system_name"`
-	InvoiceNo       string                    `json:"invoice_no"`
-	InvoiceURL      string                    `json:"invoice_url,omitempty"`
-	Details         model.TopUpInvoiceDetails `json:"invoice_details"`
-	CustomerName    string                    `json:"customer_name"`
-	CustomerEmail   string                    `json:"customer_email"`
-	CustomerCompany string                    `json:"customer_company"`
-	CustomerTaxID   string                    `json:"customer_tax_id"`
-	CustomerAddress string                    `json:"customer_address"`
-	TradeNo         string                    `json:"trade_no"`
-	GatewayTradeNo  string                    `json:"gateway_trade_no"`
-	PaymentMethod   string                    `json:"payment_method"`
-	PaymentProvider string                    `json:"payment_provider"`
-	TopUpAmount     string                    `json:"top_up_amount"`
-	CreditedQuota   string                    `json:"credited_quota"`
-	PaidAmount      string                    `json:"paid_amount"`
-	CreatedAt       string                    `json:"created_at"`
-	CompletedAt     string                    `json:"completed_at"`
-	IssuedAt        string                    `json:"issued_at"`
-	CanEdit         bool                      `json:"can_edit"`
+	NeedInvoice            bool                      `json:"need_invoice"`
+	InvoiceFeeRate         float64                   `json:"invoice_fee_rate"`
+	PartnerInvoiceEligible bool                      `json:"partner_invoice_eligible"`
+	InvoiceStatus          string                    `json:"invoice_status"`
+	SystemName             string                    `json:"system_name"`
+	InvoiceNo              string                    `json:"invoice_no"`
+	InvoiceURL             string                    `json:"invoice_url,omitempty"`
+	Details                model.TopUpInvoiceDetails `json:"invoice_details"`
+	CustomerName           string                    `json:"customer_name"`
+	CustomerEmail          string                    `json:"customer_email"`
+	CustomerCompany        string                    `json:"customer_company"`
+	CustomerTaxID          string                    `json:"customer_tax_id"`
+	CustomerAddress        string                    `json:"customer_address"`
+	TradeNo                string                    `json:"trade_no"`
+	GatewayTradeNo         string                    `json:"gateway_trade_no"`
+	PaymentMethod          string                    `json:"payment_method"`
+	PaymentProvider        string                    `json:"payment_provider"`
+	TopUpAmount            string                    `json:"top_up_amount"`
+	CreditedQuota          string                    `json:"credited_quota"`
+	PaidAmount             string                    `json:"paid_amount"`
+	CreatedAt              string                    `json:"created_at"`
+	CompletedAt            string                    `json:"completed_at"`
+	IssuedAt               string                    `json:"issued_at"`
+	CanEdit                bool                      `json:"can_edit"`
 }
 
 var topUpReceiptHTML = template.Must(template.New("payment-receipt").Parse(`<!doctype html>
@@ -261,19 +265,31 @@ func newTopUpInvoiceView(order *model.TopUp) topUpInvoiceView {
 	if paid > 0 && !math.IsInf(paid, 0) {
 		paidAmount = strings.TrimSpace(strings.ToUpper(order.CheckoutCurrency) + " " + strconv.FormatFloat(paid, 'f', -1, 64))
 	}
+	invoiceStatus := "receipt"
+	partner := order.PaymentProvider == model.PaymentProviderEpay || order.PaymentProvider == model.PaymentProviderLanTu
+	if partner {
+		invoiceStatus = "not_requested_non_retroactive"
+		if order.NeedInvoice {
+			invoiceStatus = "requested"
+		}
+	}
 	return topUpInvoiceView{
-		SystemName:      common.SystemName,
-		InvoiceNo:       fmt.Sprintf("REC-%d", order.Id),
-		TradeNo:         order.TradeNo,
-		GatewayTradeNo:  order.ProviderPaymentId,
-		PaymentMethod:   order.PaymentMethod,
-		PaymentProvider: order.PaymentProvider,
-		TopUpAmount:     strconv.FormatInt(order.Amount, 10),
-		CreditedQuota:   strconv.FormatInt(order.CreditedQuota, 10),
-		PaidAmount:      paidAmount,
-		CreatedAt:       topUpInvoiceTime(order.CreateTime),
-		CompletedAt:     topUpInvoiceTime(order.CompleteTime),
-		IssuedAt:        topUpInvoiceTime(order.CompleteTime),
+		NeedInvoice:            order.NeedInvoice,
+		InvoiceFeeRate:         order.InvoiceFeeRate,
+		PartnerInvoiceEligible: partner && order.NeedInvoice,
+		InvoiceStatus:          invoiceStatus,
+		SystemName:             common.SystemName,
+		InvoiceNo:              fmt.Sprintf("REC-%d", order.Id),
+		TradeNo:                order.TradeNo,
+		GatewayTradeNo:         order.ProviderPaymentId,
+		PaymentMethod:          order.PaymentMethod,
+		PaymentProvider:        order.PaymentProvider,
+		TopUpAmount:            strconv.FormatInt(order.Amount, 10),
+		CreditedQuota:          strconv.FormatInt(order.CreditedQuota, 10),
+		PaidAmount:             paidAmount,
+		CreatedAt:              topUpInvoiceTime(order.CreateTime),
+		CompletedAt:            topUpInvoiceTime(order.CompleteTime),
+		IssuedAt:               topUpInvoiceTime(order.CompleteTime),
 	}
 }
 
@@ -291,7 +307,7 @@ func (view topUpInvoiceView) Fields() [][2]string {
 		{"Tax / VAT ID", view.CustomerTaxID}, {"Billing Address", view.CustomerAddress},
 		{"Order No.", view.TradeNo}, {"Gateway Order No.", view.GatewayTradeNo},
 		{"Payment Provider", view.PaymentProvider}, {"Payment Method", view.PaymentMethod},
-		{"Top-up Amount", view.TopUpAmount}, {"Credited Quota", view.CreditedQuota}, {"Paid Amount", view.PaidAmount},
+		{"Invoice Status", view.InvoiceStatus}, {"Top-up Amount", view.TopUpAmount}, {"Credited Quota", view.CreditedQuota}, {"Paid Amount", view.PaidAmount},
 	}
 }
 

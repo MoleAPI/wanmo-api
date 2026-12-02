@@ -8,12 +8,16 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/logger"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 
 	"github.com/shopspring/decimal"
 	"gorm.io/gorm"
 )
 
 type TopUp struct {
+	PublicBonusRate float64 `json:"public_bonus_rate" gorm:"default:0"`
+	NeedInvoice     bool    `json:"need_invoice" gorm:"default:false"`
+	InvoiceFeeRate  float64 `json:"invoice_fee_rate" gorm:"default:0"`
 	Id              int     `json:"id"`
 	UserId          int     `json:"user_id" gorm:"index"`
 	Amount          int64   `json:"amount"`
@@ -100,9 +104,50 @@ var (
 )
 
 func (topUp *TopUp) Insert() error {
-	var err error
-	err = DB.Create(topUp).Error
-	return err
+	if common.QuotaPerUnit <= 0 || math.IsNaN(common.QuotaPerUnit) || math.IsInf(common.QuotaPerUnit, 0) ||
+		topUp.Amount <= 0 || topUp.Money <= 0 || math.IsNaN(topUp.Money) || math.IsInf(topUp.Money, 0) {
+		return ErrInvalidTopUpQuota
+	}
+	// All wallet checkout providers use this entry point; subscription ledger rows do not.
+	amountUSD := topUp.Amount
+	base := decimal.NewFromInt(topUp.Amount).Mul(decimal.NewFromFloat(common.QuotaPerUnit))
+	switch topUp.PaymentProvider {
+	case PaymentProviderCreem:
+		base = decimal.NewFromInt(topUp.Amount)
+		amountUSD = base.Div(decimal.NewFromFloat(common.QuotaPerUnit)).Floor().IntPart()
+	case PaymentProviderStripe, PaymentProviderNowPayments, PaymentProviderDeloPay, PaymentProviderFreemius, PaymentProviderDigistore:
+		base = decimal.NewFromFloat(topUp.Money).Mul(decimal.NewFromFloat(common.QuotaPerUnit))
+	}
+	rate, err := operation_setting.GetTopupBonusRateChecked(amountUSD)
+	if err != nil {
+		return err
+	}
+	topUp.PublicBonusRate = rate
+	quota, err := common.WalletQuotaFromDecimalStrict(base)
+	if err != nil || quota <= 0 {
+		return ErrInvalidTopUpQuota
+	}
+	if err := ValidateTopUpQuotaCapacity(topUp.UserId, quota, rate); err != nil {
+		return err
+	}
+	return DB.Create(topUp).Error
+}
+
+func publicTopUpQuota(baseQuota int, rate float64) (int, error) {
+	if baseQuota <= 0 || math.IsNaN(rate) || math.IsInf(rate, 0) || rate < 0 || rate > 1 {
+		return 0, ErrInvalidTopUpQuota
+	}
+	base := decimal.NewFromInt(int64(baseQuota))
+	return common.WalletQuotaFromDecimalStrict(base.Add(base.Mul(decimal.NewFromFloat(rate)).Round(0)))
+}
+
+func applyPublicTopUpBonus(baseQuota int, rate float64) int {
+	quota, err := publicTopUpQuota(baseQuota, rate)
+	if err != nil {
+		common.SysError(common.LogText("public top-up bonus invalid or overflowing; crediting base amount"))
+		return baseQuota
+	}
+	return quota
 }
 
 func topUpQuotaMaxCurrent(creditedQuota int) (int, error) {
@@ -159,7 +204,7 @@ func applyTopUpBonus(tx *gorm.DB, userId int, baseQuota int) (int, float64) {
 
 	bonused, err := common.WalletQuotaFromDecimalStrict(
 		decimal.NewFromInt(int64(baseQuota)).
-			Mul(decimal.NewFromFloat(1 + percent/100)),
+			Mul(decimal.NewFromInt(1).Add(decimal.NewFromFloat(percent).Div(decimal.NewFromInt(100)))),
 	)
 	// Out of range means the bonus alone would breach the wallet ceiling. Credit
 	// the base rather than nothing: the customer paid for that much.
@@ -188,8 +233,38 @@ func withTopUpBonus(message *common.Message, percent float64) *common.Message {
 // The bonus is applied here too, so checkout is judged on the same number
 // settlement will credit: a partner near the ceiling would otherwise pass
 // checkout, pay, and only then have settlement rejected.
-func ValidateTopUpQuotaCapacity(userId int, creditedQuota int) error {
-	creditedQuota, _ = applyTopUpBonus(DB, userId, creditedQuota)
+func ValidateTopUpQuotaCapacity(userId int, creditedQuota int, publicBonusRates ...float64) error {
+	var rate float64
+	var err error
+	if len(publicBonusRates) > 0 {
+		rate = publicBonusRates[0]
+	} else {
+		if common.QuotaPerUnit <= 0 || math.IsNaN(common.QuotaPerUnit) || math.IsInf(common.QuotaPerUnit, 0) {
+			return ErrInvalidTopUpQuota
+		}
+		amountUSD := decimal.NewFromInt(int64(creditedQuota)).Div(decimal.NewFromFloat(common.QuotaPerUnit)).Floor().IntPart()
+		rate, err = operation_setting.GetTopupBonusRateChecked(amountUSD)
+		if err != nil {
+			return err
+		}
+	}
+	creditedQuota, err = publicTopUpQuota(creditedQuota, rate)
+	if err != nil {
+		return err
+	}
+	var bonusUser User
+	if err := DB.Select("topup_bonus_percent").First(&bonusUser, userId).Error; err != nil {
+		return err
+	}
+	if bonusUser.TopUpBonusPercent != nil {
+		percent := *bonusUser.TopUpBonusPercent
+		if !math.IsNaN(percent) && !math.IsInf(percent, 0) && percent > 0 {
+			creditedQuota, err = common.WalletQuotaFromDecimalStrict(decimal.NewFromInt(int64(creditedQuota)).Mul(decimal.NewFromFloat(min(percent, topUpBonusMaxPercent)).Div(decimal.NewFromInt(100)).Add(decimal.NewFromInt(1))))
+			if err != nil {
+				return err
+			}
+		}
+	}
 	maxCurrentQuota, err := topUpQuotaMaxCurrent(creditedQuota)
 	if err != nil {
 		return err
@@ -417,6 +492,7 @@ func rechargeAmountTopUp(tradeNo, provider, actualPaymentMethod, providerPayment
 		if quotaErr != nil || quotaToAdd <= 0 {
 			return ErrInvalidTopUpQuota
 		}
+		quotaToAdd = applyPublicTopUpBonus(quotaToAdd, topUp.PublicBonusRate)
 		quotaToAdd, bonusPercent = applyTopUpBonus(tx, topUp.UserId, quotaToAdd)
 		topUp.CreditedQuota = int64(quotaToAdd)
 		topUp.CompleteTime = common.GetTimestamp()
@@ -481,12 +557,13 @@ func Recharge(referenceId string, customerId string, callerIp string) (err error
 		if err != nil || quota <= 0 {
 			return ErrInvalidTopUpQuota
 		}
+		quota = applyPublicTopUpBonus(quota, topUp.PublicBonusRate)
 		quota, bonusPercent = applyTopUpBonus(tx, topUp.UserId, quota)
 		topUp.CreditedQuota = int64(quota)
 		if err := tx.Save(topUp).Error; err != nil {
 			return err
 		}
-		return creditTopUpQuota(tx, topUp.UserId, quota, map[string]interface{}{
+		return creditTopUpQuota(tx, topUp.UserId, quota, map[string]any{
 			"stripe_customer": customerId,
 		})
 	})
@@ -691,6 +768,8 @@ func ManualCompleteTopUp(tradeNo string, callerIp string) error {
 			quotaToAdd, quotaErr = common.WalletQuotaFromDecimalStrict(
 				decimal.NewFromFloat(topUp.Money).Mul(decimal.NewFromFloat(common.QuotaPerUnit)),
 			)
+		} else if topUp.PaymentProvider == PaymentProviderCreem {
+			quotaToAdd, quotaErr = common.WalletQuotaFromDecimalStrict(decimal.NewFromInt(topUp.Amount))
 		} else {
 			quotaToAdd, quotaErr = common.WalletQuotaFromDecimalStrict(
 				decimal.NewFromInt(topUp.Amount).Mul(decimal.NewFromFloat(common.QuotaPerUnit)),
@@ -699,7 +778,9 @@ func ManualCompleteTopUp(tradeNo string, callerIp string) error {
 		if quotaErr != nil || quotaToAdd <= 0 {
 			return ErrInvalidTopUpQuota
 		}
+		quotaToAdd = applyPublicTopUpBonus(quotaToAdd, topUp.PublicBonusRate)
 		quotaToAdd, bonusPercent = applyTopUpBonus(tx, topUp.UserId, quotaToAdd)
+		topUp.CreditedQuota = int64(quotaToAdd)
 
 		// 标记完成
 		topUp.CompleteTime = common.GetTimestamp()
@@ -766,10 +847,6 @@ func RechargeCreem(referenceId string, customerEmail string, customerName string
 
 		topUp.CompleteTime = common.GetTimestamp()
 		topUp.Status = common.TopUpStatusSuccess
-		err = tx.Save(topUp).Error
-		if err != nil {
-			return err
-		}
 
 		// Creem 直接使用 Amount 作为充值额度（整数）
 		quota, err = common.WalletQuotaFromDecimalStrict(decimal.NewFromInt(topUp.Amount))
@@ -795,7 +872,12 @@ func RechargeCreem(referenceId string, customerEmail string, customerName string
 			}
 		}
 
+		quota = applyPublicTopUpBonus(quota, topUp.PublicBonusRate)
 		quota, bonusPercent = applyTopUpBonus(tx, topUp.UserId, quota)
+		topUp.CreditedQuota = int64(quota)
+		if err := tx.Save(topUp).Error; err != nil {
+			return err
+		}
 		return creditTopUpQuota(tx, topUp.UserId, quota, updateFields)
 	})
 
@@ -1031,11 +1113,13 @@ func RechargeWaffo(tradeNo string, callerIp string) (err error) {
 
 		topUp.CompleteTime = common.GetTimestamp()
 		topUp.Status = common.TopUpStatusSuccess
+
+		quotaToAdd = applyPublicTopUpBonus(quotaToAdd, topUp.PublicBonusRate)
+		quotaToAdd, bonusPercent = applyTopUpBonus(tx, topUp.UserId, quotaToAdd)
+		topUp.CreditedQuota = int64(quotaToAdd)
 		if err := tx.Save(topUp).Error; err != nil {
 			return err
 		}
-
-		quotaToAdd, bonusPercent = applyTopUpBonus(tx, topUp.UserId, quotaToAdd)
 		return creditTopUpQuota(tx, topUp.UserId, quotaToAdd, nil)
 	})
 
@@ -1094,11 +1178,13 @@ func RechargeWaffoPancake(tradeNo string) (err error) {
 
 		topUp.CompleteTime = common.GetTimestamp()
 		topUp.Status = common.TopUpStatusSuccess
+
+		quotaToAdd = applyPublicTopUpBonus(quotaToAdd, topUp.PublicBonusRate)
+		quotaToAdd, bonusPercent = applyTopUpBonus(tx, topUp.UserId, quotaToAdd)
+		topUp.CreditedQuota = int64(quotaToAdd)
 		if err := tx.Save(topUp).Error; err != nil {
 			return err
 		}
-
-		quotaToAdd, bonusPercent = applyTopUpBonus(tx, topUp.UserId, quotaToAdd)
 		return creditTopUpQuota(tx, topUp.UserId, quotaToAdd, nil)
 	})
 
@@ -1161,6 +1247,7 @@ func RechargeNowPayments(referenceId string, payerCurrency string, actuallyPaid 
 		if err != nil || quota <= 0 {
 			return ErrInvalidTopUpQuota
 		}
+		quota = applyPublicTopUpBonus(quota, topUp.PublicBonusRate)
 		quota, bonusPercent = applyTopUpBonus(tx, topUp.UserId, quota)
 		topUp.CreditedQuota = int64(quota)
 		if err := tx.Save(topUp).Error; err != nil {
@@ -1221,10 +1308,6 @@ func RechargeDeloPay(referenceId string, connector string) (err error) {
 
 		topUp.CompleteTime = common.GetTimestamp()
 		topUp.Status = common.TopUpStatusSuccess
-		err = tx.Save(topUp).Error
-		if err != nil {
-			return err
-		}
 
 		// Convert through the shared helper like every other gateway: a raw
 		// float64 multiplication reaches the UPDATE unrounded and skips the
@@ -1236,7 +1319,12 @@ func RechargeDeloPay(referenceId string, connector string) (err error) {
 		if err != nil || quota <= 0 {
 			return ErrInvalidTopUpQuota
 		}
+		quota = applyPublicTopUpBonus(quota, topUp.PublicBonusRate)
 		quota, bonusPercent = applyTopUpBonus(tx, topUp.UserId, quota)
+		topUp.CreditedQuota = int64(quota)
+		if err := tx.Save(topUp).Error; err != nil {
+			return err
+		}
 		return creditTopUpQuota(tx, topUp.UserId, quota, nil)
 	})
 

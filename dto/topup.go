@@ -12,8 +12,8 @@ type CreemPayData struct {
 }
 
 type EpayPayResponse struct {
-	Params interface{} `json:"params"`
-	Url    string      `json:"url"`
+	Params any    `json:"params"`
+	Url    string `json:"url"`
 }
 
 type TopUpInfoData struct {
@@ -36,7 +36,7 @@ type TopUpInfoData struct {
 	EnableRedemption              bool                `json:"enable_redemption"`
 	PaymentComplianceConfirmed    bool                `json:"payment_compliance_confirmed"`
 	PaymentComplianceTermsVersion string              `json:"payment_compliance_terms_version"`
-	WaffoPayMethods               interface{}         `json:"waffo_pay_methods"`
+	WaffoPayMethods               any                 `json:"waffo_pay_methods"`
 	CreemProducts                 string              `json:"creem_products"`
 	PayMethods                    []map[string]string `json:"pay_methods" validate:"required"`
 	MinTopup                      int                 `json:"min_topup"`
@@ -53,24 +53,30 @@ type TopUpInfoData struct {
 	CreemFeeFixed     float64 `json:"creem_fee_fixed"`
 	CreemFeePercent   float64 `json:"creem_fee_percent"`
 	// Above this amount no fee is added; 0 charges the fee on every amount.
-	CreemFeeThreshold   float64         `json:"creem_fee_threshold"`
-	DeloPayFeeThreshold float64         `json:"delopay_fee_threshold"`
-	AmountOptions       []int           `json:"amount_options"`
-	Discount            map[int]float64 `json:"discount"`
-	TopUpLink           string          `json:"topup_link"`
+	CreemFeeThreshold   float64 `json:"creem_fee_threshold"`
+	DeloPayFeeThreshold float64 `json:"delopay_fee_threshold"`
+
+	AmountBonus               map[int]float64 `json:"amount_bonus"`
+	PartnerInvoiceFeePercent  float64         `json:"partner_invoice_fee_percent"`
+	PartnerInvoiceWaiveMinUSD float64         `json:"partner_invoice_waive_min_usd"`
+	AmountOptions             []int           `json:"amount_options"`
+	Discount                  map[int]float64 `json:"discount"`
+	TopUpLink                 string          `json:"topup_link"`
 }
 
 // --- Topup request types ---
 
 // EpayRequest is the request body for POST /api/user/pay (epay).
 type EpayRequest struct {
+	NeedInvoice   bool   `json:"need_invoice,omitempty"`
 	Amount        int64  `json:"amount"`
 	PaymentMethod string `json:"payment_method"`
 }
 
 // AmountRequest is the request body for POST /api/user/amount.
 type AmountRequest struct {
-	Amount int64 `json:"amount"`
+	NeedInvoice bool  `json:"need_invoice,omitempty"`
+	Amount      int64 `json:"amount"`
 }
 
 // StripePayRequest represents a payment request for Stripe checkout.

@@ -50,8 +50,9 @@ type lanTuConfig struct {
 }
 
 type lanTuPayRequest struct {
-	Amount int64  `json:"amount"`
-	Client string `json:"client"`
+	NeedInvoice bool   `json:"need_invoice,omitempty"`
+	Amount      int64  `json:"amount"`
+	Client      string `json:"client"`
 }
 
 type lanTuAPIResponse struct {
@@ -138,7 +139,11 @@ func RequestLanTuAmount(c fuego.ContextWithBody[dto.AmountRequest]) (*dto.Respon
 	if err != nil {
 		return dto.Fail[string]("Invalid parameters")
 	}
-	_, price, err := lanTuQuote(dto.UserID(c), dto.GinCtx(c).GetString("group"), req.Amount)
+	amount, price, err := lanTuQuote(dto.UserID(c), dto.GinCtx(c).GetString("group"), req.Amount)
+	if err != nil {
+		return dto.Fail[string](err.Error())
+	}
+	price, _, err = partnerInvoicePrice(dto.UserID(c), price, amount, req.NeedInvoice)
 	if err != nil {
 		return dto.Fail[string](err.Error())
 	}
@@ -167,6 +172,11 @@ func RequestLanTuPay(c *gin.Context) {
 		lanTuCheckoutError(c, err.Error())
 		return
 	}
+	payMoney, invoiceFeeRate, err := partnerInvoicePrice(userID, payMoney, amount, req.NeedInvoice)
+	if err != nil {
+		lanTuCheckoutError(c, "Failed to get user information")
+		return
+	}
 	payMoneyText := strconv.FormatFloat(payMoney, 'f', 2, 64)
 	payMoney, _ = strconv.ParseFloat(payMoneyText, 64)
 	callbackURL := common.BuildURL(service.GetCallbackAddress(), "/api/user/lantu/notify")
@@ -183,6 +193,8 @@ func RequestLanTuPay(c *gin.Context) {
 		TradeNo:         tradeNo,
 		PaymentMethod:   model.PaymentMethodLanTu,
 		PaymentProvider: model.PaymentProviderLanTu,
+		NeedInvoice:     req.NeedInvoice,
+		InvoiceFeeRate:  invoiceFeeRate,
 		CreateTime:      time.Now().Unix(),
 		Status:          common.TopUpStatusPending,
 	}

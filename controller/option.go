@@ -218,6 +218,15 @@ func UpdateOption(c fuego.ContextWithBody[dto.OptionUpdateRequest]) (dto.Message
 	if middleware.AuthenticatedViaSyncToken(ginCtx) && !syncAllowedOptionKeys[option.Key] {
 		return dto.FailMsg("Unauthorized, insufficient privileges")
 	}
+	if option.Key == "payment_setting.amount_bonus" {
+		if _, ok := option.Value.(string); !ok {
+			encoded, err := common.Marshal(option.Value)
+			if err != nil {
+				return dto.FailMsg("Invalid parameters")
+			}
+			option.Value = string(encoded)
+		}
+	}
 	switch option.Value.(type) {
 	case bool:
 		option.Value = common.Interface2String(option.Value.(bool))
@@ -227,6 +236,9 @@ func UpdateOption(c fuego.ContextWithBody[dto.OptionUpdateRequest]) (dto.Message
 		option.Value = common.Interface2String(option.Value.(int))
 	default:
 		option.Value = fmt.Sprintf("%v", option.Value)
+	}
+	if err := operation_setting.ValidatePaymentPricingOption(option.Key, option.Value.(string)); err != nil {
+		return dto.FailMsg(err.Error())
 	}
 	switch option.Key {
 	case "QuotaForInviter", "QuotaForInvitee":

@@ -1,7 +1,6 @@
 package config
 
 import (
-	"encoding/json"
 	"reflect"
 	"strconv"
 	"strings"
@@ -40,6 +39,8 @@ func (cm *ConfigManager) Get(name string) any {
 
 // LoadFromDB 从数据库加载配置
 func (cm *ConfigManager) LoadFromDB(options map[string]string) error {
+	common.OptionMapRWMutex.Lock()
+	defer common.OptionMapRWMutex.Unlock()
 	cm.mutex.Lock()
 	defer cm.mutex.Unlock()
 
@@ -69,23 +70,31 @@ func (cm *ConfigManager) LoadFromDB(options map[string]string) error {
 
 // SaveToDB 将配置保存到数据库
 func (cm *ConfigManager) SaveToDB(updateFunc func(key, value string) error) error {
+	common.OptionMapRWMutex.RLock()
 	cm.mutex.RLock()
-	defer cm.mutex.RUnlock()
-
-	for name, config := range cm.configs {
-		configMap, err := configToMap(config)
+	saved := make(map[string]string)
+	var snapshotErr error
+	for name, cfg := range cm.configs {
+		values, err := configToMap(cfg)
 		if err != nil {
-			return err
+			snapshotErr = err
+			break
 		}
-
-		for key, value := range configMap {
-			dbKey := name + "." + key
-			if err := updateFunc(dbKey, value); err != nil {
-				return err
-			}
+		for key, value := range values {
+			saved[name+"."+key] = value
 		}
 	}
-
+	cm.mutex.RUnlock()
+	common.OptionMapRWMutex.RUnlock()
+	if snapshotErr != nil {
+		return snapshotErr
+	}
+	// Callbacks may update the same settings, so release the read lock first.
+	for key, value := range saved {
+		if err := updateFunc(key, value); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -134,7 +143,7 @@ func configToMap(config any) (map[string]string, error) {
 		case reflect.Pointer:
 			// 处理指针类型：如果非 nil，序列化指向的值
 			if !field.IsNil() {
-				bytes, err := json.Marshal(field.Interface())
+				bytes, err := common.Marshal(field.Interface())
 				if err != nil {
 					return nil, err
 				}
@@ -145,7 +154,7 @@ func configToMap(config any) (map[string]string, error) {
 			}
 		case reflect.Map, reflect.Slice, reflect.Struct:
 			// 复杂类型使用JSON序列化
-			bytes, err := json.Marshal(field.Interface())
+			bytes, err := common.Marshal(field.Interface())
 			if err != nil {
 				return nil, err
 			}
@@ -247,7 +256,7 @@ func updateConfigFromMap(config any, configMap map[string]string) error {
 					field.Set(reflect.New(field.Type().Elem()))
 				}
 				// 反序列化到指针指向的值
-				err := json.Unmarshal([]byte(strValue), field.Interface())
+				err := common.Unmarshal([]byte(strValue), field.Interface())
 				if err != nil {
 					continue
 				}
@@ -257,12 +266,12 @@ func updateConfigFromMap(config any, configMap map[string]string) error {
 			// absent from the new JSON). Allocate a fresh map so removed keys
 			// are properly cleared.
 			fresh := reflect.New(field.Type())
-			if err := json.Unmarshal([]byte(strValue), fresh.Interface()); err != nil {
+			if err := common.Unmarshal([]byte(strValue), fresh.Interface()); err != nil {
 				continue
 			}
 			field.Set(fresh.Elem())
 		case reflect.Slice, reflect.Struct:
-			err := json.Unmarshal([]byte(strValue), field.Addr().Interface())
+			err := common.Unmarshal([]byte(strValue), field.Addr().Interface())
 			if err != nil {
 				continue
 			}

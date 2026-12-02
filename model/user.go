@@ -77,6 +77,7 @@ func resolveUserSortOptions(sortOptions []UserSortOptions) UserSortOptions {
 // User if you add sensitive fields, don't forget to clean them in setupLogin function.
 // Otherwise, the sensitive information will be saved on local storage in plain text!
 type User struct {
+	EnterpriseVerified        bool           `json:"enterprise_verified" gorm:"default:false"`
 	Id                        int            `json:"id"`
 	Username                  string         `json:"username" gorm:"unique;index" validate:"max=20"`
 	Password                  string         `json:"password" gorm:"not null;" validate:"omitempty,min=8,max=128"`
@@ -713,7 +714,7 @@ func GetSelfUserById(id int) (*User, error) {
 		"github_id", "discord_id", "google_id", "oidc_id", "wechat_id", "telegram_id",
 		"group", "quota", "used_quota", "request_count", "aff_code", "aff_count",
 		"aff_quota", "aff_history", "inviter_id", "linux_do_id", "setting",
-		"stripe_customer", "creem_customer", "referral_commission_percent", "topup_bonus_percent",
+		"stripe_customer", "creem_customer", "referral_commission_percent", "topup_bonus_percent", "enterprise_verified",
 		"created_at", "last_login_at", "register_ip", "auth_version",
 		"CASE WHEN password <> '' THEN 1 ELSE 0 END AS has_password",
 	}).First(&profile, "id = ?", id).Error
@@ -1199,6 +1200,7 @@ func (user *User) UpdateWithTx(tx *gorm.DB, updatePassword bool) error {
 		}
 	}
 	if err = tx.Model(&current).Omit(
+		"enterprise_verified",
 		"access_token",
 		// GetUser hands moderators the whole model.User including register_ip, so a
 		// plain admin save round-trips it back. Without these two an edit can rewrite
@@ -1262,6 +1264,7 @@ func (user *User) EditWithTx(tx *gorm.DB, updatePassword bool) error {
 		// NULL rather than being skipped.
 		"referral_commission_percent": newUser.ReferralCommissionPercent,
 		"topup_bonus_percent":         newUser.TopUpBonusPercent,
+		"enterprise_verified":         newUser.EnterpriseVerified,
 	}
 	if updatePassword {
 		updates["password"] = newUser.Password
@@ -1750,7 +1753,7 @@ func GetUserGroup(id int, fromDB bool) (group string, err error) {
 		// Don't return error - fall through to DB
 	}
 	fromDB = true
-	err = DB.Model(&User{}).Where("id = ?", id).Select(commonGroupCol).Find(&group).Error
+	err = DB.Model(&User{}).Where("id = ?", id).Select("group").Find(&group).Error
 	if err != nil {
 		return "", err
 	}

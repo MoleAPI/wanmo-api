@@ -452,20 +452,7 @@ func buildPricing(enableAbilities []AbilityWithChannel, hasEnabled map[string]bo
 		}
 		route, checked := channelPricingRoutes[ability.ChannelId]
 		if !checked {
-			var settings dto.ChannelSettings
-			route.FlatRate = ability.ChannelType != constant.ChannelTypeRunware
-			if ability.ChannelSetting != nil && *ability.ChannelSetting != "" {
-				err := common.UnmarshalJsonStr(*ability.ChannelSetting, &settings)
-				route.FlatRate = route.FlatRate && err == nil && settings.UpstreamCostMarkup <= 0
-				if err == nil {
-					switch settings.DataPolicy.Practice() {
-					case dto.DataPolicyPromptsNone:
-						route.TrainingPolicy = "no_training"
-					case dto.DataPolicyPromptsTrains:
-						route.TrainingPolicy = "may_train"
-					}
-				}
-			}
+			route = publicPriceChannelRoute(ability.ChannelType, ability.ChannelSetting)
 			channelPricingRoutes[ability.ChannelId] = route
 		}
 		route.FlatRate = route.FlatRate && !taskPlugin
@@ -806,4 +793,25 @@ func GetPricingByModelName(modelName string) (Pricing, bool) {
 // GetSupportedEndpointMap 返回全局端点到路径的映射
 func GetSupportedEndpointMap() map[string]common.EndpointInfo {
 	return supportedEndpointMap
+}
+
+// publicPriceChannelRoute keeps upstream-cost and malformed settings out of flat sale prices.
+func publicPriceChannelRoute(channelType int, raw *string) PublicPriceRoute {
+	route := PublicPriceRoute{FlatRate: channelType != constant.ChannelTypeRunware}
+	if raw == nil || *raw == "" {
+		return route
+	}
+	var settings dto.ChannelSettings
+	if common.UnmarshalJsonStr(*raw, &settings) != nil {
+		route.FlatRate = false
+		return route
+	}
+	route.FlatRate = route.FlatRate && settings.UpstreamCostMarkup <= 0
+	switch settings.DataPolicy.Practice() {
+	case dto.DataPolicyPromptsNone:
+		route.TrainingPolicy = "no_training"
+	case dto.DataPolicyPromptsTrains:
+		route.TrainingPolicy = "may_train"
+	}
+	return route
 }

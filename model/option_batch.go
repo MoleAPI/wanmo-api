@@ -22,6 +22,13 @@ import (
 
 var optionMutationMu sync.Mutex
 
+// ReadOptionState keeps related runtime getters on one published option revision.
+func ReadOptionState(read func() error) error {
+	optionMutationMu.Lock()
+	defer optionMutationMu.Unlock()
+	return read()
+}
+
 const optionWriteLockKey = "internal.option_write_lock"
 
 // The write precedes reads, including on SQLite. A permanent row also locks

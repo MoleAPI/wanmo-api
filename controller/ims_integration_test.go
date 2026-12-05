@@ -3,22 +3,254 @@ package controller
 import (
 	"bytes"
 	"encoding/json"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/dto"
+	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
+	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/relay/helper"
+	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/config"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
 )
+
+func preserveLanePricingConfig(t *testing.T) {
+	t.Helper()
+	saved := config.GlobalConfig.ExportAllConfigs()
+	t.Cleanup(func() { require.NoError(t, config.GlobalConfig.LoadFromDB(saved)); model.InvalidatePricingCache() })
+}
+
+func TestIMSLanePricingPreflight(t *testing.T) {
+	preserveLanePricingConfig(t)
+	db := modelManagementDB(t, "sqlite", "")
+	engine := atomicOptionRouter(true)
+	for _, tc := range []struct {
+		name, modelName, group, reason string
+		change                         func(*testing.T)
+	}{
+		{name: "ordinary configured text"},
+		{name: "unconfigured candidate", modelName: "new-text", group: "new-group"},
+		{name: "defaults remain marked unconfigured", change: func(t *testing.T) {
+			require.NoError(t, ratio_setting.UpdateCacheRatioByJSONString("{}"))
+			require.NoError(t, ratio_setting.UpdateCreateCacheRatioByJSONString("{}"))
+		}},
+		{name: "explicit zero", change: func(t *testing.T) {
+			require.NoError(t, ratio_setting.UpdateCacheRatioByJSONString(`{"lane-text":0}`))
+			require.NoError(t, ratio_setting.UpdateCreateCacheRatioByJSONString(`{"lane-text":0}`))
+		}},
+		{name: "billing alias", modelName: "lane-text@thinking:on", reason: "billing_model_alias"},
+		{name: "locked completion", modelName: "claude-sonnet-4-5-20250929", change: func(t *testing.T) {
+			require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"claude-sonnet-4-5-20250929":2}`))
+			require.NoError(t, ratio_setting.UpdateCompletionRatioByJSONString(`{"claude-sonnet-4-5-20250929":99}`))
+		}},
+		{name: "qualified claude uses configured completion", modelName: "vendor/claude-sonnet-4-5-20250929", change: func(t *testing.T) {
+			require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"vendor/claude-sonnet-4-5-20250929":2}`))
+			require.NoError(t, ratio_setting.UpdateCompletionRatioByJSONString(`{"vendor/claude-sonnet-4-5-20250929":3}`))
+		}},
+		{name: "fixed zero is still per call", reason: "fixed_price", change: func(t *testing.T) { require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"lane-text":0}`)) }},
+		{name: "tiered excluded", reason: "tiered_billing", change: func(t *testing.T) {
+			require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{"billing_setting.billing_mode": `{"lane-text":"tiered_expr"}`}))
+		}},
+		{name: "unknown mode excluded", reason: "unsupported_billing_mode", change: func(t *testing.T) {
+			require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{"billing_setting.billing_mode": `{"lane-text":"future"}`}))
+		}},
+		{name: "override of unrelated user group including zero", reason: "group_override", change: func(t *testing.T) {
+			require.NoError(t, model.UpdateOption("GroupGroupRatio", `{"private-member":{"lane-target":0}}`))
+		}},
+		{name: "dotted override alias", reason: "group_override", change: func(t *testing.T) {
+			require.NoError(t, model.UpdateOption("group_ratio_setting.group_group_ratio", `{"private-member":{"lane-target":0.2}}`))
+		}},
+		{name: "negative cache", reason: "invalid_pricing", change: func(t *testing.T) { require.NoError(t, ratio_setting.UpdateCacheRatioByJSONString(`{"lane-text":-1}`)) }},
+		{name: "nonfinite group", reason: "invalid_pricing", change: func(t *testing.T) { ratio_setting.GetGroupRatioSetting().GroupRatio.Set("lane-target", math.Inf(1)) }},
+		{name: "self use default is not configured", modelName: "new-text", change: func(t *testing.T) { operation_setting.SelfUseModeEnabled = true }},
+		{name: "media name", modelName: "synthetic-video", reason: "unsupported_model_type"},
+		{name: "audio metering", reason: "complex_metering", change: func(t *testing.T) { require.NoError(t, ratio_setting.UpdateAudioRatioByJSONString(`{"lane-text":2}`)) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			previousSelfUse := operation_setting.SelfUseModeEnabled
+			t.Cleanup(func() { operation_setting.SelfUseModeEnabled = previousSelfUse })
+			operation_setting.SelfUseModeEnabled = false
+			require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
+				"group_ratio_setting.group_ratio": `{"lane-target":0.4}`, "group_ratio_setting.group_group_ratio": "{}", "billing_setting.billing_mode": "{}",
+			}))
+			for _, item := range []struct {
+				value string
+				load  func(string) error
+			}{
+				{`{"lane-text":2}`, ratio_setting.UpdateModelRatioByJSONString}, {`{"lane-text":3}`, ratio_setting.UpdateCompletionRatioByJSONString},
+				{"{}", ratio_setting.UpdateModelPriceByJSONString}, {`{"lane-text":0.1}`, ratio_setting.UpdateCacheRatioByJSONString}, {`{"lane-text":1.25}`, ratio_setting.UpdateCreateCacheRatioByJSONString},
+				{"{}", ratio_setting.UpdateAudioRatioByJSONString}, {"{}", ratio_setting.UpdateAudioCompletionRatioByJSONString}, {"{}", ratio_setting.UpdateImageRatioByJSONString},
+			} {
+				require.NoError(t, item.load(item.value))
+			}
+			if tc.change != nil {
+				tc.change(t)
+			}
+			name, group := tc.modelName, tc.group
+			if name == "" {
+				name = "lane-text"
+			}
+			if group == "" {
+				group = "lane-target"
+			}
+			response := httptest.NewRecorder()
+			engine.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/api/ims/v1/lane-pricing?model="+name+"&group="+group, nil))
+			var shape struct {
+				Success bool           `json:"success"`
+				Data    map[string]any `json:"data"`
+			}
+			require.NoError(t, common.Unmarshal(response.Body.Bytes(), &shape))
+			require.True(t, shape.Success, response.Body.String())
+			assert.Len(t, shape.Data, 18, "response must not grow new contract fields")
+			for _, key := range []string{"model", "billing_model", "quota_per_unit", "billing_mode", "model_ratio", "model_ratio_configured", "completion_ratio", "completion_ratio_locked", "cache_ratio", "cache_ratio_configured", "create_cache_ratio", "create_cache_ratio_configured", "fixed_price", "group_ratio", "group_ratio_configured", "has_group_override", "eligible", "reason"} {
+				assert.Contains(t, shape.Data, key)
+			}
+			assert.NotContains(t, response.Body.String(), "private-member")
+			var result dto.Response[IMSLanePricing]
+			require.NoError(t, common.Unmarshal(response.Body.Bytes(), &result))
+			assert.Equal(t, tc.reason == "", result.Data.Eligible)
+			if tc.reason == "" {
+				assert.Nil(t, result.Data.Reason)
+			} else {
+				require.NotNil(t, result.Data.Reason)
+				assert.Equal(t, tc.reason, *result.Data.Reason)
+			}
+			switch tc.name {
+			case "unconfigured candidate", "self use default is not configured":
+				assert.False(t, result.Data.ModelRatioConfigured)
+				assert.Nil(t, result.Data.ModelRatio)
+				assert.Nil(t, result.Data.CacheRatio)
+				assert.Nil(t, result.Data.CreateCacheRatio)
+			case "defaults remain marked unconfigured":
+				assert.Equal(t, 1.0, *result.Data.CacheRatio)
+				assert.Equal(t, 1.25, *result.Data.CreateCacheRatio)
+				assert.False(t, result.Data.CacheRatioConfigured || result.Data.CreateCacheRatioConfigured)
+			case "explicit zero":
+				assert.Zero(t, *result.Data.CacheRatio)
+				assert.Zero(t, *result.Data.CreateCacheRatio)
+			case "locked completion":
+				assert.True(t, result.Data.CompletionRatioLocked)
+				assert.Equal(t, 5.0, *result.Data.CompletionRatio)
+				assert.NotEqual(t, 3.0, *result.Data.CompletionRatio, "eligible alone must not authorize a plan with a different output/input basis")
+			case "qualified claude uses configured completion":
+				assert.False(t, result.Data.CompletionRatioLocked)
+				assert.Equal(t, 3.0, *result.Data.CompletionRatio)
+			case "billing alias":
+				assert.Equal(t, "lane-text", result.Data.BillingModel)
+			case "nonfinite group":
+				assert.Nil(t, result.Data.GroupRatio)
+			}
+			if result.Data.ModelRatioConfigured && (result.Data.Eligible || tc.name == "billing alias") {
+				ctx := newPinRetryContext()
+				info := &relaycommon.RelayInfo{OriginModelName: name, UsingGroup: group, UserGroup: "synthetic-member"}
+				price, err := helper.ModelPriceHelper(ctx, info, 10, &types.TokenCountMeta{})
+				require.NoError(t, err)
+				assert.Equal(t, info.GetBillingModelName(), result.Data.BillingModel)
+				assert.Equal(t, price.ModelRatio, *result.Data.ModelRatio)
+				assert.Equal(t, price.CompletionRatio, *result.Data.CompletionRatio)
+			}
+		})
+	}
+	for _, query := range []string{"model=lane-text", "model=lane-text&group=auto", "model=lane-text&group=all", "model=lane-text&group=lane-target&group=other", "model=lane-text&model=other&group=lane-target", "model=../bad&group=lane-target", "model=" + strings.Repeat("x", 129) + "&group=lane-target", "model=lane-text&group=" + strings.Repeat("x", 65), "model=lane-text&group=lane-target&extra=1"} {
+		response := httptest.NewRecorder()
+		engine.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/api/ims/v1/lane-pricing?"+query, nil))
+		assert.Contains(t, response.Body.String(), `"success":false`, query)
+	}
+	var count int64
+	require.NoError(t, db.Model(&model.Channel{}).Count(&count).Error)
+	assert.Zero(t, count, "preflight never creates or enables channels")
+}
+
+func TestIMSLanePricingRouteSafety(t *testing.T) {
+	for _, tc := range []struct {
+		name, group, setting, mapping, endpoints, reason, requested string
+		kind                                                        int
+	}{
+		{name: "ordinary", kind: constant.ChannelTypeOpenAI},
+		{name: "separator routing alias", kind: constant.ChannelTypeOpenAI, requested: "lane.text", reason: "billing_model_alias"},
+		{name: "dynamic cost floor", kind: constant.ChannelTypeOpenAI, setting: `{"upstream_cost_markup":1.2}`, reason: "non_static_route"},
+		{name: "malformed setting", kind: constant.ChannelTypeOpenAI, setting: `{`, reason: "non_static_route"},
+		{name: "other group isolated", group: "other-group", kind: constant.ChannelTypeOpenAI, setting: `{"upstream_cost_markup":1.2}`},
+		{name: "wildcard all group", group: "all", kind: constant.ChannelTypeOpenAI, setting: `{"upstream_cost_markup":1.2}`, reason: "non_static_route"},
+		{name: "unknown route kind", kind: 999, reason: "ambiguous_route"},
+		{name: "custom ambiguous", kind: constant.ChannelTypeCustom, reason: "ambiguous_route"},
+		{name: "known video route", kind: constant.ChannelTypeSora, reason: "unsupported_model_type"},
+		{name: "ordinary metadata", kind: constant.ChannelTypeOpenAI, endpoints: `["openai","openai-response"]`},
+		{name: "media metadata", kind: constant.ChannelTypeOpenAI, endpoints: `["image-generation"]`, reason: "unsupported_model_type"},
+		{name: "bad metadata", kind: constant.ChannelTypeOpenAI, endpoints: `{`, reason: "ambiguous_route"},
+		{name: "mapping hides image", kind: constant.ChannelTypeOpenAI, mapping: `{"lane-text":"gpt-image-synthetic"}`, reason: "unsupported_model_type"},
+		{name: "mapping cycle", kind: constant.ChannelTypeOpenAI, mapping: `{"lane-text":"cycle-target","cycle-target":"lane-text"}`, reason: "ambiguous_route"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			preserveLanePricingConfig(t)
+			db := modelManagementDB(t, "sqlite", "")
+			require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{"group_ratio_setting.group_group_ratio": "{}", "billing_setting.billing_mode": "{}"}))
+			group := tc.group
+			if group == "" {
+				group = "lane-target"
+			}
+			channel := model.Channel{Name: "synthetic-route", Type: tc.kind, Status: common.ChannelStatusEnabled, Models: "lane-text", Group: group, Key: "synthetic-test-key"}
+			if tc.setting != "" {
+				channel.Setting = &tc.setting
+			}
+			if tc.mapping != "" {
+				channel.ModelMapping = &tc.mapping
+			}
+			require.NoError(t, db.Create(&channel).Error)
+			require.NoError(t, channel.AddAbilities(db))
+			if tc.endpoints != "" {
+				require.NoError(t, db.Create(&model.Model{ModelName: "lane-text", Endpoints: tc.endpoints, Status: 1}).Error)
+			}
+			requested := tc.requested
+			if requested == "" {
+				requested = "lane-text"
+			}
+			result := readIMSLanePricing(t, atomicOptionRouter(true), requested, "lane-target")
+			assert.Equal(t, tc.reason == "", result.Eligible)
+			if tc.reason != "" {
+				require.NotNil(t, result.Reason)
+				assert.Equal(t, tc.reason, *result.Reason)
+			}
+		})
+	}
+}
+
+func TestIMSLanePricingUsesExistingSyncAuth(t *testing.T) {
+	rule, found := middleware.AccessTokenRouteRule("GET /api/ims/v1/lane-pricing")
+	require.True(t, found)
+	assert.Equal(t, "session", rule.Kind())
+	_, engine, _ := setupIMSIntegrationTest(t, map[string]string{"group_ratio_setting.group_group_ratio": "{}"})
+	t.Setenv("SYNC_SERVICE_TOKEN", "synthetic-lane-service-token")
+	group := engine.Group("/api/lane-auth", middleware.SyncAuth(common.RoleAdminUser), middleware.NoPAT())
+	dto.Get(dto.NewRouter(nil, group, "IMS"), "/", GetIMSLanePricing)
+	for _, token := range []string{"", "invalid-synthetic-token", "synthetic-lane-service-token"} {
+		req := httptest.NewRequest(http.MethodGet, "/api/lane-auth/?model=synthetic-text&group=synthetic-group", nil)
+		req.RemoteAddr = "127.0.0.1:12345"
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		response := httptest.NewRecorder()
+		engine.ServeHTTP(response, req)
+		var result map[string]any
+		require.NoError(t, common.Unmarshal(response.Body.Bytes(), &result))
+		assert.Equal(t, token == "synthetic-lane-service-token", result["success"], response.Body.String())
+	}
+}
 
 // setupIMSIntegrationTest opens the test database (SQLite unless
 // TEST_CHANNEL_SQL_DSN names MySQL or PostgreSQL) with no cache, no Redis and
@@ -204,7 +436,7 @@ func TestIMSGroupTiersContract(t *testing.T) {
 	capabilities := serveIMSRequest(t, engine, http.MethodGet, "/api/ims/v1/capabilities", nil)
 	assert.Equal(t, map[string]any{"success": true, "message": "", "data": map[string]any{
 		"api_version": "1",
-		"features":    []any{"atomic_option_batch", "channel_status_route", "group_tiers", "free_tier_invariant"},
+		"features":    []any{"atomic_option_batch", "channel_status_route", "group_tiers", "free_tier_invariant", "lane_cache_pricing_v1"},
 	}}, capabilities)
 
 	response := serveIMSRequest(t, engine, http.MethodGet, "/api/ims/v1/group-tiers", nil)

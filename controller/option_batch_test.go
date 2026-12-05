@@ -15,8 +15,11 @@ import (
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/setting"
+	"github.com/QuantumNous/new-api/setting/config"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
@@ -28,6 +31,204 @@ import (
 	"gorm.io/gorm/logger"
 )
 
+func readIMSLanePricing(t *testing.T, engine http.Handler, name, group string) IMSLanePricing {
+	t.Helper()
+	response := httptest.NewRecorder()
+	engine.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/api/ims/v1/lane-pricing?model="+name+"&group="+group, nil))
+	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+	var result dto.Response[IMSLanePricing]
+	require.NoError(t, common.Unmarshal(response.Body.Bytes(), &result), response.Body.String())
+	require.True(t, result.Success, response.Body.String())
+	return result.Data
+}
+
+func TestIMSCacheLaneNineOptionCASReadback(t *testing.T) {
+	for _, dialect := range []struct{ name, env string }{{"sqlite", ""}, {"mysql", "TEST_MYSQL_DSN"}, {"postgres", "TEST_POSTGRES_DSN"}} {
+		t.Run(dialect.name, func(t *testing.T) {
+			preserveLanePricingConfig(t)
+			if dialect.env != "" && os.Getenv(dialect.env) == "" {
+				t.Skip("test database is not configured")
+			}
+			db := modelManagementDB(t, dialect.name, os.Getenv(dialect.env))
+			previousUnit := common.QuotaPerUnit
+			common.QuotaPerUnit = 500000
+			t.Cleanup(func() { common.QuotaPerUnit = previousUnit })
+			require.NoError(t, db.AutoMigrate(&model.SystemTask{}))
+			savedUsable, savedAuto, savedOfficial := setting.UserUsableGroups2JSONString(), setting.AutoGroups2JsonString(), ratio_setting.OfficialModelPricingJSON()
+			t.Cleanup(func() {
+				require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(savedUsable))
+				require.NoError(t, setting.UpdateAutoGroupsByJsonString(savedAuto))
+				require.NoError(t, ratio_setting.UpdateOfficialModelPricing(savedOfficial))
+			})
+			require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
+				"group_ratio_setting.group_ratio": "{}", "group_ratio_setting.group_group_ratio": "{}", ratio_setting.GroupTierOptionKey: "{}",
+			}))
+			engine := atomicOptionRouter(true)
+			initial := readIMSLanePricing(t, engine, "cache-lane-text", "cache-lane")
+			assert.True(t, initial.Eligible)
+			assert.Nil(t, initial.ModelRatio)
+			assert.Nil(t, initial.CacheRatio)
+			assert.Nil(t, initial.CreateCacheRatio)
+			assert.Nil(t, initial.GroupRatio)
+			assert.False(t, initial.ModelRatioConfigured)
+			assert.False(t, initial.GroupRatioConfigured)
+			keys := []string{"GroupRatio", "UserUsableGroups", "AutoGroups", "ModelRatio", "CompletionRatio", "ModelPrice", "OfficialModelPricing", "CacheRatio", "CreateCacheRatio"}
+			baseline := map[string]string{
+				"GroupRatio":           `{"untouched-group":0.9}`,
+				"UserUsableGroups":     `{"untouched-group":"Untouched"}`,
+				"AutoGroups":           `["untouched-group"]`,
+				"ModelRatio":           ` { "untouched-model": 3 } `,
+				"CompletionRatio":      `{"untouched-model":2}`,
+				"ModelPrice":           `{"untouched-fixed":0.5}`,
+				"OfficialModelPricing": `{"untouched-model":{"input":6,"output":12}}`,
+				"CacheRatio":           `{"untouched-model":0.8}`,
+				"CreateCacheRatio":     `{"untouched-model":1.25}`,
+			}
+			options, expected := make([]map[string]any, 0, len(keys)), make([]map[string]any, 0, len(keys))
+			for _, key := range keys {
+				options = append(options, map[string]any{"key": key, "value": baseline[key]})
+				expected = append(expected, map[string]any{"key": key, "value": nil})
+			}
+			body, err := common.Marshal(map[string]any{"atomic": true, "options": options, "expected": expected})
+			require.NoError(t, err)
+			require.Contains(t, atomicOptionRequest(engine, string(body)).Body.String(), `"success":true`)
+			desired := map[string]string{
+				"GroupRatio":           `{"untouched-group":0.9,"cache-lane":0.25}`,
+				"UserUsableGroups":     `{"untouched-group":"Untouched","cache-lane":"Cache lane"}`,
+				"AutoGroups":           `["untouched-group","cache-lane"]`,
+				"ModelRatio":           `{"untouched-model":3,"cache-lane-text":2}`,
+				"CompletionRatio":      `{"untouched-model":2,"cache-lane-text":3}`,
+				"ModelPrice":           baseline["ModelPrice"],
+				"OfficialModelPricing": `{"untouched-model":{"input":6,"output":12},"cache-lane-text":{"input":20,"output":60,"cache_read":2,"cache_write":25,"source_url":"https://provider.example/pricing","source_checked_at":"2026-01-01"}}`,
+				"CacheRatio":           `{"untouched-model":0.8,"cache-lane-text":0.1}`,
+				"CreateCacheRatio":     `{"untouched-model":1.25,"cache-lane-text":1.25}`,
+			}
+			for i, key := range keys {
+				options[i]["value"] = desired[key]
+				expected[i]["value"] = baseline[key]
+			}
+			for _, stale := range []any{nil, `{"untouched-model":3}`} {
+				expected[3]["value"] = stale
+				body, err = common.Marshal(map[string]any{"atomic": true, "options": options, "expected": expected})
+				require.NoError(t, err)
+				revision := model.PricingCacheRevision()
+				response := atomicOptionRequest(engine, string(body))
+				assert.Equal(t, http.StatusConflict, response.Code, response.Body.String())
+				assert.Equal(t, revision, model.PricingCacheRevision())
+				for _, key := range keys {
+					var stored model.Option
+					require.NoError(t, db.Where(&model.Option{Key: key}).Take(&stored).Error)
+					assert.Equal(t, baseline[key], stored.Value)
+					assert.Equal(t, baseline[key], common.OptionMap[key])
+				}
+			}
+			expected[3]["value"] = baseline["ModelRatio"]
+			body, err = common.Marshal(map[string]any{"atomic": true, "options": options, "expected": expected})
+			require.NoError(t, err)
+			response := atomicOptionRequest(engine, string(body))
+			require.Contains(t, response.Body.String(), `"success":true`)
+			var applied struct {
+				Applied []string `json:"applied"`
+			}
+			require.NoError(t, common.Unmarshal(response.Body.Bytes(), &applied))
+			assert.Equal(t, keys, applied.Applied)
+			for _, key := range keys {
+				var stored model.Option
+				require.NoError(t, db.Where(&model.Option{Key: key}).Take(&stored).Error)
+				assert.Equal(t, desired[key], stored.Value)
+			}
+			readback := readIMSLanePricing(t, engine, "cache-lane-text", "cache-lane")
+			require.True(t, readback.Eligible)
+			assert.Equal(t, 2.0, *readback.ModelRatio)
+			assert.Equal(t, 3.0, *readback.CompletionRatio)
+			assert.Equal(t, 0.1, *readback.CacheRatio)
+			assert.Equal(t, 1.25, *readback.CreateCacheRatio)
+			assert.Equal(t, 0.25, *readback.GroupRatio)
+			assert.True(t, readback.ModelRatioConfigured && readback.CacheRatioConfigured && readback.CreateCacheRatioConfigured && readback.GroupRatioConfigured)
+			assert.Nil(t, readback.FixedPrice)
+			official, found := ratio_setting.GetOfficialModelPrice("cache-lane-text")
+			require.True(t, found)
+			assert.Equal(t, 2.0, *official.CacheRead)
+			assert.Equal(t, 25.0, *official.CacheWrite)
+			channel := model.Channel{Name: "synthetic-public-lane", Type: constant.ChannelTypeOpenAI, Key: "synthetic-public-key", Models: "cache-lane-text", Group: "cache-lane", Status: common.ChannelStatusEnabled}
+			require.NoError(t, db.Create(&channel).Error)
+			require.NoError(t, channel.AddAbilities(db))
+			model.RefreshPricing()
+			pricing, found := model.GetPricingByModelName("cache-lane-text")
+			require.True(t, found)
+			view := newPublicPricingView(ratio_setting.GetGroupRatioCopy(), setting.GetUserUsableGroupsCopy())
+			sale, _ := view.offers(pricing)
+			require.NotNil(t, sale)
+			assert.Equal(t, 1.0, *sale.Rates.Input)
+			assert.Equal(t, 3.0, *sale.Rates.Output)
+			assert.Equal(t, 0.1, *sale.Rates.CacheRead)
+			assert.Equal(t, 1.25, *sale.Rates.CacheWrite, "public cache_write is the short write, not a TTL-expanded or official rate")
+			// A failed expectation for a forbidden key must not authorize the whole nine-key draft.
+			options = append(options, map[string]any{"key": "TurnstileCheckEnabled", "value": false})
+			body, err = common.Marshal(map[string]any{"atomic": true, "options": options})
+			require.NoError(t, err)
+			assert.Contains(t, atomicOptionRequest(engine, string(body)).Body.String(), "insufficient privileges")
+			assert.Equal(t, readback, readIMSLanePricing(t, engine, "cache-lane-text", "cache-lane"))
+			ready, release, readerStarted := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			require.NoError(t, db.Callback().Update().Before("gorm:update").Register("lane_snapshot_barrier", func(tx *gorm.DB) {
+				if row, ok := tx.Statement.Dest.(*model.Option); ok && row.Key == "ModelRatio" {
+					close(ready)
+					<-release
+				}
+			}))
+			written, read := make(chan *httptest.ResponseRecorder, 1), make(chan *httptest.ResponseRecorder, 1)
+			go func() {
+				written <- atomicOptionRequest(engine, `{"atomic":true,"options":[{"key":"GroupRatio","value":"{\"untouched-group\":0.9,\"cache-lane\":0.5}"},{"key":"ModelRatio","value":"{\"untouched-model\":3,\"cache-lane-text\":4}"},{"key":"CacheRatio","value":"{\"untouched-model\":0.8,\"cache-lane-text\":0}"},{"key":"CreateCacheRatio","value":"{\"untouched-model\":1.25,\"cache-lane-text\":0}"}]}`)
+			}()
+			select {
+			case <-ready:
+			case early := <-written:
+				t.Fatalf("write ended before publication barrier: %s", early.Body.String())
+			}
+			go func() {
+				close(readerStarted)
+				recorder := httptest.NewRecorder()
+				engine.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/api/ims/v1/lane-pricing?model=cache-lane-text&group=cache-lane", nil))
+				read <- recorder
+			}()
+			<-readerStarted
+			close(release)
+			response = <-written
+			require.NoError(t, db.Callback().Update().Remove("lane_snapshot_barrier"))
+			require.Contains(t, response.Body.String(), `"success":true`)
+			var coherent dto.Response[IMSLanePricing]
+			require.NoError(t, common.Unmarshal((<-read).Body.Bytes(), &coherent))
+			require.True(t, coherent.Success)
+			assert.Equal(t, 4.0, *coherent.Data.ModelRatio)
+			assert.Equal(t, 0.5, *coherent.Data.GroupRatio)
+			assert.Zero(t, *coherent.Data.CacheRatio)
+			assert.Zero(t, *coherent.Data.CreateCacheRatio)
+			zero := readIMSLanePricing(t, engine, "cache-lane-text", "cache-lane")
+			assert.True(t, zero.CacheRatioConfigured && zero.CreateCacheRatioConfigured)
+			assert.Zero(t, *zero.CacheRatio)
+			assert.Zero(t, *zero.CreateCacheRatio)
+			untouched := readIMSLanePricing(t, engine, "untouched-model", "untouched-group")
+			assert.Equal(t, 3.0, *untouched.ModelRatio)
+			assert.Equal(t, 0.8, *untouched.CacheRatio)
+			response = atomicOptionRequest(engine, `{"atomic":true,"options":[{"key":"CacheRatio","value":"{\"untouched-model\":0.8}"},{"key":"CreateCacheRatio","value":"{\"untouched-model\":1.25}"}]}`)
+			require.Contains(t, response.Body.String(), `"success":true`)
+			missing := readIMSLanePricing(t, engine, "cache-lane-text", "cache-lane")
+			assert.True(t, missing.Eligible, "structurally eligible does not mean ready to enable")
+			assert.False(t, missing.CacheRatioConfigured || missing.CreateCacheRatioConfigured)
+			assert.Equal(t, 1.0, *missing.CacheRatio)
+			assert.Equal(t, 1.25, *missing.CreateCacheRatio)
+			model.RefreshPricing()
+			pricing, found = model.GetPricingByModelName("cache-lane-text")
+			require.True(t, found)
+			assert.Nil(t, pricing.CacheRatio)
+			assert.Nil(t, pricing.CreateCacheRatio)
+			official, found = ratio_setting.GetOfficialModelPrice("cache-lane-text")
+			require.True(t, found)
+			assert.Equal(t, 25.0, *official.CacheWrite)
+		})
+	}
+}
+
 func atomicOptionRouter(syncToken bool) *gin.Engine {
 	engine := gin.New()
 	engine.Use(func(c *gin.Context) {
@@ -38,6 +239,7 @@ func atomicOptionRouter(syncToken bool) *gin.Engine {
 	dto.PutB(router, "/", UpdateOptions)
 	dto.Get(router, "/", GetOptions)
 	dto.Get(dto.NewRouter(nil, engine.Group("/api/ims/v1"), "IMS"), "/capabilities", GetIMSCapabilities)
+	dto.Get(dto.NewRouter(nil, engine.Group("/api/ims/v1"), "IMS"), "/lane-pricing", GetIMSLanePricing)
 	return engine
 }
 

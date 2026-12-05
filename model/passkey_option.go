@@ -12,6 +12,7 @@ import (
 	"github.com/QuantumNous/new-api/setting/system_setting"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
+	"gorm.io/gorm/logger"
 )
 
 var passkeyOptionMutex sync.Mutex
@@ -94,6 +95,12 @@ func validatePasskeyRPIDWithTx(tx *gorm.DB, rpID string) error {
 // including unrelated keys from UpdateOptionsBulk. Preview rolls back even the
 // initial default rows and never publishes a local configuration change.
 func UpdatePasskeyDomainOptions(values map[string]string, preview bool, confirmation string) (*PasskeyDomainChange, error) {
+	return updatePasskeyDomainOptions(values, preview, confirmation, nil)
+}
+
+func updatePasskeyDomainOptions(values map[string]string, preview bool, confirmation string, before func(*gorm.DB) error) (*PasskeyDomainChange, error) {
+	optionMutationMu.Lock()
+	defer optionMutationMu.Unlock()
 	passkeyOptionMutex.Lock()
 	defer passkeyOptionMutex.Unlock()
 	values = maps.Clone(values)
@@ -102,8 +109,33 @@ func UpdatePasskeyDomainOptions(values map[string]string, preview bool, confirma
 			return nil, err
 		}
 	}
+	var updatedAt string
+	var policySnapshot *RequestPolicySnapshot
 	var change *PasskeyDomainChange
-	err := DB.Transaction(func(tx *gorm.DB) error {
+	db := DB
+	for key := range values {
+		if before != nil || IsSensitiveOptionKey(key) {
+			db = db.Session(&gorm.Session{Logger: db.Logger.LogMode(logger.Silent)})
+			break
+		}
+	}
+	err := db.Transaction(func(tx *gorm.DB) error {
+		if err := lockOptionWrites(tx); err != nil {
+			return err
+		}
+		if before != nil {
+			if err := before(tx); err != nil {
+				return err
+			}
+		}
+		var policyErr error
+		policySnapshot, policyErr = prepareRequestPolicy(tx, values)
+		if policyErr != nil {
+			return policyErr
+		}
+		if err := validatePricingOptionUpdates(tx, values); err != nil {
+			return err
+		}
 		settings, serverAddress, err := lockPasskeyDomainSettings(tx)
 		if err != nil {
 			return err
@@ -226,13 +258,8 @@ func UpdatePasskeyDomainOptions(values map[string]string, preview bool, confirma
 		}
 		values["passkey.rp_id"], values["passkey.legacy_rp_ids"], values["passkey.origins"] = settings.RPID, settings.LegacyRPIDs, settings.Origins
 		values["ServerAddress"] = serverAddress
-		keys := slices.Sorted(maps.Keys(values))
-		for _, key := range keys {
-			if err := tx.Save(&Option{Key: key, Value: values[key]}).Error; err != nil {
-				return err
-			}
-		}
-		return nil
+		updatedAt, err = saveOptionValues(tx, values)
+		return err
 	})
 	if errors.Is(err, errPasskeyDomainPreview) {
 		return change, nil
@@ -247,6 +274,15 @@ func UpdatePasskeyDomainOptions(values map[string]string, preview bool, confirma
 			if err := updateOptionMap(key, value); err != nil {
 				return change, err
 			}
+		}
+	}
+	if policySnapshot != nil {
+		requestPolicySnapshot.Store(policySnapshot)
+	}
+	invalidateOptionPricing(values)
+	if updatedAt != "" {
+		if err := updateOptionMap(publicPriceUpdatedAtKey, updatedAt); err != nil {
+			return change, err
 		}
 	}
 	return change, nil

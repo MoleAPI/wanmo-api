@@ -708,48 +708,21 @@ func UpdateModelPricing(changes []ModelPricingChange) error {
 // locking, validation and transaction path as the model-level API.
 func UpdateModelPricingOptions(updates map[string]string) error {
 	return mutateModelPricingOptions(func(_ *gorm.DB, values map[string]map[string]any) error {
-		previous := maps.Clone(values)
-		names := make(map[string]bool)
-		for key, raw := range updates {
-			if !IsModelPricingOption(key) {
-				return fmt.Errorf("unsupported pricing field: %s", key)
-			}
-			var entries map[string]any
-			if err := common.UnmarshalJsonStr(raw, &entries); err != nil {
-				return err
-			}
-			if entries == nil {
-				return fmt.Errorf("%s must be a JSON object", key)
-			}
-			for _, entriesForKey := range []map[string]any{values[key], entries} {
-				for name := range entriesForKey {
-					if key == billing_setting.PluginBillingExprOption {
-						_, model, ok := billing_setting.SplitPluginBillingExprKey(name)
-						if !ok {
-							return fmt.Errorf("invalid plugin billing expression key: %s", name)
-						}
-						name = model
-					}
-					names[name] = true
-				}
-			}
-			values[key] = entries
-		}
-		for name := range names {
-			if err := validateModelPricing(name, modelPricingValues(values, name), modelPricingValues(previous, name)); err != nil {
-				return err
-			}
-		}
-		return nil
+		return validateModelPricingOptions(values, updates)
 	})
 }
 
 func mutateModelPricingOptions(mutate func(*gorm.DB, map[string]map[string]any) error) error {
+	optionMutationMu.Lock()
+	defer optionMutationMu.Unlock()
 	modelPricingMutationMu.Lock()
 	defer modelPricingMutationMu.Unlock()
 	var committed map[string]map[string]any
 	var updatedAt string
 	err := DB.Transaction(func(tx *gorm.DB) error {
+		if err := lockOptionWrites(tx); err != nil {
+			return err
+		}
 		values, existing, duplicated, err := readModelPricingMaps(lockForUpdate(tx))
 		if err != nil {
 			return err
@@ -808,6 +781,42 @@ func mutateModelPricingOptions(mutate func(*gorm.DB, map[string]map[string]any) 
 	ratio_setting.InvalidateExposedDataCache()
 	if updatedAt != "" {
 		return updateOptionMap(publicPriceUpdatedAtKey, updatedAt)
+	}
+	return nil
+}
+
+func validateModelPricingOptions(values map[string]map[string]any, updates map[string]string) error {
+	previous := maps.Clone(values)
+	names := make(map[string]bool)
+	for key, raw := range updates {
+		if !IsModelPricingOption(key) {
+			return fmt.Errorf("unsupported pricing field: %s", key)
+		}
+		var entries map[string]any
+		if err := common.UnmarshalJsonStr(raw, &entries); err != nil {
+			return err
+		}
+		if entries == nil {
+			return fmt.Errorf("%s must be a JSON object", key)
+		}
+		for _, entriesForKey := range []map[string]any{values[key], entries} {
+			for name := range entriesForKey {
+				if key == billing_setting.PluginBillingExprOption {
+					_, model, ok := billing_setting.SplitPluginBillingExprKey(name)
+					if !ok {
+						return fmt.Errorf("invalid plugin billing expression key: %s", name)
+					}
+					name = model
+				}
+				names[name] = true
+			}
+		}
+		values[key] = entries
+	}
+	for name := range names {
+		if err := validateModelPricing(name, modelPricingValues(values, name), modelPricingValues(previous, name)); err != nil {
+			return err
+		}
 	}
 	return nil
 }

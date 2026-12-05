@@ -423,7 +423,7 @@ func SetApiRouter(router *gin.Engine, engine *fuego.Engine) {
 		optionSyncGroup := apiRouter.Group("/option", middleware.SyncAuth(common.RoleRootUser), middleware.NoPAT())
 		optSync := dto.NewRouter(engine, optionSyncGroup, "Option", secDashboard())
 		dto.Get(optSync, "/", controller.GetOptions)
-		dto.PutB(optSync, "/", controller.UpdateOption)
+		dto.PutB(optSync, "/", controller.UpdateOptions)
 
 		optionGroup := apiRouter.Group("/option", middleware.RootAuth(), middleware.NoPAT())
 		opt := dto.NewRouter(engine, optionGroup, "Option", secDashboard())

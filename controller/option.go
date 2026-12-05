@@ -86,8 +86,8 @@ func buildCompletionRatioMetaValue(optionValues map[string]string) string {
 func GetOptions(c fuego.ContextNoBody) (*dto.Response[[]*model.Option], error) {
 	var options []*model.Option
 	optionValues := make(map[string]string)
-	common.OptionMapRWMutex.Lock()
-	for k, v := range common.OptionMap {
+	snapshot := model.OptionSnapshot()
+	for k, v := range snapshot {
 		if k == "theme.frontend" || k == "billing_setting.billing_mode" || k == "billing_setting.billing_expr" || k == "ResendKeyConfigured" || k == "GentleMailKeyConfigured" {
 			continue
 		}
@@ -104,22 +104,14 @@ func GetOptions(c fuego.ContextNoBody) (*dto.Response[[]*model.Option], error) {
 		}
 	}
 	options = append(options, &model.Option{
-		Key: "ResendKeyConfigured", Value: strconv.FormatBool(strings.TrimSpace(common.OptionMap["ResendApiKey"]) != ""),
+		Key: "ResendKeyConfigured", Value: strconv.FormatBool(strings.TrimSpace(snapshot["ResendApiKey"]) != ""),
 	}, &model.Option{
-		Key: "GentleMailKeyConfigured", Value: strconv.FormatBool(strings.TrimSpace(common.OptionMap["GentleMailApiKey"]) != ""),
+		Key: "GentleMailKeyConfigured", Value: strconv.FormatBool(strings.TrimSpace(snapshot["GentleMailApiKey"]) != ""),
 	})
-	common.OptionMapRWMutex.Unlock()
 	// Display the same effective expressions used by pricing and settlement,
 	// including built-in defaults absent from persisted administrator options.
-	for key, values := range map[string]map[string]string{
-		"billing_setting.billing_mode": billing_setting.GetBillingModeCopy(),
-		"billing_setting.billing_expr": billing_setting.GetBillingExprCopy(),
-	} {
-		encoded, err := common.Marshal(values)
-		if err != nil {
-			return dto.Fail[[]*model.Option](err.Error())
-		}
-		options = append(options, &model.Option{Key: key, Value: string(encoded)})
+	for _, key := range []string{"billing_setting.billing_mode", "billing_setting.billing_expr"} {
+		options = append(options, &model.Option{Key: key, Value: snapshot[key]})
 	}
 	options = append(options, &model.Option{
 		Key:   "CompletionRatioMeta",
@@ -141,6 +133,7 @@ func GetOptions(c fuego.ContextNoBody) (*dto.Response[[]*model.Option], error) {
 // Adding a key here widens what a leaked sync token can rewrite. Anything
 // affecting authentication, registration or payment belongs to root only.
 var syncAllowedOptionKeys = map[string]bool{
+	"OfficialModelPricing":         true, // Reference price metadata
 	"GroupRatio":                   true,
 	"UserUsableGroups":             true,
 	"AutoGroups":                   true,
@@ -206,11 +199,15 @@ func writePasskeyDomainSettingsError(c *gin.Context, err error) {
 }
 
 func UpdateOption(c fuego.ContextWithBody[dto.OptionUpdateRequest]) (dto.MessageResponse, error) {
-	ginCtx := dto.GinCtx(c)
 	option, err := c.Body()
 	if err != nil {
 		return dto.FailMsg("Invalid parameters")
 	}
+	return updateSingleOption(c, option)
+}
+
+func updateSingleOption(c fuego.ContextWithBody[dto.OptionUpdateRequest], option dto.OptionUpdateRequest) (dto.MessageResponse, error) {
+	ginCtx := dto.GinCtx(c)
 	// The sync's service credential reaches this route for pricing and routing
 	// only. Route access alone is not enough here: one handler serves every
 	// option, so without this check the token still reaches the auth-hardening
@@ -237,138 +234,169 @@ func UpdateOption(c fuego.ContextWithBody[dto.OptionUpdateRequest]) (dto.Message
 	default:
 		option.Value = fmt.Sprintf("%v", option.Value)
 	}
-	if err := operation_setting.ValidatePaymentPricingOption(option.Key, option.Value.(string)); err != nil {
+	if err := validateOptionUpdate(option); err != nil {
 		return dto.FailMsg(err.Error())
+	}
+	if model.IsPasskeyDomainOption(option.Key) {
+		// The confirmation flow (409 plus the affected credentials) only exists on
+		// PUT /api/option/passkey/domains; a removal that needs it fails here.
+		change, updateErr := model.UpdatePasskeyDomainOptions(map[string]string{option.Key: option.Value.(string)}, false, "")
+		recordPasskeyDomainAudit(ginCtx, change, false, updateErr)
+		if updateErr != nil {
+			return dto.FailMsg(updateErr.Error())
+		}
+		return dto.Msg("")
+	}
+	err := model.UpdateOption(option.Key, option.Value.(string))
+	if err != nil {
+		return dto.FailMsg(err.Error())
+	}
+	// 出于安全考虑只记录被修改的配置项名称，不记录配置值（可能含密钥等敏感信息）。
+	recordManageAudit(dto.GinCtx(c), "option.update", map[string]any{
+		"key": option.Key,
+	})
+	return dto.Msg("")
+}
+
+// validateOptionUpdate checks general settings rules without publishing runtime state.
+func validateOptionUpdate(option dto.OptionUpdateRequest) error {
+	var err error
+	if err := operation_setting.ValidatePaymentPricingOption(option.Key, option.Value.(string)); err != nil {
+		return err
 	}
 	switch option.Key {
 	case "QuotaForInviter", "QuotaForInvitee":
 		if isPositiveOptionValue(option.Value.(string)) && !operation_setting.IsPaymentComplianceConfirmed() {
-			return dto.FailMsg("Payment, redemption, subscription, and invitation reward features are disabled. The administrator must confirm compliance terms before enabling them.")
+			return errors.New("Payment, redemption, subscription, and invitation reward features are disabled. The administrator must confirm compliance terms before enabling them.")
 		}
 	default:
 		if isPaymentComplianceOptionKey(option.Key) {
-			return dto.FailMsg("Compliance confirmation fields cannot be modified through the general settings interface")
+			return errors.New("Compliance confirmation fields cannot be modified through the general settings interface")
 		}
 		// The request plugin API validates each instance config.
 		if option.Key == request_plugin_setting.InstancesOption {
-			return dto.FailMsg("Request plugin instances cannot be changed through the general settings API")
+			return errors.New("Request plugin instances cannot be changed through the general settings API")
 		}
 	}
 	if option.Key == "TaskPublicAddress" && option.Value.(string) != "" {
 		if err := service.ValidateTaskArtifactBaseURL(option.Value.(string)); err != nil {
-			return dto.FailMsg(err.Error())
+			return err
 		}
 	}
 	switch option.Key {
 	case "GitHubOAuthEnabled":
 		if option.Value == "true" && common.GitHubClientId == "" {
-			return dto.FailMsg("Cannot enable GitHub OAuth, please fill in GitHub Client ID and GitHub Client Secret first!")
+			return errors.New("Cannot enable GitHub OAuth, please fill in GitHub Client ID and GitHub Client Secret first!")
 		}
 	case "discord.enabled":
 		if option.Value == "true" && system_setting.GetDiscordSettings().ClientId == "" {
-			return dto.FailMsg("Cannot enable Discord OAuth, please fill in Discord Client ID and Discord Client Secret first!")
+			return errors.New("Cannot enable Discord OAuth, please fill in Discord Client ID and Discord Client Secret first!")
 		}
 	case "google.enabled":
 		if option.Value == "true" && system_setting.GetGoogleSettings().ClientId == "" {
-			return dto.FailMsg("Cannot enable Google OAuth, please fill in Google Client ID and Google Client Secret first!")
+			return errors.New("Cannot enable Google OAuth, please fill in Google Client ID and Google Client Secret first!")
 		}
 	case "oidc.enabled":
 		if option.Value == "true" && system_setting.GetOIDCSettings().ClientId == "" {
-			return dto.FailMsg("Cannot enable OIDC login, please fill in OIDC Client ID and OIDC Client Secret first!")
+			return errors.New("Cannot enable OIDC login, please fill in OIDC Client ID and OIDC Client Secret first!")
 		}
 	case "LinuxDOOAuthEnabled":
 		if option.Value == "true" && common.LinuxDOClientId == "" {
-			return dto.FailMsg("Cannot enable LinuxDO OAuth, please fill in LinuxDO Client ID and LinuxDO Client Secret first!")
+			return errors.New("Cannot enable LinuxDO OAuth, please fill in LinuxDO Client ID and LinuxDO Client Secret first!")
 		}
 	case "EmailDomainRestrictionEnabled":
 		if option.Value == "true" && len(common.EmailDomainWhitelist) == 0 {
-			return dto.FailMsg("Cannot enable email domain restriction, please fill in the restricted email domains first!")
+			return errors.New("Cannot enable email domain restriction, please fill in the restricted email domains first!")
 		}
 	case "WeChatAuthEnabled":
 		if option.Value == "true" && common.WeChatServerAddress == "" {
-			return dto.FailMsg("Cannot enable WeChat login, please fill in WeChat login configuration first!")
+			return errors.New("Cannot enable WeChat login, please fill in WeChat login configuration first!")
 		}
 	case "TurnstileCheckEnabled":
 		if option.Value == "true" && common.TurnstileSiteKey == "" {
-			return dto.FailMsg("Cannot enable Turnstile verification, please fill in Turnstile configuration first!")
+			return errors.New("Cannot enable Turnstile verification, please fill in Turnstile configuration first!")
 		}
 	case "TelegramOAuthEnabled":
 		if option.Value == "true" && !system_setting.GetTelegramSettings().IsConfigured() {
-			return dto.FailMsg("Telegram OAuth is not configured or enabled. Please contact your administrator.")
+			return errors.New("Telegram OAuth is not configured or enabled. Please contact your administrator.")
 		}
 	case "theme.frontend":
 		if option.Value != "default" && option.Value != "classic" {
-			return dto.FailMsg("Invalid theme value. Allowed values: default (new frontend), classic (legacy frontend)")
+			return errors.New("Invalid theme value. Allowed values: default (new frontend), classic (legacy frontend)")
 		}
 	case "GroupRatio":
 		err = ratio_setting.CheckGroupRatio(option.Value.(string))
 		if err != nil {
-			return dto.FailMsg(err.Error())
+			return err
 		}
 	case ratio_setting.GroupTierOptionKey:
 		err = ratio_setting.CheckGroupTiers(option.Value.(string), option.ExpectedVersion)
 		if err != nil {
-			return dto.FailMsg(err.Error())
+			return err
 		}
 	case "gemini.safety_settings":
 		err = model_setting.ValidateGeminiSafetySettings(option.Value.(string))
 		if err != nil {
-			return dto.FailMsg(err.Error())
+			return err
 		}
 	case "claude.default_max_tokens":
 		err = model_setting.ValidateClaudeDefaultMaxTokens(option.Value.(string))
 		if err != nil {
-			return dto.FailMsg(err.Error())
+			return err
 		}
 	case operation_setting.ToolPriceOptionKey:
 		err = operation_setting.ValidateToolPricesJSON(option.Value.(string))
 		if err != nil {
-			return dto.FailMsg(err.Error())
+			return err
 		}
 	case "ImageRatio":
-		err = ratio_setting.UpdateImageRatioByJSONString(option.Value.(string))
+		var parsed map[string]float64
+		err = common.UnmarshalJsonStr(option.Value.(string), &parsed)
 		if err != nil {
-			return dto.FailMsg(fmt.Sprintf("Failed to set image ratio: %v", err.Error()))
+			return errors.New(fmt.Sprintf("Failed to set image ratio: %v", err.Error()))
 		}
 	case "AudioRatio":
-		err = ratio_setting.UpdateAudioRatioByJSONString(option.Value.(string))
+		var parsed map[string]float64
+		err = common.UnmarshalJsonStr(option.Value.(string), &parsed)
 		if err != nil {
-			return dto.FailMsg(fmt.Sprintf("Failed to set audio ratio: %v", err.Error()))
+			return errors.New(fmt.Sprintf("Failed to set audio ratio: %v", err.Error()))
 		}
 	case "AudioCompletionRatio":
-		err = ratio_setting.UpdateAudioCompletionRatioByJSONString(option.Value.(string))
+		var parsed map[string]float64
+		err = common.UnmarshalJsonStr(option.Value.(string), &parsed)
 		if err != nil {
-			return dto.FailMsg(fmt.Sprintf("Failed to set audio completion ratio: %v", err.Error()))
+			return errors.New(fmt.Sprintf("Failed to set audio completion ratio: %v", err.Error()))
 		}
 	case "CreateCacheRatio":
-		err = ratio_setting.UpdateCreateCacheRatioByJSONString(option.Value.(string))
+		var parsed map[string]float64
+		err = common.UnmarshalJsonStr(option.Value.(string), &parsed)
 		if err != nil {
-			return dto.FailMsg(fmt.Sprintf("Failed to set cache creation ratio: %v", err.Error()))
+			return errors.New(fmt.Sprintf("Failed to set cache creation ratio: %v", err.Error()))
 		}
 	case "ModelRequestRateLimitGroup":
 		err = setting.CheckModelRequestRateLimitGroup(option.Value.(string))
 		if err != nil {
-			return dto.FailMsg(err.Error())
+			return err
 		}
 	case "ModelRequestRateLimitModels":
 		err = setting.CheckModelRequestRateLimitModels(option.Value.(string))
 		if err != nil {
-			return dto.FailMsg(err.Error())
+			return err
 		}
 	case "AutomaticDisableStatusCodes":
 		_, err = operation_setting.ParseHTTPStatusCodeRanges(option.Value.(string))
 		if err != nil {
-			return dto.FailMsg(err.Error())
+			return err
 		}
 	case "AutomaticRetryStatusCodes":
 		_, err = operation_setting.ParseHTTPStatusCodeRanges(option.Value.(string))
 		if err != nil {
-			return dto.FailMsg(err.Error())
+			return err
 		}
 	case "billing_setting.billing_expr":
 		expressions := make(map[string]string)
 		if err = common.UnmarshalJsonStr(option.Value.(string), &expressions); err != nil {
-			return dto.FailMsg("billing expression config must be a JSON object mapping model to expression: " + err.Error())
+			return errors.New("billing expression config must be a JSON object mapping model to expression: " + err.Error())
 		}
 		models := make([]string, 0, len(expressions))
 		for modelName := range expressions {
@@ -388,63 +416,45 @@ func UpdateOption(c fuego.ContextWithBody[dto.OptionUpdateRequest]) (dto.Message
 				billing_setting.PluginBillingExprOption: variants,
 			})
 			if err != nil {
-				return dto.FailMsg(fmt.Sprintf("invalid billing expression for model %s: %v", modelName, err))
+				return errors.New(fmt.Sprintf("invalid billing expression for model %s: %v", modelName, err))
 			}
 		}
 	case billing_setting.PluginBillingExprOption:
 		var expressions map[string]string
 		if err = common.UnmarshalJsonStr(option.Value.(string), &expressions); err != nil || expressions == nil {
-			return dto.FailMsg("plugin billing expressions must be a JSON object")
+			return errors.New("plugin billing expressions must be a JSON object")
 		}
 		for key, expression := range expressions {
 			plugin, name, valid := billing_setting.SplitPluginBillingExprKey(key)
 			if !valid {
-				return dto.FailMsg("invalid plugin billing expression key: " + key)
+				return errors.New("invalid plugin billing expression key: " + key)
 			}
 			if err = model.ValidateModelPricing(name, model.PricingValues{
 				billing_setting.PluginBillingExprOption: map[string]any{plugin: expression},
 			}); err != nil {
-				return dto.FailMsg(err.Error())
+				return err
 			}
 		}
 	case "console_setting.api_info":
 		err = console_setting.ValidateConsoleSettings(option.Value.(string), "ApiInfo")
 		if err != nil {
-			return dto.FailMsg(err.Error())
+			return err
 		}
 	case "console_setting.announcements":
 		err = console_setting.ValidateConsoleSettings(option.Value.(string), "Announcements")
 		if err != nil {
-			return dto.FailMsg(err.Error())
+			return err
 		}
 	case "console_setting.faq":
 		err = console_setting.ValidateConsoleSettings(option.Value.(string), "FAQ")
 		if err != nil {
-			return dto.FailMsg(err.Error())
+			return err
 		}
 	case "console_setting.uptime_kuma_groups":
 		err = console_setting.ValidateConsoleSettings(option.Value.(string), "UptimeKumaGroups")
 		if err != nil {
-			return dto.FailMsg(err.Error())
+			return err
 		}
 	}
-	if model.IsPasskeyDomainOption(option.Key) {
-		// The confirmation flow (409 plus the affected credentials) only exists on
-		// PUT /api/option/passkey/domains; a removal that needs it fails here.
-		change, updateErr := model.UpdatePasskeyDomainOptions(map[string]string{option.Key: option.Value.(string)}, false, "")
-		recordPasskeyDomainAudit(ginCtx, change, false, updateErr)
-		if updateErr != nil {
-			return dto.FailMsg(updateErr.Error())
-		}
-		return dto.Msg("")
-	}
-	err = model.UpdateOption(option.Key, option.Value.(string))
-	if err != nil {
-		return dto.FailMsg(err.Error())
-	}
-	// 出于安全考虑只记录被修改的配置项名称，不记录配置值（可能含密钥等敏感信息）。
-	recordManageAudit(dto.GinCtx(c), "option.update", map[string]any{
-		"key": option.Key,
-	})
-	return dto.Msg("")
+	return nil
 }

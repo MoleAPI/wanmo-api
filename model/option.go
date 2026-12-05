@@ -3,7 +3,6 @@ package model
 import (
 	"errors"
 	"maps"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -295,6 +294,8 @@ func InitOptionMap() {
 // LoadOptionsFromDatabase applies every stored option. A failed read keeps
 // the options in memory as they are.
 func LoadOptionsFromDatabase() error {
+	optionMutationMu.Lock()
+	defer optionMutationMu.Unlock()
 	requestPolicyOptionMutex.Lock()
 	defer requestPolicyOptionMutex.Unlock()
 	passkeyOptionMutex.Lock()
@@ -313,6 +314,9 @@ func LoadOptionsFromDatabase() error {
 	passkeyOptions := make(map[string]string)
 	publicPriceUpdatedAt := ""
 	for _, option := range options {
+		if option.Key == optionWriteLockKey {
+			continue
+		}
 		if option.Key == publicPriceUpdatedAtKey {
 			publicPriceUpdatedAt = option.Value
 			continue
@@ -340,6 +344,8 @@ const pricingReloadMinInterval = 5 // seconds
 // would otherwise refuse requests until the next tick. Rate-limited so a
 // genuinely unpriced model cannot turn every request into a database read.
 func ReloadPricingOptionsOnMiss() bool {
+	optionMutationMu.Lock()
+	defer optionMutationMu.Unlock()
 	if DB == nil {
 		return false
 	}
@@ -372,6 +378,12 @@ func SyncOptions(frequency int) {
 }
 
 func validateOptionValue(key string, value string) error {
+	if strings.EqualFold(key, optionWriteLockKey) {
+		return errors.New("internal option is read-only")
+	}
+	if err := validateOptionJSON(key, value); err != nil {
+		return err
+	}
 	if key == setting.UserRateLimitTiersOption {
 		_, err := setting.ParseUserRateLimitTiers(value)
 		return err
@@ -482,6 +494,8 @@ func UpdateOption(key string, value string) error {
 	if publicPricingOptionSnapshot(key) != nil {
 		return UpdateOptionsBulk(map[string]string{key: value})
 	}
+	optionMutationMu.Lock()
+	defer optionMutationMu.Unlock()
 	switch key {
 	case "EmailProvider", "ResendApiKey", "ResendFrom", "GentleMailApiKey", "GentleMailBaseURL", "GentleMailFrom":
 		emailDeliveryOptionMutex.Lock()
@@ -499,16 +513,16 @@ func UpdateOption(key string, value string) error {
 	if key == "GentleMailApiKey" || key == "GentleMailWebhookSecret" || key == operation_setting.IMSWebhookSecretOptionKey {
 		db = db.Session(&gorm.Session{Logger: db.Logger.LogMode(logger.Silent)})
 	}
-	if err := db.FirstOrCreate(&option, Option{Key: key}).Error; err != nil {
+	if err := db.Transaction(func(tx *gorm.DB) error {
+		if err := lockOptionWrites(tx); err != nil {
+			return err
+		}
+		option.Value = value
+		return tx.Save(&option).Error
+	}); err != nil {
 		return common.NewMessage("Failed to save option")
 	}
-	option.Value = value
-	// Save is a combination function.
-	// If save value does not contain primary key, it will execute Create,
-	// otherwise it will execute Update (with all fields).
-	if err := db.Save(&option).Error; err != nil {
-		return common.NewMessage("Failed to save option")
-	}
+
 	BumpSyncTopic(SyncTopicOptions)
 	// Update OptionMap
 	return updateOptionMap(key, value)
@@ -520,19 +534,12 @@ func UpdateOption(key string, value string) error {
 // is touched — safe for callers that must commit a set of related options
 // atomically (e.g. payment gateway binding).
 func UpdateOptionsBulk(values map[string]string) error {
+	return updateOptionsBulk(values, nil)
+}
+
+func updateOptionsBulk(values map[string]string, before func(*gorm.DB) error) error {
 	if len(values) == 0 {
 		return nil
-	}
-	for key := range values {
-		if IsPasskeyDomainOption(key) {
-			_, err := UpdatePasskeyDomainOptions(values, false, "")
-			return err
-		}
-	}
-	for key, value := range values {
-		if err := validateOptionValue(key, value); err != nil {
-			return err
-		}
 	}
 	// Both names update the same ratio maps. Persist matching values so a
 	// reload cannot restore an older value through the other name.
@@ -554,25 +561,20 @@ func UpdateOptionsBulk(values map[string]string) error {
 		values = maps.Clone(values)
 		values[alias] = value
 	}
-	var policySnapshot *RequestPolicySnapshot
 	for key := range values {
-		if IsRequestPolicyOption(key) {
-			requestPolicyOptionMutex.Lock()
-			defer requestPolicyOptionMutex.Unlock()
-			options := maps.Clone(CurrentRequestPolicy().Options)
-			for key, value := range values {
-				if IsRequestPolicyOption(key) {
-					options[key] = value
-				}
-			}
-			var err error
-			policySnapshot, err = BuildRequestPolicy(options)
-			if err != nil {
-				return err
-			}
-			break
+		if IsPasskeyDomainOption(key) {
+			_, err := updatePasskeyDomainOptions(values, false, "", before)
+			return err
 		}
 	}
+	optionMutationMu.Lock()
+	defer optionMutationMu.Unlock()
+	for key, value := range values {
+		if err := validateOptionValue(key, value); err != nil {
+			return err
+		}
+	}
+	var policySnapshot *RequestPolicySnapshot
 
 	for key := range values {
 		if publicPricingOptionSnapshot(key) != nil || IsModelPricingOption(key) {
@@ -583,48 +585,31 @@ func UpdateOptionsBulk(values map[string]string) error {
 	}
 	var updatedAt string
 	db := DB
-	if _, sensitive := values[operation_setting.IMSWebhookSecretOptionKey]; sensitive {
-		db = db.Session(&gorm.Session{Logger: db.Logger.LogMode(logger.Silent)})
+	for key := range values {
+		if before != nil || IsSensitiveOptionKey(key) {
+			db = db.Session(&gorm.Session{Logger: db.Logger.LogMode(logger.Silent)})
+			break
+		}
 	}
 	err := db.Transaction(func(tx *gorm.DB) error {
-		pricingChanged := false
-		for _, k := range slices.Sorted(maps.Keys(values)) {
-			v := values[k]
-			option := Option{Key: k}
-			if err := lockForUpdate(tx).FirstOrCreate(&option, Option{Key: k}).Error; err != nil {
-				return err
-			}
-			snapshot := publicPricingOptionSnapshot(k)
-			if snapshot != nil || IsModelPricingOption(k) {
-				before := option.Value
-				if before == "" {
-					if snapshot != nil {
-						before = snapshot()
-					} else {
-						encoded, err := common.Marshal(defaultPricingMaps()[k])
-						if err != nil {
-							return err
-						}
-						before = string(encoded)
-					}
-				}
-				changed, err := pricingOptionChanged(k, before, v)
-				if err != nil {
-					return err
-				}
-				pricingChanged = pricingChanged || changed
-			}
-			option.Value = v
-			if err := tx.Save(&option).Error; err != nil {
-				return err
-			}
-		}
-		if pricingChanged {
-			var err error
-			updatedAt, err = recordPublicPriceUpdate(tx)
+		if err := lockOptionWrites(tx); err != nil {
 			return err
 		}
-		return nil
+		if before != nil {
+			if err := before(tx); err != nil {
+				return err
+			}
+		}
+		var err error
+		policySnapshot, err = prepareRequestPolicy(tx, values)
+		if err != nil {
+			return err
+		}
+		if err := validatePricingOptionUpdates(tx, values); err != nil {
+			return err
+		}
+		updatedAt, err = saveOptionValues(tx, values)
+		return err
 	})
 	if err != nil {
 		return err
@@ -638,6 +623,7 @@ func UpdateOptionsBulk(values map[string]string) error {
 	if policySnapshot != nil {
 		requestPolicySnapshot.Store(policySnapshot)
 	}
+	invalidateOptionPricing(values)
 	if updatedAt != "" {
 		return updateOptionMap(publicPriceUpdatedAtKey, updatedAt)
 	}

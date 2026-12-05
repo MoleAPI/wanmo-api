@@ -1,5 +1,25 @@
 package dto
 
+// AttributionTouch is the sanitized first-party acquisition touch captured by
+// the public frontend. It is optional so older clients remain compatible.
+type AttributionTouch struct {
+	UTMSource    string `json:"utm_source,omitempty"`
+	UTMMedium    string `json:"utm_medium,omitempty"`
+	UTMCampaign  string `json:"utm_campaign,omitempty"`
+	UTMContent   string `json:"utm_content,omitempty"`
+	UTMTerm      string `json:"utm_term,omitempty"`
+	ClickIDType  string `json:"click_id_type,omitempty"`
+	ClickID      string `json:"click_id,omitempty"`
+	LandingPath  string `json:"landing_path,omitempty"`
+	ReferrerHost string `json:"referrer_host,omitempty"`
+	SeenAt       int64  `json:"seen_at,omitempty"`
+}
+
+type AttributionPayload struct {
+	First *AttributionTouch `json:"first,omitempty"`
+	Last  *AttributionTouch `json:"last,omitempty"`
+}
+
 // RegisterRequest is the request body for POST /api/user/register.
 type RegisterRequest struct {
 	Username         string `json:"username" validate:"max=64"`
@@ -11,9 +31,10 @@ type RegisterRequest struct {
 	// asked later.
 	CustomerType string `json:"customer_type,omitempty" validate:"omitempty,oneof=consumer business"`
 	// The terms notice the form showed; recorded as the accepted terms version.
-	TermsVersion string `json:"terms_version,omitempty" validate:"max=16"`
-	TermsLocale  string `json:"terms_locale,omitempty" validate:"max=16"`
-	TermsText    string `json:"terms_text,omitempty" validate:"max=20000"`
+	TermsVersion string              `json:"terms_version,omitempty" validate:"max=16"`
+	TermsLocale  string              `json:"terms_locale,omitempty" validate:"max=16"`
+	TermsText    string              `json:"terms_text,omitempty" validate:"max=20000"`
+	Attribution  *AttributionPayload `json:"attribution,omitempty"`
 }
 
 // LoginRequest is the request body for POST /api/user/login.
@@ -49,11 +70,12 @@ type UpdateUserSettingRequest struct {
 
 // ManageRequest is the request body for POST /api/user/manage.
 type ManageRequest struct {
-	Id     int      `json:"id"`
-	Action string   `json:"action"`
-	Value  int      `json:"value"`
-	Mode   string   `json:"mode"`
-	Groups []string `json:"groups"` // for action=set_usable_groups
+	RateLimitTierOverride *string  `json:"rate_limit_tier_override,omitempty"` // for action=set_rate_limit_tier; empty clears the override
+	Id                    int      `json:"id"`
+	Action                string   `json:"action"`
+	Value                 int      `json:"value"`
+	Mode                  string   `json:"mode"`
+	Groups                []string `json:"groups"` // for action=set_usable_groups
 }
 
 // ManageUserData is the response data for POST /api/user/manage.
@@ -151,6 +173,7 @@ type UserSelfData struct {
 	// Negotiated enterprise top-up bonus, 0 when the account has none. Also what
 	// the dashboard keys the partner-only gift card section off.
 	TopUpBonusPercent         float64 `json:"topup_bonus_percent"`
+	EnterpriseVerified        bool    `json:"enterprise_verified"`
 	AffCommissionMaxRecharges int     `json:"aff_commission_max_recharges"`
 	InviterId                 int     `json:"inviter_id"`
 	LinuxDOId                 string  `json:"linux_do_id"`

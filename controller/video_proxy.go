@@ -26,6 +26,7 @@ import (
 	relaychannel "github.com/QuantumNous/new-api/relay/channel"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/system_setting"
+	"github.com/QuantumNous/new-api/types"
 	"github.com/gin-gonic/gin"
 	"golang.org/x/net/http/httpguts"
 )
@@ -87,6 +88,7 @@ func VideoProxy(c *gin.Context) {
 		return
 	}
 
+	storedArtifact := types.TaskArtifact{Key: "video", Type: "video", MimeType: "video/mp4"}
 	var descriptor *relaychannel.TaskContentRequest
 	if taskHasPluginExecution(task) {
 		artifacts, projectionErr := projectTaskArtifacts(task)
@@ -94,6 +96,10 @@ func VideoProxy(c *gin.Context) {
 			for _, artifact := range artifacts {
 				if artifact.Type != "video" {
 					continue
+				}
+				storedArtifact = artifact
+				if serveStoredTaskArtifact(c, task, storedArtifact, nil) {
+					return
 				}
 				adaptor, adaptorErr := initTaskArtifactAdaptor(task)
 				if adaptorErr == nil {
@@ -149,6 +155,9 @@ func VideoProxy(c *gin.Context) {
 			Credentialless: true,
 		}
 
+	}
+	if serveStoredTaskArtifact(c, task, storedArtifact, descriptor) {
+		return
 	}
 	if err := proxyTaskMedia(c, task, descriptor); err != nil {
 		writeTaskMediaProxyError(c, err)

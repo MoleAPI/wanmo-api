@@ -22,28 +22,43 @@ import { PAYMENT_TYPES } from '../constants'
 import { requestPaymentAmount } from './use-payment'
 
 describe('payment amount routing', () => {
-  test('uses the dedicated Waffo amount calculator', async () => {
-    const calls: string[] = []
-    const amount = await requestPaymentAmount(120, PAYMENT_TYPES.WAFFO, {
-      regular: async () => {
-        calls.push('regular')
-        return { success: true, data: '1' }
-      },
-      stripe: async () => {
-        calls.push('stripe')
-        return { success: true, data: '2' }
-      },
-      waffo: async (request) => {
-        calls.push(`waffo:${request.amount}`)
-        return { success: true, data: '18.75' }
-      },
-      waffoPancake: async () => {
-        calls.push('pancake')
-        return { success: true, data: '4' }
-      },
-    })
+  test.each([
+    [PAYMENT_TYPES.WAFFO, 'waffo:120', '18.75'],
+    [PAYMENT_TYPES.LANTU, 'lantu:120', '14.60'],
+    [PAYMENT_TYPES.NOWPAYMENTS, 'nowpayments:120', '120.50'],
+  ])(
+    'quotes %s through its own payment gateway',
+    async (type, call, expected) => {
+      const calls: string[] = []
+      const amount = await requestPaymentAmount(120, type, {
+        lantu: async (request) => {
+          calls.push(`lantu:${request.amount}`)
+          return { success: true, data: '14.60' }
+        },
+        nowPayments: async (request) => {
+          calls.push(`nowpayments:${request.amount}`)
+          return { success: true, data: '120.50' }
+        },
+        regular: async () => {
+          calls.push('regular')
+          return { success: true, data: '1' }
+        },
+        stripe: async () => {
+          calls.push('stripe')
+          return { success: true, data: '2' }
+        },
+        waffo: async (request) => {
+          calls.push(`waffo:${request.amount}`)
+          return { success: true, data: '18.75' }
+        },
+        waffoPancake: async () => {
+          calls.push('pancake')
+          return { success: true, data: '4' }
+        },
+      })
 
-    expect(amount).toBe(18.75)
-    expect(calls).toEqual(['waffo:120'])
-  })
+      expect(amount).toBe(Number(expected))
+      expect(calls).toEqual([call])
+    }
+  )
 })

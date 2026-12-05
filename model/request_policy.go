@@ -213,20 +213,25 @@ func refreshRequestPolicySnapshot() error {
 // UpdateRequestPolicyOptions validates the entire resulting policy before any
 // write. Unknown JSON rule fields stay in the original option string.
 func UpdateRequestPolicyOptions(values map[string]string) error {
+	optionMutationMu.Lock()
+	defer optionMutationMu.Unlock()
 	requestPolicyOptionMutex.Lock()
 	defer requestPolicyOptionMutex.Unlock()
-	options := maps.Clone(CurrentRequestPolicy().Options)
-	for key, value := range values {
+	for key := range values {
 		if !IsRequestPolicyOption(key) {
 			return fmt.Errorf("not a request policy option: %s", key)
 		}
-		options[key] = value
 	}
-	snapshot, err := BuildRequestPolicy(options)
-	if err != nil {
-		return err
-	}
+	var snapshot *RequestPolicySnapshot
 	if err := DB.Transaction(func(tx *gorm.DB) error {
+		if err := lockOptionWrites(tx); err != nil {
+			return err
+		}
+		var err error
+		snapshot, err = prepareRequestPolicy(tx, values)
+		if err != nil {
+			return err
+		}
 		for key, value := range values {
 			option := Option{Key: key}
 			if err := tx.FirstOrCreate(&option, Option{Key: key}).Error; err != nil {

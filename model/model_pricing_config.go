@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"reflect"
 	"slices"
 	"sort"
 	"strings"
@@ -63,6 +64,13 @@ type ModelPricingSnapshot struct {
 }
 
 var ErrModelPricingConflict = errors.New("model pricing changed; reload before saving")
+
+// ErrFreeModelMustBeZero rejects a price on a ":free" model, whose price is
+// zero by definition.
+var ErrFreeModelMustBeZero = errors.New("a :free model must have a zero price")
+
+// freeModelPriceKeys are the prices that must stay zero on a ":free" model.
+var freeModelPriceKeys = []string{"ModelRatio", "ModelPrice", "CompletionRatio"}
 
 // Lock order is stable across instances. Creating missing option rows inside
 // the transaction also serializes the first write to an unconfigured database.
@@ -205,6 +213,13 @@ func effectiveModelPricing(values map[string]map[string]any, name string) Pricin
 	}
 	if _, exists := result["ModelPrice"]; exists {
 		return result
+	}
+	if _, exists := result["ModelRatio"]; !exists && ratio_setting.IsFreeModelName(name) {
+		// Relay bills an unconfigured ":free" model at zero; show what it bills.
+		result["ModelRatio"] = float64(0)
+		if _, exists := result["CompletionRatio"]; !exists {
+			result["CompletionRatio"] = float64(0)
+		}
 	}
 	if _, exists := result["ModelRatio"]; !exists && operation_setting.SelfUseModeEnabled {
 		result["ModelRatio"] = float64(37.5)
@@ -622,11 +637,33 @@ func validateModelPricing(name string, values, previous PricingValues) error {
 		if !ok || math.IsNaN(number) || math.IsInf(number, 0) || number < 0 {
 			return fmt.Errorf("%s must be a finite, non-negative number", key)
 		}
+		// A price stored before the rule stays saveable, so saving other
+		// models does not fail on it; a new or changed one must be zero.
+		if number != 0 && ratio_setting.IsFreeModelName(name) && slices.Contains(freeModelPriceKeys, key) && previous[key] != value {
+			return fmt.Errorf("model %s: %s: %w", name, key, ErrFreeModelMustBeZero)
+		}
 	}
 	if values["billing_setting.billing_mode"] == "tiered_expr" {
 		if _, exists := values["billing_setting.billing_expr"]; !exists {
 			if _, builtin := billing_setting.GetBuiltinBillingExpr(name); !builtin {
 				return errors.New("billing expression is required")
+			}
+		}
+		// A ":free" model's expression must charge nothing either. Like the
+		// ratios above, one stored before the rule stays saveable unchanged.
+		changed := previous["billing_setting.billing_mode"] != "tiered_expr" ||
+			previous["billing_setting.billing_expr"] != values["billing_setting.billing_expr"]
+		if ratio_setting.IsFreeModelName(name) && changed {
+			expression, _ := values["billing_setting.billing_expr"].(string)
+			if expression == "" {
+				expression, _ = billing_setting.GetBuiltinBillingExpr(name)
+			}
+			free, err := billing_setting.ExprChargesNothing(expression)
+			if err != nil {
+				return fmt.Errorf("model %s: %w", name, err)
+			}
+			if !free {
+				return fmt.Errorf("model %s: billing expression: %w", name, ErrFreeModelMustBeZero)
 			}
 		}
 	}
@@ -671,47 +708,21 @@ func UpdateModelPricing(changes []ModelPricingChange) error {
 // locking, validation and transaction path as the model-level API.
 func UpdateModelPricingOptions(updates map[string]string) error {
 	return mutateModelPricingOptions(func(_ *gorm.DB, values map[string]map[string]any) error {
-		previous := maps.Clone(values)
-		names := make(map[string]bool)
-		for key, raw := range updates {
-			if !IsModelPricingOption(key) {
-				return fmt.Errorf("unsupported pricing field: %s", key)
-			}
-			var entries map[string]any
-			if err := common.UnmarshalJsonStr(raw, &entries); err != nil {
-				return err
-			}
-			if entries == nil {
-				return fmt.Errorf("%s must be a JSON object", key)
-			}
-			for _, entriesForKey := range []map[string]any{values[key], entries} {
-				for name := range entriesForKey {
-					if key == billing_setting.PluginBillingExprOption {
-						_, model, ok := billing_setting.SplitPluginBillingExprKey(name)
-						if !ok {
-							return fmt.Errorf("invalid plugin billing expression key: %s", name)
-						}
-						name = model
-					}
-					names[name] = true
-				}
-			}
-			values[key] = entries
-		}
-		for name := range names {
-			if err := validateModelPricing(name, modelPricingValues(values, name), modelPricingValues(previous, name)); err != nil {
-				return err
-			}
-		}
-		return nil
+		return validateModelPricingOptions(values, updates)
 	})
 }
 
 func mutateModelPricingOptions(mutate func(*gorm.DB, map[string]map[string]any) error) error {
+	optionMutationMu.Lock()
+	defer optionMutationMu.Unlock()
 	modelPricingMutationMu.Lock()
 	defer modelPricingMutationMu.Unlock()
 	var committed map[string]map[string]any
+	var updatedAt string
 	err := DB.Transaction(func(tx *gorm.DB) error {
+		if err := lockOptionWrites(tx); err != nil {
+			return err
+		}
 		values, existing, duplicated, err := readModelPricingMaps(lockForUpdate(tx))
 		if err != nil {
 			return err
@@ -720,7 +731,9 @@ func mutateModelPricingOptions(mutate func(*gorm.DB, map[string]map[string]any) 
 			common.SysError(common.LogText("options table has duplicate pricing keys [%s]; the table is missing a primary key", strings.Join(duplicated, ", ")))
 		}
 		defaults := defaultPricingMaps()
+		previous := make(map[string]map[string]any, len(values))
 		for _, key := range modelPricingOptionKeys {
+			previous[key] = maps.Clone(values[key])
 			if existing[key] {
 				continue
 			}
@@ -745,6 +758,12 @@ func mutateModelPricingOptions(mutate func(*gorm.DB, map[string]map[string]any) 
 				return err
 			}
 		}
+		if !reflect.DeepEqual(previous, values) {
+			updatedAt, err = recordPublicPriceUpdate(tx)
+			if err != nil {
+				return err
+			}
+		}
 		committed = values
 		return nil
 	})
@@ -760,5 +779,44 @@ func mutateModelPricingOptions(mutate func(*gorm.DB, map[string]map[string]any) 
 	}
 	RefreshPricing()
 	ratio_setting.InvalidateExposedDataCache()
+	if updatedAt != "" {
+		return updateOptionMap(publicPriceUpdatedAtKey, updatedAt)
+	}
+	return nil
+}
+
+func validateModelPricingOptions(values map[string]map[string]any, updates map[string]string) error {
+	previous := maps.Clone(values)
+	names := make(map[string]bool)
+	for key, raw := range updates {
+		if !IsModelPricingOption(key) {
+			return fmt.Errorf("unsupported pricing field: %s", key)
+		}
+		var entries map[string]any
+		if err := common.UnmarshalJsonStr(raw, &entries); err != nil {
+			return err
+		}
+		if entries == nil {
+			return fmt.Errorf("%s must be a JSON object", key)
+		}
+		for _, entriesForKey := range []map[string]any{values[key], entries} {
+			for name := range entriesForKey {
+				if key == billing_setting.PluginBillingExprOption {
+					_, model, ok := billing_setting.SplitPluginBillingExprKey(name)
+					if !ok {
+						return fmt.Errorf("invalid plugin billing expression key: %s", name)
+					}
+					name = model
+				}
+				names[name] = true
+			}
+		}
+		values[key] = entries
+	}
+	for name := range names {
+		if err := validateModelPricing(name, modelPricingValues(values, name), modelPricingValues(previous, name)); err != nil {
+			return err
+		}
+	}
 	return nil
 }

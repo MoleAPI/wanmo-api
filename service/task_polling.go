@@ -73,6 +73,7 @@ var ReportTaskFunc func(task *model.Task)
 // reportFinalTask reports a task once, after its final state is stored and
 // settled. A task no instance may report costs nothing.
 func reportFinalTask(task *model.Task) {
+	QueueFinishedTaskArtifacts(task)
 	if ReportTaskFunc != nil && task.PrivateData.RequestPlugins != nil {
 		ReportTaskFunc(task)
 	}

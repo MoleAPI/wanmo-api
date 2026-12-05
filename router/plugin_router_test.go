@@ -895,7 +895,7 @@ func TestProductionPluginNativeQueryTraversesInnerRouter(t *testing.T) {
 		group jsplugin.RouteGroup,
 	) []gin.HandlerFunc {
 		production := productionPluginRouteHandlers(generation, group)
-		return []gin.HandlerFunc{
+		return append([]gin.HandlerFunc{
 			production[0],
 			func(c *gin.Context) {
 				common.SetContextKey(c, constant.ContextKeyUserId, 91)
@@ -903,12 +903,7 @@ func TestProductionPluginNativeQueryTraversesInnerRouter(t *testing.T) {
 				common.SetContextKey(c, constant.ContextKeyTokenGroup, "default")
 				c.Next()
 			},
-			production[3],
-			production[4],
-			production[5],
-			production[6],
-			production[7],
-		}
+		}, production[3:]...)
 	}
 	outer, registry := newPluginRouterTest(t, []*jsplugin.LoadedPlugin{kling}, authenticatedProductionHandlers)
 	outer.NoRoute((&pluginRouteDispatcher{registry: registry}).dispatch)

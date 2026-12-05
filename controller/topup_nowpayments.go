@@ -6,12 +6,12 @@ import (
 	"crypto/hmac"
 	"crypto/sha512"
 	"encoding/hex"
-	stdjson "encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"log"
+	"math"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -26,7 +26,9 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/go-fuego/fuego"
+	"github.com/shopspring/decimal"
 	"github.com/thanhpk/randstr"
+	"gorm.io/gorm"
 )
 
 const (
@@ -49,9 +51,9 @@ const (
 	nowPaymentsFlatFeeMaxMoney = 1.0  // apply the flat buffer only at/below this
 )
 
-func applyNowPaymentsFeeSurcharge(baseMoney float64) float64 {
+func applyNowPaymentsFeeSurcharge(baseMoney float64, currency string) float64 {
 	surcharged := baseMoney * (1 + nowPaymentsFeePercent)
-	if baseMoney <= nowPaymentsFlatFeeMaxMoney {
+	if strings.EqualFold(currency, "USD") && baseMoney <= nowPaymentsFlatFeeMaxMoney {
 		surcharged += nowPaymentsFeeFlatUSD
 	}
 	return surcharged
@@ -65,41 +67,32 @@ func nowPaymentsApiBase() string {
 }
 
 func RequestNowPaymentsAmount(c fuego.ContextWithBody[dto.NowPaymentsPayRequest]) (*dto.Response[string], error) {
+	if !isNowPaymentsTopUpEnabled() {
+		return dto.Fail[string]("NowPayments payment is disabled")
+	}
 	req, err := c.Body()
 	if err != nil {
 		return dto.Fail[string]("Invalid parameters")
 	}
-	if req.Amount < getNowPaymentsMinTopup() {
-		return dto.Fail[string](fmt.Sprintf("Top-up amount cannot be less than %v", getNowPaymentsMinTopup()))
-	}
-	id := dto.UserID(c)
-	group, err := model.GetUserGroup(id, true)
+	group := dto.GinCtx(c).GetString("group")
+	_, invoicePrice, err := nowPaymentsQuote(dto.UserID(c), req.Amount, group, setting.NowPaymentsCurrency)
 	if err != nil {
-		return dto.Fail[string]("Failed to get user group")
+		return dto.Fail[string](err.Error())
 	}
-	payMoney := getNowPaymentsPayMoney(float64(req.Amount), group)
-	if payMoney <= 0.01 {
-		return dto.Fail[string]("Top-up amount is too low")
-	}
-	// Quote the fee-inclusive total so the displayed amount matches the invoice.
-	payMoney = applyNowPaymentsFeeSurcharge(payMoney)
-	return dto.Ok(strconv.FormatFloat(payMoney, 'f', 2, 64))
+	return dto.Ok(strconv.FormatFloat(invoicePrice, 'f', 2, 64))
 }
 
 func RequestNowPaymentsPay(c fuego.ContextWithBody[dto.NowPaymentsPayRequest]) (*dto.Response[dto.NowPaymentsPayData], error) {
 	ginCtx := dto.GinCtx(c)
+	if !isNowPaymentsTopUpEnabled() {
+		return dto.Fail[dto.NowPaymentsPayData]("NowPayments payment is disabled")
+	}
 	req, err := c.Body()
 	if err != nil {
 		return dto.Fail[dto.NowPaymentsPayData]("Invalid parameters")
 	}
 	if req.PaymentMethod != PaymentMethodNowPayments {
 		return dto.Fail[dto.NowPaymentsPayData]("Payment channel is not supported")
-	}
-	if req.Amount < getNowPaymentsMinTopup() {
-		return dto.Fail[dto.NowPaymentsPayData](fmt.Sprintf("Top-up amount cannot be less than %v", getNowPaymentsMinTopup()))
-	}
-	if req.Amount > 10000 {
-		return dto.Fail[dto.NowPaymentsPayData]("Top-up amount cannot exceed 10000")
 	}
 
 	if req.SuccessURL != "" && common.ValidateRedirectURL(req.SuccessURL) != nil {
@@ -110,60 +103,62 @@ func RequestNowPaymentsPay(c fuego.ContextWithBody[dto.NowPaymentsPayRequest]) (
 	}
 
 	id := dto.UserID(c)
-	user, err := model.GetUserById(id, false)
-	if err != nil || user == nil {
-		return dto.Fail[dto.NowPaymentsPayData]("Failed to get user information")
-	}
-	chargedMoney := GetChargedAmount(float64(req.Amount), *user)
-	// User covers the crypto network/service fee: invoice for a bit more than the
-	// credited amount. Quota is credited on chargedMoney (topUp.Money below), the
-	// surcharge only inflates the NowPayments invoice price.
-	invoicePrice := applyNowPaymentsFeeSurcharge(chargedMoney)
-
-	reference := fmt.Sprintf("nowpayments-ref-%d-%d-%s", user.Id, time.Now().UnixMilli(), randstr.String(4))
-	referenceId := NowPaymentsTopUpRefPrefix + common.Sha1([]byte(reference))
-
-	payLink, err := genNowPaymentsInvoice(ginCtx, referenceId, invoicePrice, req.SuccessURL, req.CancelURL, fmt.Sprintf("new-api topup %d units", req.Amount))
+	currency := setting.NowPaymentsCurrency
+	credit, invoicePrice, err := nowPaymentsQuote(id, req.Amount, ginCtx.GetString("group"), currency)
 	if err != nil {
-		log.Println("failed to get NowPayments payment link:", err)
+		return dto.Fail[dto.NowPaymentsPayData](err.Error())
+	}
+
+	reference := fmt.Sprintf("nowpayments-ref-%d-%d-%s", id, time.Now().UnixMilli(), randstr.String(4))
+	referenceID := NowPaymentsTopUpRefPrefix + common.Sha1([]byte(reference))
+	invoiceID, link, err := genNowPaymentsInvoice(ginCtx, referenceID, invoicePrice, currency, req.SuccessURL, req.CancelURL, "Wallet top-up")
+	if err != nil {
+		logger.LogWarn(ginCtx.Request.Context(), fmt.Sprintf("NowPayments invoice creation failed trade_no=%s", referenceID))
 		return dto.Fail[dto.NowPaymentsPayData]("Failed to start payment")
 	}
 
 	topUp := &model.TopUp{
 		UserId:          id,
-		Amount:          req.Amount,
-		Money:           chargedMoney,
-		TradeNo:         referenceId,
+		Amount:          credit,
+		Money:           float64(credit),
+		ChargedMoney:    invoicePrice,
+		TradeNo:         referenceID,
 		PaymentMethod:   PaymentMethodNowPayments,
 		PaymentProvider: model.PaymentProviderNowPayments,
 		CreateTime:      time.Now().Unix(),
 		Status:          common.TopUpStatusPending,
-		InvoiceUrl:      payLink,
+		InvoiceUrl:      link,
+		PaymentCheckout: model.PaymentCheckout{
+			CheckoutID: invoiceID, CheckoutCurrency: currency,
+		},
 	}
 	if err = topUp.Insert(); err != nil {
 		return dto.Fail[dto.NowPaymentsPayData]("Failed to create order")
 	}
-	return dto.Ok(dto.NowPaymentsPayData{PayLink: payLink})
+	return dto.Ok(dto.NowPaymentsPayData{PayLink: link})
 }
 
-func genNowPaymentsInvoice(c *gin.Context, referenceId string, payMoney float64, successURL, cancelURL, description string) (string, error) {
-	if setting.NowPaymentsApiKey == "" {
-		return "", errors.New("NowPayments API key is not configured")
-	}
+const nowPaymentsBodyLimit = 64 << 10
 
+var nowPaymentsHTTPClient = &http.Client{
+	Timeout:       20 * time.Second,
+	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+}
+
+func genNowPaymentsInvoice(c *gin.Context, referenceID string, money float64, currency, successURL, cancelURL, description string) (string, string, error) {
 	if successURL == "" {
-		successURL = paymentReturnPath(c, "/console/log")
+		successURL = paymentReturnPath(c, "/usage-logs")
 	}
 	if cancelURL == "" {
-		cancelURL = paymentReturnPath(c, "/console/topup")
+		cancelURL = paymentReturnPath(c, "/wallet")
 	}
 
 	body := dto.NowPaymentsInvoiceRequest{
-		PriceAmount:      payMoney,
-		PriceCurrency:    "usd",
-		OrderId:          referenceId,
+		PriceAmount:      money,
+		PriceCurrency:    strings.ToLower(currency),
+		OrderId:          referenceID,
 		OrderDescription: description,
-		IpnCallbackURL:   service.GetCallbackAddress() + "/api/nowpayments/webhook",
+		IpnCallbackURL:   common.BuildURL(service.GetCallbackAddress(), "/api/nowpayments/webhook"),
 		SuccessURL:       successURL,
 		CancelURL:        cancelURL,
 		IsFixedRate:      setting.NowPaymentsIsFixedRate,
@@ -171,68 +166,57 @@ func genNowPaymentsInvoice(c *gin.Context, referenceId string, payMoney float64,
 	}
 	jsonData, err := common.Marshal(body)
 	if err != nil {
-		return "", fmt.Errorf("failed to marshal NowPayments request: %s", err.Error())
+		return "", "", err
 	}
-
-	apiUrl := nowPaymentsApiBase() + "/invoice"
-	req, err := http.NewRequest("POST", apiUrl, bytes.NewBuffer(jsonData))
+	req, err := http.NewRequestWithContext(c.Request.Context(), http.MethodPost, nowPaymentsApiBase()+"/invoice", bytes.NewReader(jsonData))
 	if err != nil {
-		return "", fmt.Errorf("failed to create NowPayments request: %s", err.Error())
+		return "", "", err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("x-api-key", setting.NowPaymentsApiKey)
+	var invoice dto.NowPaymentsInvoiceResponse
+	if err := doNowPaymentsRequest(req, &invoice); err != nil {
+		return "", "", err
+	}
+	invoiceID := common.JsonRawMessageToString(invoice.Id)
+	if id, err := strconv.ParseInt(invoiceID, 10, 64); err != nil || id <= 0 {
+		return "", "", errors.New("NowPayments invoice identifier is invalid")
+	}
+	link, err := url.Parse(invoice.InvoiceURL)
+	if err != nil || link.Scheme != "https" || link.User != nil ||
+		(link.Hostname() != "nowpayments.io" && !strings.HasSuffix(link.Hostname(), ".nowpayments.io")) ||
+		(invoice.OrderId != "" && invoice.OrderId != referenceID) ||
+		(invoice.PriceCurrency != "" && !strings.EqualFold(invoice.PriceCurrency, currency)) ||
+		(len(invoice.PriceAmount) != 0 && !paymentMoneyMatches(money, common.JsonRawMessageToString(invoice.PriceAmount))) {
+		return "", "", errors.New("NowPayments invoice did not match order")
+	}
+	return invoiceID, link.String(), nil
+}
 
-	client := &http.Client{Timeout: 30 * time.Second}
-	resp, err := client.Do(req)
+func doNowPaymentsRequest(req *http.Request, result any) error {
+	req.Header.Set("x-api-key", setting.NowPaymentsApiKey)
+	resp, err := nowPaymentsHTTPClient.Do(req)
 	if err != nil {
-		return "", fmt.Errorf("failed to send NowPayments request: %s", err.Error())
+		return err
 	}
 	defer resp.Body.Close()
-
-	respBody, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return "", fmt.Errorf("failed to read NowPayments response: %s", err.Error())
-	}
-
 	if resp.StatusCode/100 != 2 {
-		return "", fmt.Errorf("nowpayments invoice creation failed status=%d body=%s", resp.StatusCode, string(respBody))
+		return fmt.Errorf("NowPayments returned HTTP %d", resp.StatusCode)
 	}
-
-	var invoiceResp dto.NowPaymentsInvoiceResponse
-	if err = common.Unmarshal(respBody, &invoiceResp); err != nil {
-		return "", fmt.Errorf("failed to parse NowPayments response: %s", err.Error())
+	body, err := io.ReadAll(io.LimitReader(resp.Body, nowPaymentsBodyLimit+1))
+	if err != nil || len(body) > nowPaymentsBodyLimit {
+		return errors.New("invalid NowPayments response")
 	}
-	if invoiceResp.InvoiceURL == "" {
-		return "", errors.New("nowpayments returned empty invoice_url")
-	}
-	return invoiceResp.InvoiceURL, nil
+	return common.Unmarshal(body, result)
 }
 
-// canonicalJSONForNowPaymentsHMAC re-marshals payload with sorted keys for
-// HMAC-SHA512 signature parity with NowPayments. Direct encoding/json use
-// (Rule 1 exception) is required because byte-exact key ordering matters.
-func canonicalJSONForNowPaymentsHMAC(payload []byte) ([]byte, error) {
-	dec := stdjson.NewDecoder(bytes.NewReader(payload))
-	dec.UseNumber()
-	var obj map[string]any
-	if err := dec.Decode(&obj); err != nil {
-		return nil, err
-	}
-	return stdjson.Marshal(obj)
-}
-
-func verifyNowPaymentsSignature(payload []byte, sig, secret string) bool {
-	if secret == "" || sig == "" {
+func verifyNowPaymentsSignature(canonical []byte, sig, secret string) bool {
+	if strings.TrimSpace(secret) == "" || strings.TrimSpace(sig) == "" {
 		return false
 	}
-	sorted, err := canonicalJSONForNowPaymentsHMAC(payload)
-	if err != nil {
-		return false
-	}
-	mac := hmac.New(sha512.New, []byte(secret))
-	mac.Write(sorted)
+	mac := hmac.New(sha512.New, []byte(strings.TrimSpace(secret)))
+	mac.Write(canonical)
 	expected := hex.EncodeToString(mac.Sum(nil))
-	return hmac.Equal([]byte(sig), []byte(expected))
+	return hmac.Equal([]byte(strings.ToLower(strings.TrimSpace(sig))), []byte(expected))
 }
 
 func NowPaymentsWebhook(c *gin.Context) {
@@ -245,13 +229,17 @@ func NowPaymentsWebhook(c *gin.Context) {
 		return
 	}
 
-	bodyBytes, err := io.ReadAll(c.Request.Body)
+	bodyBytes, err := io.ReadAll(io.LimitReader(c.Request.Body, nowPaymentsBodyLimit+1))
 	if err != nil {
 		logger.LogError(ctx, fmt.Sprintf("NowPayments webhook failed to read payload client_ip=%s error=%q", callerIp, err.Error()))
 		c.AbortWithStatus(http.StatusBadRequest)
 		return
 	}
 
+	if len(bodyBytes) > nowPaymentsBodyLimit {
+		c.AbortWithStatus(http.StatusRequestEntityTooLarge)
+		return
+	}
 	signature := c.GetHeader(NowPaymentsSignatureHeader)
 	if signature == "" {
 		logger.LogWarn(ctx, fmt.Sprintf("NowPayments webhook missing signature client_ip=%s", callerIp))
@@ -259,14 +247,15 @@ func NowPaymentsWebhook(c *gin.Context) {
 		return
 	}
 
-	if !verifyNowPaymentsSignature(bodyBytes, signature, setting.NowPaymentsIpnSecret) {
+	canonical, err := common.CanonicalPaymentJSON(bodyBytes)
+	if err != nil || !verifyNowPaymentsSignature(canonical, signature, setting.NowPaymentsIpnSecret) {
 		logger.LogWarn(ctx, fmt.Sprintf("NowPayments webhook signature verification failed client_ip=%s", callerIp))
 		c.AbortWithStatus(http.StatusUnauthorized)
 		return
 	}
 
 	var event dto.NowPaymentsWebhookEvent
-	if err = common.Unmarshal(bodyBytes, &event); err != nil {
+	if err = common.Unmarshal(canonical, &event); err != nil {
 		logger.LogError(ctx, fmt.Sprintf("NowPayments webhook failed to parse payload client_ip=%s error=%q", callerIp, err.Error()))
 		c.AbortWithStatus(http.StatusBadRequest)
 		return
@@ -298,175 +287,194 @@ func handleNowPaymentsEvent(c *gin.Context, event *dto.NowPaymentsWebhookEvent, 
 // feeds it the same shape read back from GET /v1/payment/{id}, so an order
 // whose IPN never arrived settles by exactly the rules an IPN would have used.
 func settleNowPaymentsEvent(ctx context.Context, event *dto.NowPaymentsWebhookEvent, source string) int {
-	orderId := event.OrderId
-	status := event.PaymentStatus
+	ref := event.OrderId
+	if ref == "" || event.PaymentId <= 0 {
+		return http.StatusBadRequest
+	}
+	LockOrder(ref)
+	defer UnlockOrder(ref)
 
-	// Record the provider payment id on every event, not just the final one:
-	// NowPayments can only be queried by payment_id, so an order left stalled in
-	// a non-final status is otherwise impossible to reconcile later.
-	if event.PaymentId != 0 {
-		paymentId := strconv.FormatInt(event.PaymentId, 10)
+	paymentID := strconv.FormatInt(event.PaymentId, 10)
+	isSubscription := strings.HasPrefix(ref, NowPaymentsSubOrderRefPrefx)
+	var order *model.TopUp
+	if isSubscription {
+		sub, err := model.FindSubscriptionOrderByTradeNo(ref)
+		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+			return http.StatusServiceUnavailable
+		}
+		if sub != nil {
+			order = &model.TopUp{Money: sub.Money, ChargedMoney: sub.ChargedMoney, PaymentProvider: sub.PaymentProvider,
+				ProviderPaymentId: sub.ProviderPaymentId, PaymentCheckout: sub.PaymentCheckout, Status: sub.Status}
+		}
+	} else {
 		var err error
-		if strings.HasPrefix(orderId, NowPaymentsSubOrderRefPrefx) {
-			err = model.SetSubscriptionOrderProviderPaymentId(orderId, paymentId)
+		order, err = model.FindTopUpByTradeNo(ref)
+		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+			return http.StatusServiceUnavailable
+		}
+	}
+	if order == nil || order.PaymentProvider != model.PaymentProviderNowPayments {
+		return http.StatusOK
+	}
+	if !nowPaymentsInvoiceMatches(order, event) {
+		logger.LogWarn(ctx, fmt.Sprintf("NowPayments invoice did not match order trade_no=%s %s", ref, source))
+		return http.StatusBadRequest
+	}
+	if order.ProviderPaymentId == "" && event.ActuallyPaid == 0 &&
+		(event.PaymentStatus == "waiting" || event.PaymentStatus == "confirming") {
+		// An unpaid invoice can have several attempts as the buyer changes coins.
+		return http.StatusOK
+	}
+	if order.ProviderPaymentId == "" {
+		var err error
+		if isSubscription {
+			err = model.SetSubscriptionOrderProviderPaymentId(ref, paymentID)
 		} else {
-			err = model.SetTopUpProviderPaymentId(orderId, paymentId)
+			err = model.SetTopUpProviderPaymentId(ref, paymentID)
 		}
 		if err != nil {
-			logger.LogError(ctx, fmt.Sprintf("NowPayments failed to record payment id trade_no=%s payment_id=%d error=%q", orderId, event.PaymentId, err.Error()))
+			return http.StatusServiceUnavailable
 		}
 	}
 
-	// Record what actually landed, on every status. An order that stalls after
-	// the money arrived is otherwise indistinguishable from a checkout nobody
-	// paid, and only this figure separates the two.
-	if event.ActuallyPaid > 0 {
-		if err := model.SetTopUpPaidAmount(orderId, event.ActuallyPaid); err != nil {
-			logger.LogError(ctx, fmt.Sprintf("NowPayments failed to record paid amount trade_no=%s actually_paid=%v error=%q", orderId, event.ActuallyPaid, err.Error()))
+	if !isSubscription && event.ActuallyPaid > 0 {
+		if err := model.SetTopUpPaidAmount(ref, event.ActuallyPaid); err != nil {
+			return http.StatusServiceUnavailable
 		}
 	}
 
-	switch status {
-	case "finished":
-		LockOrder(orderId)
-		defer UnlockOrder(orderId)
-
-		subPayload := common.GetJsonString(event)
-		if err := model.CompleteSubscriptionOrder(orderId, subPayload, model.PaymentProviderNowPayments, ""); err == nil {
-			// Completion upserts a success top_ups ledger row under the same
-			// trade_no, so falling through to the top-up recharge would always
-			// fail on it. A subscription trade_no is never also a top-up.
-			logger.LogInfo(ctx, fmt.Sprintf("NowPayments subscription order processed successfully trade_no=%s %s", orderId, source))
+	switch event.PaymentStatus {
+	case "finished", "partially_paid":
+		if order.Status != common.TopUpStatusPending || strings.TrimSpace(event.PayCurrency) == "" ||
+			!withinUnderpaymentTolerance(event) {
 			return http.StatusOK
-		} else if !errors.Is(err, model.ErrSubscriptionOrderNotFound) {
-			logger.LogError(ctx, fmt.Sprintf("NowPayments subscription order processing failed trade_no=%s error=%q", orderId, err.Error()))
-			return http.StatusInternalServerError
 		}
-
-		if err := model.RechargeNowPayments(orderId, event.PayCurrency, event.ActuallyPaid); err != nil {
-			logger.LogError(ctx, fmt.Sprintf("NowPayments topup processing failed trade_no=%s %s error=%q", orderId, source, err.Error()))
-			return http.StatusInternalServerError
+		if isSubscription {
+			if err := model.CompleteSubscriptionOrder(ref, common.GetJsonString(event), model.PaymentProviderNowPayments, ""); err != nil {
+				return http.StatusServiceUnavailable
+			}
+		} else if err := model.RechargeNowPayments(ref, event.PayCurrency, event.ActuallyPaid); err != nil {
+			return http.StatusServiceUnavailable
 		}
-
-		if topUp := model.GetTopUpByTradeNo(orderId); topUp != nil {
-		}
-		return http.StatusOK
-
-	case "failed", "expired", "refunded":
-		LockOrder(orderId)
-		defer UnlockOrder(orderId)
-		if strings.HasPrefix(orderId, NowPaymentsSubOrderRefPrefx) {
-			if err := model.ExpireSubscriptionOrder(orderId, model.PaymentProviderNowPayments); err != nil && !errors.Is(err, model.ErrSubscriptionOrderNotFound) {
-				logger.LogError(ctx, fmt.Sprintf("NowPayments failed to expire subscription order trade_no=%s status=%s error=%q", orderId, status, err.Error()))
-			} else {
-				logger.LogInfo(ctx, fmt.Sprintf("NowPayments subscription order marked status=%s trade_no=%s %s", status, orderId, source))
+	case "refunded":
+		if !isSubscription {
+			if _, err := model.ReverseTopUp(model.TopUpReversalInput{
+				Reference: ref, Provider: model.PaymentProviderNowPayments, OrderId: paymentID,
+			}); err != nil {
+				return http.StatusServiceUnavailable
 			}
 			return http.StatusOK
 		}
-		err := model.UpdatePendingTopUpStatus(orderId, model.PaymentProviderNowPayments, common.TopUpStatusFailed)
-		if err != nil && !errors.Is(err, model.ErrTopUpNotFound) && !errors.Is(err, model.ErrTopUpStatusInvalid) {
-			logger.LogError(ctx, fmt.Sprintf("NowPayments failed to mark failure status trade_no=%s status=%s error=%q", orderId, status, err.Error()))
+		fallthrough
+	case "failed", "expired":
+		if order.Status != common.TopUpStatusPending {
+			return http.StatusOK
+		}
+		if isSubscription {
+			if err := model.ExpireSubscriptionOrder(ref, model.PaymentProviderNowPayments); err != nil {
+				return http.StatusServiceUnavailable
+			}
 		} else {
-			logger.LogInfo(ctx, fmt.Sprintf("NowPayments topup order marked status=%s trade_no=%s %s", status, orderId, source))
+			status := common.TopUpStatusFailed
+			if event.PaymentStatus == "expired" {
+				status = common.TopUpStatusExpired
+			}
+			if err := model.UpdatePendingTopUpStatus(ref, model.PaymentProviderNowPayments, status); err != nil && !errors.Is(err, model.ErrTopUpStatusInvalid) {
+				return http.StatusServiceUnavailable
+			}
 		}
-		return http.StatusOK
-
-	case "partially_paid":
-		// A crypto transfer almost never lands on the exact invoice amount: gas,
-		// slippage and rounding leave a few cents either way. NowPayments only
-		// promotes such a deposit to "finished" when the dashboard is set to do
-		// so, and while it was not, a 0.25% shortfall left the order pending
-		// forever: the money arrived, the balance never did, and the user saw
-		// nothing. Settle it here instead of depending on a dashboard toggle.
-		if withinUnderpaymentTolerance(event) {
-			LockOrder(orderId)
-			defer UnlockOrder(orderId)
-
-			logger.LogInfo(ctx, fmt.Sprintf("NowPayments crediting partial payment within tolerance trade_no=%s pay_amount=%v actually_paid=%v %s", orderId, event.PayAmount, event.ActuallyPaid, source))
-			if err := model.CompleteSubscriptionOrder(orderId, common.GetJsonString(event), model.PaymentProviderNowPayments, ""); err == nil {
-				logger.LogInfo(ctx, fmt.Sprintf("NowPayments subscription order processed successfully trade_no=%s %s", orderId, source))
-				return http.StatusOK
-			} else if !errors.Is(err, model.ErrSubscriptionOrderNotFound) {
-				logger.LogError(ctx, fmt.Sprintf("NowPayments subscription order processing failed trade_no=%s error=%q", orderId, err.Error()))
-				return http.StatusInternalServerError
-			}
-			if err := model.RechargeNowPayments(orderId, event.PayCurrency, event.ActuallyPaid); err != nil {
-				logger.LogError(ctx, fmt.Sprintf("NowPayments partial topup processing failed trade_no=%s %s error=%q", orderId, source, err.Error()))
-				return http.StatusInternalServerError
-			}
-			if topUp := model.GetTopUpByTradeNo(orderId); topUp != nil {
-			}
-			return http.StatusOK
-		}
-		logger.LogWarn(ctx, fmt.Sprintf("NowPayments underpaid beyond tolerance, left pending trade_no=%s pay_amount=%v actually_paid=%v %s", orderId, event.PayAmount, event.ActuallyPaid, source))
-		return http.StatusOK
-
-	case "waiting", "confirming", "confirmed", "sending":
-		logger.LogInfo(ctx, fmt.Sprintf("NowPayments awaiting confirmation trade_no=%s status=%s %s", orderId, status, source))
-		return http.StatusOK
-
-	default:
-		logger.LogWarn(ctx, fmt.Sprintf("NowPayments unknown status ignored trade_no=%s status=%s %s", orderId, status, source))
-		return http.StatusOK
 	}
+	return http.StatusOK
 }
 
-// fetchNowPaymentsPayment reads a payment back from NowPayments. The response
-// carries the same field names as an IPN event, so it decodes into the event
-// shape and settles through the same path.
-func fetchNowPaymentsPayment(paymentId string) (*dto.NowPaymentsWebhookEvent, error) {
-	if setting.NowPaymentsApiKey == "" {
-		return nil, errors.New("NowPayments API key is not configured")
+func nowPaymentsInvoiceMatches(order *model.TopUp, event *dto.NowPaymentsWebhookEvent) bool {
+	currency := order.CheckoutCurrency
+	if currency == "" {
+		currency = "USD"
 	}
-	req, err := http.NewRequest("GET", nowPaymentsApiBase()+"/payment/"+paymentId, nil)
+	if !strings.EqualFold(event.PriceCurrency, currency) ||
+		(order.ProviderPaymentId != "" && order.ProviderPaymentId != strconv.FormatInt(event.PaymentId, 10)) ||
+		(order.CheckoutID != "" && order.CheckoutID != strconv.FormatInt(event.InvoiceId, 10)) {
+		return false
+	}
+	if order.ChargedMoney > 0 {
+		return paymentMoneyMatches(order.ChargedMoney, event.PriceAmountText)
+	}
+	// Older invoices used an unrounded surcharge and did not store its total.
+	expected := applyNowPaymentsFeeSurcharge(order.Money, currency)
+	return event.PriceAmount > 0 && math.Abs(expected-event.PriceAmount) <= 0.005
+}
+
+func fetchNowPaymentsPayment(paymentID string) (*dto.NowPaymentsWebhookEvent, error) {
+	id, err := strconv.ParseInt(paymentID, 10, 64)
+	if err != nil || id <= 0 || setting.NowPaymentsApiKey == "" {
+		return nil, errors.New("invalid NowPayments lookup")
+	}
+	req, err := http.NewRequest(http.MethodGet, nowPaymentsApiBase()+"/payment/"+strconv.FormatInt(id, 10), nil)
 	if err != nil {
 		return nil, err
-	}
-	req.Header.Set("x-api-key", setting.NowPaymentsApiKey)
-	client := &http.Client{Timeout: 20 * time.Second}
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, err
-	}
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("NowPayments payment lookup returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 	var event dto.NowPaymentsWebhookEvent
-	if err := common.Unmarshal(body, &event); err != nil {
+	if err := doNowPaymentsRequest(req, &event); err != nil {
 		return nil, err
+	}
+	if event.PaymentId != id {
+		return nil, errors.New("NowPayments lookup returned a different payment")
 	}
 	return &event, nil
 }
 
-func getNowPaymentsPayMoney(amount float64, group string) float64 {
-	originalAmount := amount
-	if operation_setting.GetQuotaDisplayType() == operation_setting.QuotaDisplayTypeTokens {
-		amount = amount / common.QuotaPerUnit
+func nowPaymentsQuote(userID int, requested int64, group, currency string) (int64, float64, error) {
+	if requested < getNowPaymentsMinTopup() || requested > getConfiguredMinTopUp(10000) {
+		return 0, 0, errors.New("Invalid top-up amount")
 	}
-	topupGroupRatio := common.GetTopupGroupRatio(group)
-	if topupGroupRatio == 0 {
-		topupGroupRatio = 1
+	credit, err := normalizeCurrencyTopUpAmount(requested)
+	if err != nil {
+		return 0, 0, err
 	}
-	discount := 1.0
-	if ds, ok := operation_setting.GetPaymentSetting().AmountDiscount[int(originalAmount)]; ok {
-		if ds > 0 {
-			discount = ds
+	if err := checkTopUpQuota(userID, requested); err != nil {
+		return 0, 0, err
+	}
+	if group == "" {
+		group, err = model.GetUserGroup(userID, true)
+		if err != nil {
+			return 0, 0, errors.New("Failed to get user group")
 		}
 	}
-	return amount * setting.NowPaymentsUnitPrice * topupGroupRatio * discount
+	ratio := common.GetTopupGroupRatio(group)
+	if ratio == 0 {
+		ratio = 1
+	}
+	discount := operation_setting.GetPaymentSetting().AmountDiscount[int(requested)]
+	if discount <= 0 {
+		discount = 1
+	}
+	base := float64(credit) * setting.NowPaymentsUnitPrice * ratio * discount
+	total, err := nowPaymentsInvoiceTotal(base, currency)
+	if err != nil {
+		return 0, 0, err
+	}
+	return credit, total, nil
+}
+
+func nowPaymentsInvoiceTotal(base float64, currency string) (float64, error) {
+	if base <= 0 || math.IsNaN(base) || math.IsInf(base, 0) || len(currency) != 3 {
+		return 0, errors.New("Invalid top-up amount")
+	}
+	for _, digit := range strings.ToLower(currency) {
+		if digit < 'a' || digit > 'z' {
+			return 0, errors.New("Invalid payment currency")
+		}
+	}
+	total := applyNowPaymentsFeeSurcharge(base, currency)
+	if total < 0.01 || total > 99999999 {
+		return 0, errors.New("Invalid top-up amount")
+	}
+	return decimal.NewFromFloat(total).Round(2).InexactFloat64(), nil
 }
 
 func getNowPaymentsMinTopup() int64 {
-	minTopup := setting.NowPaymentsMinTopUp
-	if operation_setting.GetQuotaDisplayType() == operation_setting.QuotaDisplayTypeTokens {
-		minTopup = minTopup * int(common.QuotaPerUnit)
-	}
-	return int64(minTopup)
+	return getConfiguredMinTopUp(setting.NowPaymentsMinTopUp)
 }
 
 // nowPaymentsUnderpaymentTolerance matches the "payment covering" percentage
@@ -481,12 +489,9 @@ const nowPaymentsUnderpaymentTolerance = 0.02
 // qualifies while it stays inside the tolerance. A zero pay_amount is never
 // credited, since it carries no invoice to compare against.
 func withinUnderpaymentTolerance(event *dto.NowPaymentsWebhookEvent) bool {
-	if event == nil || event.PayAmount <= 0 || event.ActuallyPaid <= 0 {
+	if event == nil || event.PayAmount <= 0 || event.ActuallyPaid <= 0 || math.IsNaN(event.PayAmount) || math.IsNaN(event.ActuallyPaid) || math.IsInf(event.PayAmount, 0) || math.IsInf(event.ActuallyPaid, 0) {
 		return false
 	}
-	if event.ActuallyPaid >= event.PayAmount {
-		return true
-	}
-	shortfall := (event.PayAmount - event.ActuallyPaid) / event.PayAmount
-	return shortfall <= nowPaymentsUnderpaymentTolerance
+	minimum := decimal.NewFromFloat(event.PayAmount).Mul(decimal.NewFromFloat(1 - nowPaymentsUnderpaymentTolerance))
+	return decimal.NewFromFloat(event.ActuallyPaid).GreaterThanOrEqual(minimum)
 }

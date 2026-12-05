@@ -39,7 +39,7 @@ import { ROLE } from '@/lib/roles'
 import { STATUS_QUERY_KEY } from '@/lib/status-query'
 import { useAuthStore } from '@/stores/auth-store'
 
-import { ExportLogsDialog } from '../dialogs/export-logs-dialog'
+import { LogExportDialog } from '../dialogs/log-export-dialog'
 import { UsageLogsProvider } from '../usage-logs-provider'
 
 const DAY_MS = 24 * 60 * 60 * 1000
@@ -89,7 +89,7 @@ function renderExport(options: {
     component: () => (
       <UsageLogsProvider>
         <h1>Common Logs</h1>
-        <ExportLogsDialog />
+        <LogExportDialog />
       </UsageLogsProvider>
     ),
     validateSearch: (search: Record<string, unknown>) => search,
@@ -194,7 +194,16 @@ it('downloads the streamed logs of the current filters as CSV', async () => {
   const success = vi.spyOn(toast, 'success')
   const user = userEvent.setup()
   const range = recentRange()
-  renderExport({ role: ROLE.USER, search: { ...range, model: 'gpt-4o' } })
+  renderExport({
+    role: ROLE.USER,
+    search: {
+      ...range,
+      model: 'gpt-4o',
+      subscriptionPlan: 'Starter',
+      upstreamRequestId: 'upstream-2',
+      type: '["2"]',
+    },
+  })
 
   await user.click(await screen.findByRole('button', { name: 'Export' }))
   await user.click(
@@ -206,6 +215,9 @@ it('downloads the streamed logs of the current filters as CSV', async () => {
   const params = new URL(String(url), 'http://localhost').searchParams
   expect(String(url)).toMatch(/^\/api\/log\/self\/export\?/)
   expect(params.get('model_name')).toBe('gpt-4o')
+  expect(params.get('subscription_plan')).toBe('Starter')
+  expect(params.get('upstream_request_id')).toBe('upstream-2')
+  expect(params.get('type')).toBe('2')
   expect(params.get('start_timestamp')).toBe(
     String(Math.floor(range.startTime / 1000))
   )
@@ -274,4 +286,21 @@ it('treats a stream that ends without the success line as a failed export', asyn
     expect(error).toHaveBeenCalledWith('Failed to export logs')
   )
   expect(createObjectURL).not.toHaveBeenCalled()
+})
+
+it('preserves an applied start-only filter without adding an end time', async () => {
+  const fetchSpy = mockExportResponse([{ success: true, data: { count: 0 } }])
+  const user = userEvent.setup()
+  const startTime = Date.now() - DAY_MS
+  renderExport({ role: ROLE.USER, search: { startTime } })
+  await user.click(await screen.findByRole('button', { name: 'Export' }))
+  await user.click(
+    within(screen.getByRole('dialog')).getByRole('button', { name: 'Export' })
+  )
+  await waitFor(() => expect(createObjectURL).toHaveBeenCalledTimes(1))
+  const url = new URL(String(fetchSpy.mock.calls[0][0]), 'http://localhost')
+  expect(url.searchParams.get('start_timestamp')).toBe(
+    String(Math.floor(startTime / 1000))
+  )
+  expect(url.searchParams.has('end_timestamp')).toBe(false)
 })

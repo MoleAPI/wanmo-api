@@ -36,6 +36,11 @@ const defaults: EmailValues = {
   ResendApiKey: '',
   ResendKeyConfigured: true,
   ResendFrom: 'notify@example.com',
+  GentleMailApiKey: '',
+  GentleMailKeyConfigured: false,
+  GentleMailBaseURL: 'https://mail.example.com',
+  GentleMailFrom: 'notify@wanmo.ai',
+  GentleMailWebhookSecret: '',
   SMTPServer: 'smtp.example.com',
   SMTPPort: '587',
   SMTPAccount: 'sender@example.com',
@@ -70,6 +75,56 @@ function renderEmail(values: Partial<EmailValues> = {}) {
 afterEach(() => vi.restoreAllMocks())
 
 describe('email delivery settings', () => {
+  it('requires a GentleMail key and sender before saving the selected provider', async () => {
+    const request = vi
+      .spyOn(api, 'put')
+      .mockResolvedValue({ data: { success: true } })
+    const user = renderEmail({ GentleMailFrom: '' })
+    await user.click(screen.getByRole('radio', { name: 'GentleMail' }))
+    await user.click(screen.getByRole('button', { name: 'Save Changes' }))
+    expect(
+      await screen.findByText('GentleMail API key is not configured or invalid')
+    ).toBeVisible()
+    expect(screen.getByText('Enter a valid sender email address')).toBeVisible()
+    expect(request).not.toHaveBeenCalled()
+  })
+
+  it('saves GentleMail delivery settings before selecting it and clears the password field', async () => {
+    const request = vi
+      .spyOn(api, 'put')
+      .mockResolvedValue({ data: { success: true } })
+    const user = renderEmail({ SMTPPort: 'invalid', GentleMailBaseURL: '' })
+    await user.click(screen.getByRole('radio', { name: 'GentleMail' }))
+    const url = screen.getByRole('textbox', { name: 'GentleMail base URL' })
+    await user.clear(url)
+    await user.type(url, 'https://mail.example.com')
+    const key = screen.getByLabelText('GentleMail API key')
+    expect(key).toHaveAttribute('type', 'password')
+    await user.type(key, 'test-key')
+    await user.click(screen.getByRole('button', { name: 'Save Changes' }))
+    await waitFor(() => expect(key).toHaveValue(''))
+    expect(request.mock.calls.map(([, option]) => option)).toEqual([
+      { key: 'GentleMailBaseURL', value: 'https://mail.example.com' },
+      { key: 'GentleMailApiKey', value: 'test-key' },
+      { key: 'EmailProvider', value: 'gentlemail' },
+    ])
+  })
+
+  it('saves a GentleMail webhook secret while SMTP sends email', async () => {
+    const request = vi
+      .spyOn(api, 'put')
+      .mockResolvedValue({ data: { success: true } })
+    const user = renderEmail()
+    const secret = screen.getByLabelText('GentleMail webhook signing secret')
+    await user.type(secret, 'whsec_test-only')
+    await user.click(screen.getByRole('button', { name: 'Save Changes' }))
+    await waitFor(() => expect(secret).toHaveValue(''))
+    expect(request).toHaveBeenCalledExactlyOnceWith('/api/option/', {
+      key: 'GentleMailWebhookSecret',
+      value: 'whsec_test-only',
+    })
+  })
+
   it('keeps balance notifications editable when Resend is selected', async () => {
     const request = vi
       .spyOn(api, 'put')

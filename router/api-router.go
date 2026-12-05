@@ -5,6 +5,7 @@ import (
 	"github.com/QuantumNous/new-api/controller"
 	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/middleware"
+	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service/authz"
 
 	// Import oauth package to register providers via init()
@@ -25,6 +26,8 @@ func SetApiRouter(router *gin.Engine, engine *fuego.Engine) {
 	apiRouter.Use(middleware.GlobalAPIRateLimit())
 	{
 		// ---- Public routes (no auth) ----
+		mailWebhook := dto.NewRouter(engine, apiRouter, "Email", secPublic())
+		mailWebhook.GinPost("/webhooks/gentlemail", controller.GentleMailWebhook)
 		setup := dto.NewRouter(engine, apiRouter, "Setup", secPublic())
 		dto.Get(setup, "/setup", controller.GetSetup)
 		dto.PostB(setup, "/setup", controller.PostSetup)
@@ -47,7 +50,7 @@ func SetApiRouter(router *gin.Engine, engine *fuego.Engine) {
 		publicAdminSystem := dto.NewRouter(engine, apiRouter.Group("", middleware.AdminAuth()), "System", secDashboard())
 		dto.Get(publicAdminSystem, "/status/test", controller.TestStatus)
 
-		publicPricing := dto.NewRouter(engine, apiRouter.Group("", middleware.InflightLimit(middleware.InflightPublic), middleware.TryUserAuth(), middleware.PublicCache(60)), "Pricing", secPublic())
+		publicPricing := dto.NewRouter(engine, apiRouter.Group("", middleware.InflightLimit(middleware.InflightPublic), middleware.PublicPricingCache(60), middleware.TryUserAuth()), "Pricing", secPublic())
 		dto.Get(publicPricing, "/pricing", controller.GetPricing)
 		dto.Get(publicPricing, "/pricing/catalog", controller.GetPricingCatalog, dto.CatalogFullQuery(), dto.CatalogVendorQuery(), dto.CatalogEndpointQuery(), dto.CatalogTypeQuery(), dto.CatalogOfflineQuery())
 		dto.Get(publicPricing, "/pricing/vendors", controller.GetPricingVendors)
@@ -78,10 +81,10 @@ func SetApiRouter(router *gin.Engine, engine *fuego.Engine) {
 		dto.GetP(publicStats, "/model_status/page_compact", controller.GetModelStatusPageCompact)
 		dto.GetP(publicLogLookup, "/log/by-request", controller.GetLogByRequest)
 
-		publicEmailVerify := dto.NewRouter(engine, apiRouter.Group("", middleware.EmailVerificationRateLimit(), middleware.TurnstileCheck()), "Auth", secPublic())
+		publicEmailVerify := dto.NewRouter(engine, apiRouter.Group("", middleware.EmailVerificationRateLimit(), middleware.TurnstileCheck(), middleware.EmailRecipientRateLimit()), "Auth", secPublic())
 		dto.GetP(publicEmailVerify, "/verification", controller.SendEmailVerification, dto.TurnstileQuery())
 
-		publicResetPwd := dto.NewRouter(engine, apiRouter.Group("", middleware.CriticalRateLimit(), middleware.TurnstileCheck()), "Auth", secPublic())
+		publicResetPwd := dto.NewRouter(engine, apiRouter.Group("", middleware.CriticalRateLimit(), middleware.EmailVerificationRateLimit(), middleware.TurnstileCheck(), middleware.EmailRecipientRateLimit()), "Auth", secPublic())
 		dto.GetP(publicResetPwd, "/reset_password", controller.SendPasswordResetEmail, dto.TurnstileQuery())
 		publicContact := dto.NewRouter(engine, apiRouter.Group("", middleware.CriticalRateLimit(), middleware.TurnstileCheck()), "Contact", secPublic())
 		dto.PostB(publicContact, "/contact", controller.SendContactMessage, dto.TurnstileQuery())
@@ -148,7 +151,8 @@ func SetApiRouter(router *gin.Engine, engine *fuego.Engine) {
 		// Public user routes (stay as *gin.Context -- sessions)
 		userPublicTurnstile := dto.NewRouter(engine, userGroup.Group("", middleware.CriticalRateLimit(), middleware.TurnstileCheck()), "User", secPublic())
 		dto.PostB(userPublicTurnstile, "/register", controller.Register, dto.TurnstileQuery())
-		userPublicTurnstile.GinPost("/login", controller.Login, dto.GinResp[dto.Response[dto.LoginData]](), dto.GinBody[dto.LoginRequest](), dto.TurnstileQuery())
+		passwordLogin := dto.NewRouter(engine, userGroup.Group("", middleware.CriticalRateLimit(), middleware.DisableCache(), middleware.AnonymousRequestBodyLimit(), middleware.PasswordLoginAudit(), middleware.TurnstileCheck()), "User", secPublic())
+		passwordLogin.GinPost("/login", controller.Login, dto.GinResp[dto.Response[dto.LoginData]](), dto.GinBody[dto.LoginRequest](), dto.TurnstileQuery())
 		userPublicCritical := dto.NewRouter(engine, userGroup.Group("", middleware.CriticalRateLimit()), "User", secPublic())
 		userPublicCritical.GinPost("/login/2fa", controller.Verify2FALogin, dto.GinResp[dto.Response[dto.LoginData]](), dto.GinBody[dto.Verify2FARequest]())
 		userPublicCritical.GinPost("/login/verify", controller.VerifyLogin, dto.GinResp[dto.Response[dto.LoginData]]())
@@ -171,6 +175,7 @@ func SetApiRouter(router *gin.Engine, engine *fuego.Engine) {
 
 		userPaymentPublic := dto.NewRouter(engine, userGroup, "Payment", secPublic())
 		userPaymentPublic.GinPost("/epay/notify", controller.EpayNotify, dto.GinResp[dto.MessageResponse]())
+		userPaymentPublic.GinPost("/lantu/notify", controller.LanTuPayNotify)
 		userPaymentPublic.GinGet("/epay/notify", controller.EpayNotify, dto.GinResp[dto.MessageResponse]())
 
 		// Self routes (UserAuth)
@@ -231,8 +236,15 @@ func SetApiRouter(router *gin.Engine, engine *fuego.Engine) {
 
 		selfTopUp := self.WithTag("TopUp")
 		dto.GetP(selfTopUp, "/topup/self", controller.GetUserTopUps, dto.PageParams())
+		selfTopUp.GinGet("/topup/:id/invoice", controller.GetTopUpInvoice, option.Path("id", "Top-up ID"),
+			option.Query("format", "Receipt format (html, json or pdf)"), option.Query("download", "Set to 1 to download the PDF"))
+		invoiceWrites := dto.NewRouter(engine, selfGroup.Group("", middleware.SessionOnly(),
+			middleware.SessionCookieOriginGuard(), middleware.CriticalRateLimit()), "TopUp", secDashboard())
+		invoiceWrites.GinPut("/topup/:id/invoice", controller.UpdateTopUpInvoice, option.Path("id", "Top-up ID"),
+			dto.GinBody[model.TopUpInvoiceDetails]())
 		dto.PostB(selfTopUp, "/amount", controller.RequestAmount)
 		dto.PostB(selfTopUp, "/stripe/amount", controller.RequestStripeAmount)
+		dto.PostB(selfTopUp, "/lantu/amount", controller.RequestLanTuAmount)
 		dto.PostB(selfTopUp, "/nowpayments/amount", controller.RequestNowPaymentsAmount)
 		dto.PostB(selfTopUp, "/delopay/amount", controller.RequestDeloPayAmount)
 		dto.PostB(selfTopUp, "/freemius/amount", controller.RequestFreemiusAmount)
@@ -269,6 +281,8 @@ func SetApiRouter(router *gin.Engine, engine *fuego.Engine) {
 		selfCritical := dto.NewRouter(engine, selfGroup.Group("", middleware.CriticalRateLimit(), middleware.RequireScope("checkout:create")), "TopUp", secDashboard())
 		dto.PostB(selfCritical, "/topup", controller.TopUp)
 		dto.PostB(selfCritical, "/pay", controller.RequestEpay)
+		selfCritical.GinPost("/lantu/pay", controller.RequestLanTuPay, dto.GinResp[dto.ApiResponse]())
+		selfTopUp.GinGet("/lantu/status", controller.GetLanTuOrderStatus, option.Query("trade_no", "Lantu order number"), dto.GinResp[dto.ApiResponse]())
 		dto.PostB(selfCritical, "/stripe/pay", controller.RequestStripePay)
 		dto.PostB(selfCritical, "/creem/pay", controller.RequestCreemPay)
 		dto.PostB(selfCritical, "/nowpayments/pay", controller.RequestNowPaymentsPay)
@@ -307,6 +321,7 @@ func SetApiRouter(router *gin.Engine, engine *fuego.Engine) {
 		// Read-only user views a Moderator may also see (list/search/detail).
 		modReadGroup := userGroup.Group("", middleware.ModAuth())
 		adminRead := dto.NewRouter(engine, modReadGroup, "AdminUser", secDashboard())
+		apiRouter.GET("/admin/attribution/summary", middleware.AdminAuth(), middleware.NoPAT(), controller.GetAttributionSummary)
 		dto.Get(adminRead, "/", controller.GetAllUsers, dto.PageParams())
 		dto.GetP(admin, "/topup", controller.GetAllTopUps, dto.PageParams())
 		dto.PostB(adminMoney, "/topup/complete", controller.AdminCompleteTopUp)
@@ -408,7 +423,7 @@ func SetApiRouter(router *gin.Engine, engine *fuego.Engine) {
 		optionSyncGroup := apiRouter.Group("/option", middleware.SyncAuth(common.RoleRootUser), middleware.NoPAT())
 		optSync := dto.NewRouter(engine, optionSyncGroup, "Option", secDashboard())
 		dto.Get(optSync, "/", controller.GetOptions)
-		dto.PutB(optSync, "/", controller.UpdateOption)
+		dto.PutB(optSync, "/", controller.UpdateOptions)
 
 		optionGroup := apiRouter.Group("/option", middleware.RootAuth(), middleware.NoPAT())
 		opt := dto.NewRouter(engine, optionGroup, "Option", secDashboard())
@@ -522,6 +537,11 @@ func SetApiRouter(router *gin.Engine, engine *fuego.Engine) {
 		dto.Delete(chSens, "/disabled", controller.DeleteDisabledChannel)
 		dto.PostB(chOp, "/tag/disabled", controller.DisableTagChannels)
 		dto.PostB(chOp, "/tag/enabled", controller.EnableTagChannels)
+		dto.PostB(chOp, "/:id/status", controller.SetChannelStatus, option.Path("id", "Channel ID"))
+		dto.Get(ch, "/:id/model-health", controller.GetChannelModelHealth, option.Path("id", "Channel ID"))
+		dto.GetP(ch, "/health/summary", controller.GetChannelHealthSummary)
+		dto.PostB(chOp, "/:id/model/retest", controller.RetestChannelModel, option.Path("id", "Channel ID"))
+		dto.PostB(chOp, "/:id/model/status", controller.SetChannelModelStatus, option.Path("id", "Channel ID"))
 		dto.PutB(chWrite, "/tag", controller.EditTagChannels)
 		dto.Delete(chSens, "/:id", controller.DeleteChannel, option.Path("id", "Channel ID"))
 		dto.PostB(chSens, "/batch", controller.DeleteChannelBatch)
@@ -554,6 +574,15 @@ func SetApiRouter(router *gin.Engine, engine *fuego.Engine) {
 		// Channel key route (root + extra middleware)
 		chKey := dto.NewRouter(engine, channelGroup.Group("", middleware.RootAuth(), middleware.CriticalRateLimit(), middleware.DisableCache(), middleware.SecureVerificationRequired()), "Channel", secDashboard())
 		dto.Post(chKey, "/:id/key", controller.GetChannelKey, option.Path("id", "Channel ID"))
+
+		// ---- IMS integration (read-only) ----
+		// IMS reads what it must check before it writes channels: the features
+		// this gateway offers and the group tier registry. Admins and the sync
+		// credential only; a moderator or a personal access token is refused.
+		imsGroup := apiRouter.Group("/ims/v1", middleware.SyncAuth(common.RoleAdminUser), middleware.NoPAT())
+		ims := dto.NewRouter(engine, imsGroup, "IMS", secDashboard())
+		dto.Get(ims, "/capabilities", controller.GetIMSCapabilities)
+		dto.Get(ims, "/group-tiers", controller.GetIMSGroupTiers)
 
 		// Channel diagnostics reads: separate /channel group gated at Moderator level
 		// (the main channelGroup stacks AdminAuth, which would reject a Moderator).

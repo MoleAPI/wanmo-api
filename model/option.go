@@ -5,6 +5,7 @@ import (
 	"maps"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -18,11 +19,22 @@ import (
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/QuantumNous/new-api/setting/system_setting"
 	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
 )
 
 type Option struct {
 	Key   string `json:"key" gorm:"primaryKey"`
 	Value string `json:"value"`
+}
+
+var emailDeliveryOptionMutex sync.Mutex
+
+func IsSensitiveOptionKey(key string) bool {
+	return key == operation_setting.IMSWebhookSecretOptionKey ||
+		strings.HasSuffix(key, "Token") || strings.HasSuffix(key, "Secret") ||
+		strings.HasSuffix(key, "Key") || strings.HasSuffix(key, "Password") ||
+		strings.HasSuffix(key, "Passphrase") || strings.HasSuffix(key, "secret") ||
+		strings.HasSuffix(key, "api_key") || strings.HasSuffix(key, "password") || strings.HasSuffix(key, "private_key")
 }
 
 func AllOption() ([]*Option, error) {
@@ -71,6 +83,10 @@ func InitOptionMap() {
 	common.OptionMap["EmailProvider"] = "smtp"
 	common.OptionMap["ResendApiKey"] = ""
 	common.OptionMap["ResendFrom"] = ""
+	common.OptionMap["GentleMailApiKey"] = ""
+	common.OptionMap["GentleMailBaseURL"] = common.DefaultGentleMailBaseURL
+	common.OptionMap["GentleMailFrom"] = common.DefaultGentleMailFrom
+	common.OptionMap["GentleMailWebhookSecret"] = ""
 	common.OptionMap["SMTPFrom"] = ""
 	common.OptionMap["SMTPPort"] = strconv.Itoa(common.SMTPPort)
 	common.OptionMap["SMTPAccount"] = ""
@@ -95,6 +111,10 @@ func InitOptionMap() {
 	common.OptionMap["CustomCallbackAddress"] = ""
 	common.OptionMap["EpayId"] = ""
 	common.OptionMap["EpayKey"] = ""
+	common.OptionMap["LantuEnabled"] = strconv.FormatBool(setting.LantuEnabled)
+	common.OptionMap["LantuMchId"] = setting.LantuMchID
+	common.OptionMap["LantuSecretKey"] = setting.LantuSecretKey
+	common.OptionMap["LantuMinTopUp"] = strconv.Itoa(setting.LantuMinTopUp)
 	common.OptionMap["Price"] = strconv.FormatFloat(operation_setting.Price, 'f', -1, 64)
 	common.OptionMap["USDExchangeRate"] = strconv.FormatFloat(operation_setting.USDExchangeRate, 'f', -1, 64)
 	common.OptionMap["MinTopUp"] = strconv.Itoa(operation_setting.MinTopUp)
@@ -128,6 +148,7 @@ func InitOptionMap() {
 	common.OptionMap["ModerationFailOpen"] = strconv.FormatBool(setting.ModerationFailOpen)
 	common.OptionMap["ModerationMaxInputChars"] = strconv.Itoa(setting.ModerationMaxInputChars)
 	common.OptionMap["NowPaymentsEnabled"] = strconv.FormatBool(setting.NowPaymentsEnabled)
+	common.OptionMap["NowPaymentsCurrency"] = setting.NowPaymentsCurrency
 	common.OptionMap["NowPaymentsApiKey"] = setting.NowPaymentsApiKey
 	common.OptionMap["NowPaymentsIpnSecret"] = setting.NowPaymentsIpnSecret
 	common.OptionMap["NowPaymentsSandbox"] = strconv.FormatBool(setting.NowPaymentsSandbox)
@@ -211,12 +232,14 @@ func InitOptionMap() {
 	common.OptionMap["QuotaRemindEnabled"] = strconv.FormatBool(common.QuotaRemindEnabled)
 	common.OptionMap["QuotaRemindThreshold"] = strconv.Itoa(common.QuotaRemindThreshold)
 	common.OptionMap["PreConsumedQuota"] = strconv.Itoa(common.PreConsumedQuota)
+	common.OptionMap[setting.UserRateLimitTiersOption] = setting.UserRateLimitTiersJSON()
 	common.OptionMap["ModelRequestRateLimitCount"] = strconv.Itoa(setting.ModelRequestRateLimitCount)
 	common.OptionMap["ModelRequestRateLimitDurationMinutes"] = strconv.Itoa(setting.ModelRequestRateLimitDurationMinutes)
 	common.OptionMap["ModelRequestRateLimitSuccessCount"] = strconv.Itoa(setting.ModelRequestRateLimitSuccessCount)
 	common.OptionMap["ModelRequestRateLimitGroup"] = setting.ModelRequestRateLimitGroup2JSONString()
 	common.OptionMap["ModelRequestRateLimitModels"] = setting.ModelRequestRateLimitModels2JSONString()
 	common.OptionMap["ModelRatio"] = ratio_setting.ModelRatio2JSONString()
+	common.OptionMap[ratio_setting.OfficialModelPricingOptionKey] = ratio_setting.OfficialModelPricingJSON()
 	common.OptionMap["ModelPrice"] = ratio_setting.ModelPrice2JSONString()
 	common.OptionMap["ModelQuotaType"] = ratio_setting.ModelQuotaType2JSONString()
 	common.OptionMap["ModelGridPricing"] = ratio_setting.ModelGridPricing2JSONString()
@@ -271,10 +294,14 @@ func InitOptionMap() {
 // LoadOptionsFromDatabase applies every stored option. A failed read keeps
 // the options in memory as they are.
 func LoadOptionsFromDatabase() error {
+	optionMutationMu.Lock()
+	defer optionMutationMu.Unlock()
 	requestPolicyOptionMutex.Lock()
 	defer requestPolicyOptionMutex.Unlock()
 	passkeyOptionMutex.Lock()
 	defer passkeyOptionMutex.Unlock()
+	modelPricingMutationMu.Lock()
+	defer modelPricingMutationMu.Unlock()
 	options, err := AllOption()
 	if err != nil {
 		return err
@@ -285,7 +312,15 @@ func LoadOptionsFromDatabase() error {
 		}
 	}()
 	passkeyOptions := make(map[string]string)
+	publicPriceUpdatedAt := ""
 	for _, option := range options {
+		if option.Key == optionWriteLockKey {
+			continue
+		}
+		if option.Key == publicPriceUpdatedAtKey {
+			publicPriceUpdatedAt = option.Value
+			continue
+		}
 		if IsPasskeyDomainOption(option.Key) {
 			passkeyOptions[option.Key] = option.Value
 			continue
@@ -296,7 +331,7 @@ func LoadOptionsFromDatabase() error {
 		}
 	}
 	applyPasskeyDomainOptions(passkeyOptions)
-	return nil
+	return updateOptionMap(publicPriceUpdatedAtKey, publicPriceUpdatedAt)
 }
 
 var pricingReloadAt atomic.Int64
@@ -309,6 +344,8 @@ const pricingReloadMinInterval = 5 // seconds
 // would otherwise refuse requests until the next tick. Rate-limited so a
 // genuinely unpriced model cannot turn every request into a database read.
 func ReloadPricingOptionsOnMiss() bool {
+	optionMutationMu.Lock()
+	defer optionMutationMu.Unlock()
 	if DB == nil {
 		return false
 	}
@@ -341,8 +378,28 @@ func SyncOptions(frequency int) {
 }
 
 func validateOptionValue(key string, value string) error {
+	if strings.EqualFold(key, optionWriteLockKey) {
+		return errors.New("internal option is read-only")
+	}
+	if err := validateOptionJSON(key, value); err != nil {
+		return err
+	}
+	if key == setting.UserRateLimitTiersOption {
+		_, err := setting.ParseUserRateLimitTiers(value)
+		return err
+	}
+	if key == ratio_setting.OfficialModelPricingOptionKey {
+		_, err := ratio_setting.ParseOfficialModelPricing(value)
+		return err
+	}
+	if key == operation_setting.IMSWebhookURLOptionKey && value != "" && !ratio_setting.ValidOfficialPriceSource(value) {
+		return errors.New("IMS webhook URL must be an HTTP(S) URL without credentials")
+	}
 	if key == legacyAccessTokenRetireAtKey {
 		return errLegacyRetireAtReadOnly
+	}
+	if key == publicPriceUpdatedAtKey {
+		return errors.New("public price update time is read-only")
 	}
 	if err := operation_setting.ValidateQuotaOption(key, value); err != nil {
 		return err
@@ -353,26 +410,46 @@ func validateOptionValue(key string, value string) error {
 	if err := operation_setting.ValidateModelSquareOption(key, value); err != nil {
 		return err
 	}
-	if key == "EmailProvider" || key == "ResendApiKey" || key == "ResendFrom" {
-		if key == "EmailProvider" && value != "smtp" && value != "resend" {
-			return common.NewMessage("Email sending method must be SMTP or Resend")
+	switch key {
+	case "LantuMinTopUp":
+		n, err := strconv.ParseInt(value, 10, strconv.IntSize)
+		if err != nil || n <= 0 || n > common.MaxWalletQuota {
+			return common.NewMessage("Invalid top-up amount")
+		}
+	case "NowPaymentsCurrency":
+		currency := strings.ToLower(strings.TrimSpace(value))
+		if len(currency) != 3 || strings.ContainsFunc(currency, func(r rune) bool { return r < 'a' || r > 'z' }) {
+			return common.NewMessage("Invalid payment currency")
+		}
+	case "EmailProvider", "ResendApiKey", "ResendFrom", "GentleMailApiKey", "GentleMailBaseURL", "GentleMailFrom":
+		if key == "EmailProvider" && value != "smtp" && value != "resend" && value != "gentlemail" {
+			return common.NewMessage("Email sending method must be SMTP, Resend, or GentleMail")
 		}
 		common.OptionMapRWMutex.RLock()
 		settings := map[string]string{
-			"EmailProvider": common.OptionMap["EmailProvider"],
-			"ResendApiKey":  common.OptionMap["ResendApiKey"],
-			"ResendFrom":    common.OptionMap["ResendFrom"],
+			"EmailProvider":     common.OptionMap["EmailProvider"],
+			"ResendApiKey":      common.OptionMap["ResendApiKey"],
+			"ResendFrom":        common.OptionMap["ResendFrom"],
+			"GentleMailApiKey":  common.OptionMap["GentleMailApiKey"],
+			"GentleMailBaseURL": common.OptionMap["GentleMailBaseURL"],
+			"GentleMailFrom":    common.OptionMap["GentleMailFrom"],
 		}
 		common.OptionMapRWMutex.RUnlock()
 		settings[key] = value
-		// While Resend is the active method, a change must keep settings it can
-		// send with. Inactive drafts are checked when Resend is turned on.
-		if settings["EmailProvider"] == "resend" {
+		switch settings["EmailProvider"] {
+		case "resend":
 			return common.ValidateResendConfiguration(settings["ResendApiKey"], settings["ResendFrom"])
+		case "gentlemail":
+			return common.ValidateGentleMailConfiguration(settings["GentleMailApiKey"], settings["GentleMailFrom"], settings["GentleMailBaseURL"])
 		}
-	}
-	if key == "ResendKeyConfigured" {
+	case "ResendKeyConfigured":
 		return common.NewMessage("Resend key configuration status is read-only")
+	case "GentleMailKeyConfigured":
+		return common.NewMessage("GentleMail key configuration status is read-only")
+	case "GentleMailWebhookSecret":
+		if value != "" && (!strings.HasPrefix(value, "whsec_") || len(value) == len("whsec_") || strings.ContainsAny(value, " \t\r\n\x00")) {
+			return common.NewMessage("Enter a valid GentleMail webhook signing secret")
+		}
 	}
 	if key == operation_setting.ToolPriceOptionKey {
 		return operation_setting.ValidateToolPricesJSON(value)
@@ -380,11 +457,17 @@ func validateOptionValue(key string, value string) error {
 	if key == operation_setting.ChannelTestConcurrencyOptionKey {
 		return operation_setting.ValidateChannelTestConcurrency(value)
 	}
+	if strings.HasPrefix(key, "monitor_setting.model_") {
+		return operation_setting.ValidateModelBreakerOption(key, value)
+	}
 	if key == operation_setting.LogMaxRangeDaysOptionKey {
 		return operation_setting.ValidateLogMaxRangeDays(value)
 	}
 	if key == operation_setting.SystemTaskRetentionDaysOptionKey {
 		return operation_setting.ValidateSystemTaskRetentionDays(value)
+	}
+	if key == "AutoGroups" {
+		return setting.ValidateAutoGroupsJsonString(value)
 	}
 	if key == "MaxTokenAutoGroups" {
 		return setting.ValidateMaxTokenAutoGroups(value)
@@ -408,6 +491,16 @@ func UpdateOption(key string, value string) error {
 	if IsModelPricingOption(key) {
 		return UpdateModelPricingOptions(map[string]string{key: value})
 	}
+	if publicPricingOptionSnapshot(key) != nil {
+		return UpdateOptionsBulk(map[string]string{key: value})
+	}
+	optionMutationMu.Lock()
+	defer optionMutationMu.Unlock()
+	switch key {
+	case "EmailProvider", "ResendApiKey", "ResendFrom", "GentleMailApiKey", "GentleMailBaseURL", "GentleMailFrom":
+		emailDeliveryOptionMutex.Lock()
+		defer emailDeliveryOptionMutex.Unlock()
+	}
 	if err := validateOptionValue(key, value); err != nil {
 		return err
 	}
@@ -416,12 +509,20 @@ func UpdateOption(key string, value string) error {
 		Key: key,
 	}
 	// https://gorm.io/docs/update.html#Save-All-Fields
-	DB.FirstOrCreate(&option, Option{Key: key})
-	option.Value = value
-	// Save is a combination function.
-	// If save value does not contain primary key, it will execute Create,
-	// otherwise it will execute Update (with all fields).
-	DB.Save(&option)
+	db := DB
+	if key == "GentleMailApiKey" || key == "GentleMailWebhookSecret" || key == operation_setting.IMSWebhookSecretOptionKey {
+		db = db.Session(&gorm.Session{Logger: db.Logger.LogMode(logger.Silent)})
+	}
+	if err := db.Transaction(func(tx *gorm.DB) error {
+		if err := lockOptionWrites(tx); err != nil {
+			return err
+		}
+		option.Value = value
+		return tx.Save(&option).Error
+	}); err != nil {
+		return common.NewMessage("Failed to save option")
+	}
+
 	BumpSyncTopic(SyncTopicOptions)
 	// Update OptionMap
 	return updateOptionMap(key, value)
@@ -433,52 +534,82 @@ func UpdateOption(key string, value string) error {
 // is touched — safe for callers that must commit a set of related options
 // atomically (e.g. payment gateway binding).
 func UpdateOptionsBulk(values map[string]string) error {
+	return updateOptionsBulk(values, nil)
+}
+
+func updateOptionsBulk(values map[string]string, before func(*gorm.DB) error) error {
 	if len(values) == 0 {
 		return nil
 	}
+	// Both names update the same ratio maps. Persist matching values so a
+	// reload cannot restore an older value through the other name.
+	for key, alias := range groupPricingOptionAliases {
+		value, present := values[key]
+		if !present {
+			continue
+		}
+		if other, exists := values[alias]; exists {
+			changed, err := pricingOptionChanged(key, other, value)
+			if err != nil {
+				return err
+			}
+			if changed {
+				return errors.New("group ratio aliases must have matching values")
+			}
+			continue
+		}
+		values = maps.Clone(values)
+		values[alias] = value
+	}
 	for key := range values {
 		if IsPasskeyDomainOption(key) {
-			_, err := UpdatePasskeyDomainOptions(values, false, "")
+			_, err := updatePasskeyDomainOptions(values, false, "", before)
 			return err
 		}
 	}
+	optionMutationMu.Lock()
+	defer optionMutationMu.Unlock()
 	for key, value := range values {
 		if err := validateOptionValue(key, value); err != nil {
 			return err
 		}
 	}
 	var policySnapshot *RequestPolicySnapshot
+
 	for key := range values {
-		if IsRequestPolicyOption(key) {
-			requestPolicyOptionMutex.Lock()
-			defer requestPolicyOptionMutex.Unlock()
-			options := maps.Clone(CurrentRequestPolicy().Options)
-			for key, value := range values {
-				if IsRequestPolicyOption(key) {
-					options[key] = value
-				}
-			}
-			var err error
-			policySnapshot, err = BuildRequestPolicy(options)
-			if err != nil {
-				return err
-			}
+		if publicPricingOptionSnapshot(key) != nil || IsModelPricingOption(key) {
+			modelPricingMutationMu.Lock()
+			defer modelPricingMutationMu.Unlock()
 			break
 		}
 	}
-
-	err := DB.Transaction(func(tx *gorm.DB) error {
-		for k, v := range values {
-			option := Option{Key: k}
-			if err := tx.FirstOrCreate(&option, Option{Key: k}).Error; err != nil {
-				return err
-			}
-			option.Value = v
-			if err := tx.Save(&option).Error; err != nil {
+	var updatedAt string
+	db := DB
+	for key := range values {
+		if before != nil || IsSensitiveOptionKey(key) {
+			db = db.Session(&gorm.Session{Logger: db.Logger.LogMode(logger.Silent)})
+			break
+		}
+	}
+	err := db.Transaction(func(tx *gorm.DB) error {
+		if err := lockOptionWrites(tx); err != nil {
+			return err
+		}
+		if before != nil {
+			if err := before(tx); err != nil {
 				return err
 			}
 		}
-		return nil
+		var err error
+		policySnapshot, err = prepareRequestPolicy(tx, values)
+		if err != nil {
+			return err
+		}
+		if err := validatePricingOptionUpdates(tx, values); err != nil {
+			return err
+		}
+		updatedAt, err = saveOptionValues(tx, values)
+		return err
 	})
 	if err != nil {
 		return err
@@ -492,10 +623,24 @@ func UpdateOptionsBulk(values map[string]string) error {
 	if policySnapshot != nil {
 		requestPolicySnapshot.Store(policySnapshot)
 	}
+	invalidateOptionPricing(values)
+	if updatedAt != "" {
+		return updateOptionMap(publicPriceUpdatedAtKey, updatedAt)
+	}
 	return nil
 }
 
 func updateOptionMap(key string, value string) (err error) {
+	if key == setting.UserRateLimitTiersOption {
+		if err := setting.UpdateUserRateLimitTiers(value); err != nil {
+			return err
+		}
+	}
+	if key == ratio_setting.OfficialModelPricingOptionKey {
+		if err := ratio_setting.UpdateOfficialModelPricing(value); err != nil {
+			return err
+		}
+	}
 	if key == retiredThemeOptionKey || key == legacyAccessTokenRetireAtKey {
 		common.OptionMapRWMutex.Lock()
 		delete(common.OptionMap, key)
@@ -504,6 +649,13 @@ func updateOptionMap(key string, value string) (err error) {
 	}
 	common.OptionMapRWMutex.Lock()
 	defer common.OptionMapRWMutex.Unlock()
+	if key == "AutoGroups" {
+		if err := setting.UpdateAutoGroupsByJsonString(value); err != nil {
+			return err
+		}
+		common.OptionMap[key] = value
+		return nil
+	}
 	common.OptionMap[key] = value
 
 	// 检查是否是模型配置 - 使用更规范的方式处理
@@ -680,8 +832,6 @@ func updateOptionMap(key string, value string) (err error) {
 		operation_setting.PayAddress = value
 	case "Chats":
 		err = setting.UpdateChatsByJsonString(value)
-	case "AutoGroups":
-		err = setting.UpdateAutoGroupsByJsonString(value)
 	case "MaxTokenAutoGroups":
 		err = setting.UpdateMaxTokenAutoGroups(value)
 	case "CustomCallbackAddress":
@@ -690,6 +840,16 @@ func updateOptionMap(key string, value string) (err error) {
 		operation_setting.EpayId = value
 	case "EpayKey":
 		operation_setting.EpayKey = value
+	case "LantuEnabled":
+		setting.LantuEnabled = value == "true"
+	case "LantuMchId":
+		setting.LantuMchID = value
+	case "LantuSecretKey":
+		setting.LantuSecretKey = value
+	case "LantuMinTopUp":
+		if minimum, err := strconv.Atoi(value); err == nil && minimum > 0 {
+			setting.LantuMinTopUp = minimum
+		}
 	case "Price":
 		operation_setting.Price, _ = strconv.ParseFloat(value, 64)
 	case "USDExchangeRate":
@@ -750,6 +910,8 @@ func updateOptionMap(key string, value string) (err error) {
 		setting.ModerationFailOpen = value == "true"
 	case "ModerationMaxInputChars":
 		setting.ModerationMaxInputChars, _ = strconv.Atoi(value)
+	case "NowPaymentsCurrency":
+		setting.NowPaymentsCurrency = strings.ToUpper(strings.TrimSpace(value))
 	case "NowPaymentsApiKey":
 		setting.NowPaymentsApiKey = value
 	case "NowPaymentsIpnSecret":

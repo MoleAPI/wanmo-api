@@ -106,6 +106,30 @@ func stripUpstreamCost(data string) string {
 	return data
 }
 
+func canonicalizeChatReasoningJSON(data string, kind string) string {
+	for i, choice := range gjson.Get(data, "choices").Array() {
+		message := choice.Get(kind)
+		canonical := message.Get(dto.ReasoningFieldContent)
+		if canonical.Type == gjson.String && canonical.Str != "" {
+			continue
+		}
+		for _, alias := range []string{dto.ReasoningFieldReasoning, dto.ReasoningFieldText} {
+			value := message.Get(alias)
+			if value.Type != gjson.String || (canonical.Exists() && value.Str == "") {
+				continue
+			}
+			path := fmt.Sprintf("choices.%d.%s.%s", i, kind, dto.ReasoningFieldContent)
+			if updated, err := ojson.SetRaw(data, path, value.Raw); err == nil {
+				data = updated
+			}
+			if value.Str != "" {
+				break
+			}
+		}
+	}
+	return data
+}
+
 // normalizeStreamChoices makes an upstream's OpenAI stream chunk read the way
 // clients expect. It strips per-choice fields some upstreams add (an empty legacy
 // function_call on the last chunk of a text reply, a Mistral-hosted seller's
@@ -183,6 +207,7 @@ func sendStreamData(c *gin.Context, info *relaycommon.RelayInfo, data string, fo
 		return nil
 	}
 
+	data = canonicalizeChatReasoningJSON(data, "delta")
 	if !forceFormat && !thinkToContent {
 		return helper.StringData(c, normalizeStreamChoices(stripUpstreamCost(data)))
 	}
@@ -218,6 +243,7 @@ func sendStreamData(c *gin.Context, info *relaycommon.RelayInfo, data string, fo
 				response.Choices[i].Delta.SetContentString("<think>\n" + thinkingContent.String())
 				response.Choices[i].Delta.ReasoningContent = nil
 				response.Choices[i].Delta.Reasoning = nil
+				response.Choices[i].Delta.ReasoningText = nil
 			}
 			info.ThinkingContentInfo.IsFirstThinkingContent = false
 			info.ThinkingContentInfo.HasSentThinkingContent = true
@@ -239,6 +265,7 @@ func sendStreamData(c *gin.Context, info *relaycommon.RelayInfo, data string, fo
 				response.Choices[j].Delta.SetContentString("\n</think>\n")
 				response.Choices[j].Delta.ReasoningContent = nil
 				response.Choices[j].Delta.Reasoning = nil
+				response.Choices[j].Delta.ReasoningText = nil
 			}
 			info.ThinkingContentInfo.SendLastThinkingContent = true
 			helper.ObjectData(c, response)
@@ -249,10 +276,12 @@ func sendStreamData(c *gin.Context, info *relaycommon.RelayInfo, data string, fo
 			lastStreamResponse.Choices[i].Delta.SetContentString(choice.Delta.GetReasoningContent())
 			lastStreamResponse.Choices[i].Delta.ReasoningContent = nil
 			lastStreamResponse.Choices[i].Delta.Reasoning = nil
+			lastStreamResponse.Choices[i].Delta.ReasoningText = nil
 		} else if !hasThinkingContent && !hasContent {
 			// flush thinking content
 			lastStreamResponse.Choices[i].Delta.ReasoningContent = nil
 			lastStreamResponse.Choices[i].Delta.Reasoning = nil
+			lastStreamResponse.Choices[i].Delta.ReasoningText = nil
 		}
 	}
 
@@ -792,7 +821,7 @@ func OpenaiHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Respo
 
 	switch info.RelayFormat {
 	case types.RelayFormatOpenAI:
-		responseBody = []byte(stripUpstreamCost(string(responseBody)))
+		responseBody = []byte(canonicalizeChatReasoningJSON(stripUpstreamCost(string(responseBody)), "message"))
 		if usageModified {
 			usageJSON, err := common.Marshal(simpleResponse.Usage)
 			if err != nil {
@@ -804,6 +833,9 @@ func OpenaiHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Respo
 			}
 		}
 		if forceFormat {
+			for i := range simpleResponse.Choices {
+				simpleResponse.Choices[i].Message.NormalizeReasoningContentField(dto.ReasoningFieldContent)
+			}
 			responseBody, err = common.Marshal(simpleResponse)
 			if err != nil {
 				return nil, types.NewError(err, types.ErrorCodeBadResponseBody)

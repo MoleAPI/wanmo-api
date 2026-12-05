@@ -3,6 +3,7 @@ package model
 import (
 	"errors"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"sync"
@@ -158,6 +159,11 @@ func PurgeSubscriptionPlanCache() error {
 type SubscriptionPlan struct {
 	Id int `json:"id"`
 
+	// TierKey is a stable storefront identifier. Empty keeps legacy plans
+	// compatible with clients that still infer an order from the list.
+	ModelCapsJSON string `json:"model_caps_json" gorm:"type:text"`
+	TierKey       string `json:"tier_key" gorm:"type:varchar(32);default:''"`
+
 	Title    string `json:"title" gorm:"type:varchar(128);not null"`
 	Subtitle string `json:"subtitle" gorm:"type:varchar(255);default:''"`
 
@@ -208,6 +214,9 @@ type SubscriptionPlan struct {
 }
 
 func (p *SubscriptionPlan) BeforeCreate(tx *gorm.DB) error {
+	if _, err := ParseSubscriptionModelCaps(p.ModelCapsJSON); err != nil {
+		return err
+	}
 	now := common.GetTimestamp()
 	p.CreatedAt = now
 	p.UpdatedAt = now
@@ -215,6 +224,9 @@ func (p *SubscriptionPlan) BeforeCreate(tx *gorm.DB) error {
 }
 
 func (p *SubscriptionPlan) BeforeUpdate(tx *gorm.DB) error {
+	if _, err := ParseSubscriptionModelCaps(p.ModelCapsJSON); err != nil {
+		return err
+	}
 	p.UpdatedAt = common.GetTimestamp()
 	return nil
 }
@@ -230,10 +242,12 @@ func (p *SubscriptionPlan) NormalizeDefaults() {
 
 // Subscription order (payment -> webhook -> create UserSubscription)
 type SubscriptionOrder struct {
-	Id     int     `json:"id"`
-	UserId int     `json:"user_id" gorm:"index"`
-	PlanId int     `json:"plan_id" gorm:"index"`
-	Money  float64 `json:"money"`
+	Id           int     `json:"id"`
+	UserId       int     `json:"user_id" gorm:"index"`
+	PlanId       int     `json:"plan_id" gorm:"index"`
+	Money        float64 `json:"money"`
+	ChargedMoney float64 `json:"charged_money" gorm:"default:0"`
+	PaymentCheckout
 
 	TradeNo         string `json:"trade_no" gorm:"unique;type:varchar(255);index"`
 	PaymentMethod   string `json:"payment_method" gorm:"type:varchar(50)"`
@@ -261,23 +275,23 @@ func (o *SubscriptionOrder) Update() error {
 }
 
 func GetSubscriptionOrderByTradeNo(tradeNo string) *SubscriptionOrder {
+	order, _ := FindSubscriptionOrderByTradeNo(tradeNo)
+	return order
+}
+
+func FindSubscriptionOrderByTradeNo(tradeNo string) (*SubscriptionOrder, error) {
 	if tradeNo == "" {
-		return nil
+		return nil, gorm.ErrRecordNotFound
 	}
 	var order SubscriptionOrder
 	if err := DB.Where("trade_no = ?", tradeNo).First(&order).Error; err != nil {
-		return nil
+		return nil, err
 	}
-	return &order
+	return &order, nil
 }
 
 func SetSubscriptionOrderProviderPaymentId(tradeNo string, paymentId string) error {
-	if tradeNo == "" || paymentId == "" {
-		return nil
-	}
-	return DB.Model(&SubscriptionOrder{}).
-		Where("trade_no = ? AND provider_payment_id = ?", tradeNo, "").
-		Update("provider_payment_id", paymentId).Error
+	return bindProviderPaymentID(&SubscriptionOrder{}, tradeNo, paymentId)
 }
 
 func GetPendingSubscriptionOrdersWithProviderPaymentId(provider string, newerThan int64, olderThan int64, limit int) ([]*SubscriptionOrder, error) {
@@ -324,8 +338,10 @@ type UserSubscription struct {
 	UserId int `json:"user_id" gorm:"index;index:idx_user_sub_active,priority:1"`
 	PlanId int `json:"plan_id" gorm:"index"`
 
-	AmountTotal int64 `json:"amount_total" gorm:"type:bigint;not null;default:0"`
-	AmountUsed  int64 `json:"amount_used" gorm:"type:bigint;not null;default:0"`
+	ModelCapsJSON string                      `json:"model_caps_json" gorm:"type:text"`
+	ModelCaps     []SubscriptionModelCapUsage `json:"model_caps,omitempty" gorm:"-"`
+	AmountTotal   int64                       `json:"amount_total" gorm:"type:bigint;not null;default:0"`
+	AmountUsed    int64                       `json:"amount_used" gorm:"type:bigint;not null;default:0"`
 
 	StartTime int64  `json:"start_time" gorm:"bigint"`
 	EndTime   int64  `json:"end_time" gorm:"bigint;index;index:idx_user_sub_active,priority:3"`
@@ -600,6 +616,7 @@ func CreateUserSubscriptionFromPlanTx(tx *gorm.DB, userId int, plan *Subscriptio
 	sub := &UserSubscription{
 		UserId:              userId,
 		PlanId:              plan.Id,
+		ModelCapsJSON:       plan.ModelCapsJSON,
 		AmountTotal:         plan.TotalAmount,
 		AmountUsed:          0,
 		StartTime:           now.Unix(),
@@ -745,6 +762,8 @@ func upsertSubscriptionTopUpTx(tx *gorm.DB, order *SubscriptionOrder) (int, erro
 				UserId:          order.UserId,
 				Amount:          0,
 				Money:           order.Money,
+				ChargedMoney:    order.ChargedMoney,
+				PaymentCheckout: order.PaymentCheckout,
 				TradeNo:         order.TradeNo,
 				PaymentMethod:   order.PaymentMethod,
 				PaymentProvider: order.PaymentProvider,
@@ -954,7 +973,7 @@ func GetAllActiveUserSubscriptions(userId int) ([]SubscriptionSummary, error) {
 	if err != nil {
 		return nil, err
 	}
-	return buildSubscriptionSummaries(subs), nil
+	return buildSubscriptionSummaries(subs)
 }
 
 // HasActiveUserSubscription returns whether the user has any active subscription.
@@ -992,7 +1011,7 @@ func HasActiveUserSubscriptionForPlan(userId int, planId int) (bool, error) {
 // UserActiveSubscriptionsAllowWalletOverflow returns whether wallet balance may be used
 // after the user's subscription quota is exhausted. A single active subscription that
 // disallows wallet overflow (allow_wallet_overflow = false) blocks the fallback.
-func UserActiveSubscriptionsAllowWalletOverflow(userId int) (bool, error) {
+func UserActiveSubscriptionsAllowWalletOverflow(userId int, modelNames ...string) (bool, error) {
 	if userId <= 0 {
 		return false, errors.New("invalid userId")
 	}
@@ -1004,7 +1023,25 @@ func UserActiveSubscriptionsAllowWalletOverflow(userId int) (bool, error) {
 		Count(&strictCount).Error; err != nil {
 		return false, err
 	}
-	return strictCount == 0, nil
+	if strictCount != 0 {
+		return false, nil
+	}
+	if len(modelNames) > 0 {
+		var subs []UserSubscription
+		if err := DB.Where("user_id = ? AND status = ? AND end_time > ?", userId, "active", now).Find(&subs).Error; err != nil {
+			return false, err
+		}
+		for _, sub := range subs {
+			caps, err := ParseSubscriptionModelCaps(sub.ModelCapsJSON)
+			if err != nil {
+				return false, err
+			}
+			if cap := MatchSubscriptionModelCap(caps, modelNames[0]); cap != nil && cap.OverflowPolicy != "wallet" {
+				return false, nil
+			}
+		}
+	}
+	return true, nil
 }
 
 // GetAllUserSubscriptions returns all subscriptions (active and expired) for a user.
@@ -1019,16 +1056,27 @@ func GetAllUserSubscriptions(userId int) ([]SubscriptionSummary, error) {
 	if err != nil {
 		return nil, err
 	}
-	return buildSubscriptionSummaries(subs), nil
+	return buildSubscriptionSummaries(subs)
 }
 
-func buildSubscriptionSummaries(subs []UserSubscription) []SubscriptionSummary {
+func buildSubscriptionSummaries(subs []UserSubscription) ([]SubscriptionSummary, error) {
 	if len(subs) == 0 {
-		return []SubscriptionSummary{}
+		return []SubscriptionSummary{}, nil
 	}
 	result := make([]SubscriptionSummary, 0, len(subs))
 	for _, sub := range subs {
 		subCopy := sub
+		caps, err := ParseSubscriptionModelCaps(sub.ModelCapsJSON)
+		if err != nil {
+			return nil, err
+		}
+		for _, cap := range caps {
+			var usage UserSubscriptionModelUsage
+			if err := DB.Where("user_subscription_id = ? AND cap_key = ? AND period_key = ?", sub.Id, cap.CapKey, max(sub.LastResetTime, sub.StartTime)).Find(&usage).Error; err != nil {
+				return nil, err
+			}
+			subCopy.ModelCaps = append(subCopy.ModelCaps, SubscriptionModelCapUsage{SubscriptionModelCap: cap, QuotaUsed: usage.QuotaUsed, RequestCount: usage.RequestCount, ResetTime: sub.NextResetTime})
+		}
 		title := ""
 		if plan, err := GetSubscriptionPlanById(sub.PlanId); err == nil && plan != nil {
 			title = plan.Title
@@ -1038,7 +1086,7 @@ func buildSubscriptionSummaries(subs []UserSubscription) []SubscriptionSummary {
 			PlanTitle:    title,
 		})
 	}
-	return result
+	return result, nil
 }
 
 // AdminInvalidateUserSubscription marks a user subscription as cancelled and ends it immediately.
@@ -1130,6 +1178,14 @@ func AdminDeleteUserSubscription(userSubscriptionId int) (*common.Message, error
 func resetUserSubscriptionTx(tx *gorm.DB, sub *UserSubscription, plan *SubscriptionPlan, now int64, advanceResetTime bool) error {
 	if tx == nil || sub == nil || plan == nil {
 		return errors.New("invalid reset args")
+	}
+	if sub.ModelCapsJSON != "" {
+		if err := tx.Model(&SubscriptionPreConsumeRecord{}).Where("user_subscription_id = ? AND status = ?", sub.Id, "consumed").Update("status", "reset").Error; err != nil {
+			return err
+		}
+		if err := tx.Where("user_subscription_id = ?", sub.Id).Delete(&UserSubscriptionModelUsage{}).Error; err != nil {
+			return err
+		}
 	}
 	sub.AmountUsed = 0
 	if advanceResetTime {
@@ -1749,6 +1805,10 @@ type SubscriptionPreConsumeRecord struct {
 	RequestId          string `json:"request_id" gorm:"type:varchar(64);uniqueIndex"`
 	UserId             int    `json:"user_id" gorm:"index"`
 	UserSubscriptionId int    `json:"user_subscription_id" gorm:"index"`
+	CapKey             string `json:"cap_key" gorm:"type:varchar(64)"`
+	PeriodKey          int64  `json:"period_key"`
+	WalletConsumed     int64
+	CapMaxQuota        int64
 	PreConsumed        int64  `json:"pre_consumed" gorm:"type:bigint;not null;default:0"`
 	Status             string `json:"status" gorm:"type:varchar(32);index"` // consumed/refunded
 	CreatedAt          int64  `json:"created_at" gorm:"bigint"`
@@ -1822,7 +1882,7 @@ func PreConsumeUserSubscription(requestId string, userId int, modelName string, 
 	if strings.TrimSpace(requestId) == "" {
 		return nil, errors.New("requestId is empty")
 	}
-	if amount <= 0 {
+	if amount <= 0 || amount > common.MaxQuota {
 		return nil, errors.New("amount must be > 0")
 	}
 	now := GetDBTimestamp()
@@ -1836,6 +1896,9 @@ func PreConsumeUserSubscription(requestId string, userId int, modelName string, 
 			return query.Error
 		}
 		if query.RowsAffected > 0 {
+			if existing.UserId != userId {
+				return errors.New("subscription request owner mismatch")
+			}
 			if existing.Status == "refunded" {
 				return errors.New("subscription pre-consume already refunded")
 			}
@@ -1858,7 +1921,7 @@ func PreConsumeUserSubscription(requestId string, userId int, modelName string, 
 			// next reset but expires before the others reset, so it goes first.
 			Order("CASE WHEN next_reset_time > 0 AND next_reset_time < end_time THEN next_reset_time ELSE end_time END asc, id asc").
 			Find(&subs).Error; err != nil {
-			return errors.New("no active subscription")
+			return err
 		}
 		if len(subs) == 0 {
 			return errors.New("no active subscription")
@@ -1871,6 +1934,24 @@ func PreConsumeUserSubscription(requestId string, userId int, modelName string, 
 			}
 			if err := maybeResetUserSubscriptionWithPlanTx(tx, &sub, plan, now); err != nil {
 				return err
+			}
+			caps, err := ParseSubscriptionModelCaps(sub.ModelCapsJSON)
+			if err != nil {
+				return err
+			}
+			cap := MatchSubscriptionModelCap(caps, modelName)
+			period := max(sub.LastResetTime, sub.StartTime)
+			var usage UserSubscriptionModelUsage
+			if cap != nil {
+				if err := tx.Where("user_subscription_id = ? AND cap_key = ? AND period_key = ?", sub.Id, cap.CapKey, period).FirstOrCreate(&usage, UserSubscriptionModelUsage{UserSubscriptionId: sub.Id, CapKey: cap.CapKey, PeriodKey: period}).Error; err != nil {
+					return err
+				}
+				if usage.QuotaUsed < 0 || usage.QuotaUsed > math.MaxInt64-amount || usage.RequestCount < 0 || usage.RequestCount == math.MaxInt64 {
+					return errors.New("invalid subscription model usage")
+				}
+				if (cap.MaxQuota > 0 && amount > cap.MaxQuota-usage.QuotaUsed) || (cap.MaxRequests > 0 && usage.RequestCount >= cap.MaxRequests) {
+					continue
+				}
 			}
 			usedBefore := sub.AmountUsed
 			if sub.AmountTotal > 0 {
@@ -1886,20 +1967,21 @@ func PreConsumeUserSubscription(requestId string, userId int, modelName string, 
 				PreConsumed:        amount,
 				Status:             "consumed",
 			}
-			if err := tx.Create(record).Error; err != nil {
-				var dup SubscriptionPreConsumeRecord
-				if err2 := tx.Where("request_id = ?", requestId).First(&dup).Error; err2 == nil {
-					if dup.Status == "refunded" {
-						return errors.New("subscription pre-consume already refunded")
-					}
-					returnValue.UserSubscriptionId = sub.Id
-					returnValue.PreConsumed = dup.PreConsumed
-					returnValue.AmountTotal = sub.AmountTotal
-					returnValue.AmountUsedBefore = sub.AmountUsed
-					returnValue.AmountUsedAfter = sub.AmountUsed
-					return nil
+			record.PeriodKey = period
+			if cap != nil {
+				record.CapKey, record.CapMaxQuota = cap.CapKey, cap.MaxQuota
+				usage.QuotaUsed += amount
+				usage.RequestCount++
+				usage.UpdatedAt = now
+				if err := tx.Save(&usage).Error; err != nil {
+					return err
 				}
+			}
+			if err := tx.Create(record).Error; err != nil {
 				return err
+			}
+			if sub.AmountUsed > math.MaxInt64-amount {
+				return errors.New("subscription quota overflow")
 			}
 			sub.AmountUsed += amount
 			if err := tx.Save(&sub).Error; err != nil {
@@ -1925,25 +2007,8 @@ func RefundSubscriptionPreConsume(requestId string) error {
 	if strings.TrimSpace(requestId) == "" {
 		return errors.New("requestId is empty")
 	}
-	return DB.Transaction(func(tx *gorm.DB) error {
-		var record SubscriptionPreConsumeRecord
-		if err := lockForUpdate(tx).
-			Where("request_id = ?", requestId).First(&record).Error; err != nil {
-			return err
-		}
-		if record.Status == "refunded" {
-			return nil
-		}
-		if record.PreConsumed <= 0 {
-			record.Status = "refunded"
-			return tx.Save(&record).Error
-		}
-		if err := PostConsumeUserSubscriptionDelta(record.UserSubscriptionId, -record.PreConsumed); err != nil {
-			return err
-		}
-		record.Status = "refunded"
-		return tx.Save(&record).Error
-	})
+	return adjustSubscriptionRequest(requestId, 0, true)
+
 }
 
 // ResetDueSubscriptions resets subscriptions whose next_reset_time has passed.

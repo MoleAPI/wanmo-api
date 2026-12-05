@@ -61,3 +61,69 @@ Security review references: [OWASP ASVS 5.0.0](https://asvs.owasp.org/),
 and [Session Management](https://cheatsheetseries.owasp.org/cheatsheets/Session_Management_Cheat_Sheet.html).
 This change reuses existing authentication and domain-removal controls; it does
 not change login/session protocols or claim whole-application ASVS compliance.
+
+## Cache-lane planning and readback
+
+Capability `lane_cache_pricing_v1` enables the read-only
+`GET /api/ims/v1/lane-pricing?model=example-text&group=example-group` contract.
+It uses the same SyncAuth and NoPAT restrictions as the IMS capabilities route.
+Only one exact model (at most 128 ASCII characters) and target group (at most
+64) are accepted. Letters, digits, `_ . : -` are allowed; model names additionally
+allow `/ @ +`. Names start with a letter or digit. Empty or traversal path
+segments, wildcards, additional/repeated parameters and `auto`/`all` groups
+are rejected. Names are neither trimmed nor silently rewritten.
+
+The existing `{success,message,data}` envelope has these exact `data` fields:
+
+```json
+{
+  "model":"example-text", "billing_model":"example-text",
+  "quota_per_unit":500000, "billing_mode":"ratio",
+  "model_ratio":2, "model_ratio_configured":true,
+  "completion_ratio":3, "completion_ratio_locked":false,
+  "cache_ratio":0.1, "cache_ratio_configured":true,
+  "create_cache_ratio":1.25, "create_cache_ratio_configured":true,
+  "fixed_price":null, "group_ratio":0.25, "group_ratio_configured":true,
+  "has_group_override":false, "eligible":true, "reason":null
+}
+```
+
+One response reads one published runtime option revision. It uses the relay's
+billing-name resolver and effective ratio getters, not a second pricing model.
+The configured flags mean a runtime map entry exists. For an otherwise priced
+model, missing cache entries still report the effective defaults `1` and `1.25`
+with configured flags `false`. An explicit zero remains `0` with its flag `true`.
+A new unconfigured model/group may have null prices and false flags while being
+structurally eligible for planning. Unknown prices are not quoted as configured.
+
+`eligible` never authorizes publishing or enabling a channel. Keep the channel
+disabled, compare exact GET option strings, atomically write the existing nine
+keys, then read back and compare the model identity, quota unit, mode, all
+planned effective prices and all required configured flags before enabling.
+A known locked completion ratio may be eligible: IMS must compare the returned
+actual locked ratio to its planned output/input basis exactly, rather than
+assuming its saved CompletionRatio entry overrides the lock. Missing flags,
+null prices, a different basis or any non-null reason prevent final publication.
+
+The check inspects target-group and wildcard routes, including disabled routes
+that may be enabled next. Ambiguous/custom routes are rejected conservatively.
+User-group override detection covers every user group, including zero overrides
+and both existing option aliases; only the boolean is returned, never identities.
+No official reference prices are used as sale prices. Public `cache_write`
+remains the short-write rate. Anthropic 1h writes use 1.6 times that rate;
+OpenAI 12h writes use twice that rate. No new TTL price fields are introduced.
+
+Stable ineligibility reasons:
+
+| Reason | Meaning |
+| --- | --- |
+| `invalid_pricing` | A quota unit or effective price is invalid, negative or nonfinite |
+| `billing_model_alias` | Billing or routing would resolve a different pricing identity |
+| `tiered_billing` | Expression billing controls the model |
+| `unsupported_billing_mode` | The mode is not the ordinary ratio mode |
+| `fixed_price` | A per-call price exists, including zero |
+| `group_override` | Some user group has a target-group override |
+| `complex_metering` | Audio/image/grid or non-token metering cannot use this lane |
+| `unsupported_model_type` | A known model, endpoint or task route is not ordinary text |
+| `non_static_route` | Upstream-cost pricing or unreadable channel settings prevent a flat sale quote |
+| `ambiguous_route` | Route kind, mapping or endpoint metadata cannot be verified |

@@ -583,6 +583,7 @@ func SetApiRouter(router *gin.Engine, engine *fuego.Engine) {
 		ims := dto.NewRouter(engine, imsGroup, "IMS", secDashboard())
 		dto.Get(ims, "/capabilities", controller.GetIMSCapabilities)
 		dto.Get(ims, "/group-tiers", controller.GetIMSGroupTiers)
+		dto.Get(ims, "/lane-pricing", controller.GetIMSLanePricing)
 
 		// Channel diagnostics reads: separate /channel group gated at Moderator level
 		// (the main channelGroup stacks AdminAuth, which would reject a Moderator).

@@ -300,6 +300,7 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 	// router/api-router.go: /api/ims/v1, read by IMS with the sync credential
 	"GET /api/ims/v1/capabilities": accessTokenSessionRule,
 	"GET /api/ims/v1/group-tiers":  accessTokenSessionRule,
+	"GET /api/ims/v1/lane-pricing": accessTokenSessionRule,
 
 	// router/api-router.go: /api/deployments
 	"GET /api/deployments/settings":                     accessTokenScopeRule("deployment:read"),

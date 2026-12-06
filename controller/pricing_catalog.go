@@ -69,21 +69,6 @@ var nonChatEndpoints = map[string]bool{
 	"embedding":                              true,
 }
 
-// Cards clamp the blurb to two lines, so the rest of a 1000-character
-// description is bytes nobody reads. The detail routes serve the full text.
-const catalogDescriptionChars = 200
-
-func truncateDescription(s string) string {
-	if len(s) <= catalogDescriptionChars {
-		return s
-	}
-	cut := s[:catalogDescriptionChars]
-	if i := strings.LastIndexByte(cut, ' '); i > 0 {
-		cut = cut[:i]
-	}
-	return cut + "..."
-}
-
 // A list caller filters, sorts and renders a card; it does not send a request or
 // draw a capability sheet. This is an ALLOWLIST rather than a deny list: metadata
 // grows every time the sync learns a new field, and a deny list silently ships
@@ -702,7 +687,7 @@ func buildPricingCatalog(c fuego.ContextNoBody) (dto.PricingCatalogData, error) 
 		}
 		row := catalogRow(m, d, ctx)
 		if full {
-			row.Description = truncateDescription(m.Description)
+			row.Description = m.Description
 			listMd := listMetadata(md)
 			// A caller that asked for image models is rendering a generation form,
 			// which is the only surface these flags drive.

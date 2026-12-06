@@ -35,7 +35,7 @@ type BoundChannel struct {
 type Model struct {
 	Id          int    `json:"id"`
 	ModelName   string `json:"model_name" gorm:"size:128;not null;uniqueIndex:uk_model_name_delete_at,priority:1"`
-	Description string `json:"description,omitempty" gorm:"type:text"`
+	Description string `json:"description" gorm:"type:text"`
 	Icon        string `json:"icon,omitempty" gorm:"type:varchar(128)"`
 	Tags        string `json:"tags,omitempty" gorm:"type:varchar(255)"`
 	VendorID    int    `json:"vendor_id,omitempty" gorm:"index"`

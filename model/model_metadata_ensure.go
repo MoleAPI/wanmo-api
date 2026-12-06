@@ -37,11 +37,11 @@ func modelNameCollision(tx *gorm.DB, rows []Model, name string) (bool, error) {
 }
 
 func EnsureModelMetadata(request ModelMetadataOnlyRequest) (ModelMetadataOnlyResult, error) {
+	metadataMutationMu.Lock()
+	defer metadataMutationMu.Unlock()
 	var result ModelMetadataOnlyResult
 	err := ReadOptionState(func() error {
-		metadataMutationMu.Lock()
-		defer metadataMutationMu.Unlock()
-		err := DB.Session(&gorm.Session{Logger: logger.Default.LogMode(logger.Silent)}).Transaction(func(tx *gorm.DB) error {
+		return DB.Session(&gorm.Session{Logger: logger.Default.LogMode(logger.Silent)}).Transaction(func(tx *gorm.DB) error {
 			if err := lockMetadataMutation(tx); err != nil {
 				return err
 			}
@@ -78,12 +78,11 @@ func EnsureModelMetadata(request ModelMetadataOnlyRequest) (ModelMetadataOnlyRes
 			result.ID, result.UpdatedTime, result.Changed = row.Id, row.UpdatedTime, true
 			return bumpSyncTopic(tx, SyncTopicModels)
 		})
-		if err == nil {
-			InvalidatePricingCache()
-			RefreshPricing()
-		}
-		return err
 	})
+	if err == nil {
+		InvalidatePricingCache()
+		RefreshPricing()
+	}
 	return result, err
 }
 
@@ -91,7 +90,7 @@ func EnsureModelMetadata(request ModelMetadataOnlyRequest) (ModelMetadataOnlyRes
 func lockPublicMetadataModel(tx *gorm.DB, name string) error {
 	if strings.ContainsAny(name, "*?") || strings.TrimSpace(name) != name || ratio_setting.RoutingMatchModelName(name) != name ||
 		strings.HasSuffix(name, "[1m]") || model_setting.IsCatalogHiddenModel(name) {
-		return ErrModelMetadataNotEligible
+		return gorm.ErrRecordNotFound
 	}
 	var abilities []Ability
 	if err := tx.Where("model = ?", name).Order("channel_id").Find(&abilities).Error; err != nil {
@@ -103,7 +102,7 @@ func lockPublicMetadataModel(tx *gorm.DB, name string) error {
 	ids := make([]int, 0, len(abilities))
 	for _, ability := range abilities {
 		if ability.Model != name {
-			return ErrModelMetadataNotEligible
+			return gorm.ErrRecordNotFound
 		}
 		ids = append(ids, ability.ChannelId)
 	}
@@ -122,12 +121,12 @@ func lockPublicMetadataModel(tx *gorm.DB, name string) error {
 	public := setting.GetUserUsableGroupsCopy()
 	for _, ability := range abilities {
 		if ability.Model != name {
-			return ErrModelMetadataNotEligible
+			return gorm.ErrRecordNotFound
 		}
 		_, usable := public[ability.Group]
 		if ability.Enabled && enabled[ability.ChannelId] && len(public) != 0 && (usable || ability.Group == "all") {
 			return nil
 		}
 	}
-	return ErrModelMetadataNotEligible
+	return gorm.ErrRecordNotFound
 }

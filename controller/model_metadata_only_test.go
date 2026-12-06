@@ -2,6 +2,7 @@ package controller
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"net"
@@ -13,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -355,6 +357,19 @@ func TestModelMetadataEnsureDatabaseMatrix(t *testing.T) {
 				require.NoError(t, db.Model(&model.Model{}).Where("model_name = ?", candidate).Count(&count).Error)
 				assert.Equal(t, int64(1), count)
 			})
+			t.Run("bounded ensure and pricing delete", func(t *testing.T) {
+				addMetadataPublicChannel(t, db, "gpt-lock-order", "default", common.ChannelStatusEnabled)
+				row := model.Model{ModelName: "synthetic-lock-delete", Status: 1, SyncOfficial: 1}
+				require.NoError(t, db.Create(&row).Error)
+				binary, err := os.Executable()
+				require.NoError(t, err)
+				ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+				defer cancel()
+				cmd := exec.CommandContext(ctx, binary, "-test.run=^TestModelMetadataEnsureProcessWriter$", "-test.v")
+				cmd.Env = append(os.Environ(), "MODEL_METADATA_CHILD=lock-order", "MODEL_METADATA_DSN="+os.Getenv("SQL_DSN"), "MODEL_METADATA_SQLITE="+common.SQLitePath, "MODEL_METADATA_DELETE_ID="+strconv.Itoa(row.Id))
+				output, err := cmd.CombinedOutput()
+				require.NoError(t, err, string(output))
+			})
 		})
 	}
 }
@@ -369,6 +384,24 @@ func TestModelMetadataEnsureProcessWriter(t *testing.T) {
 	t.Setenv("SQL_DSN", os.Getenv("MODEL_METADATA_DSN"))
 	t.Setenv("LOG_SQL_DSN", "")
 	require.NoError(t, model.InitDB())
+	if kind == "lock-order" {
+		common.OptionMap = map[string]string{}
+		id, err := strconv.Atoi(os.Getenv("MODEL_METADATA_DELETE_ID"))
+		require.NoError(t, err)
+		start := make(chan struct{})
+		done := make(chan error, 2)
+		go func() {
+			<-start
+			_, err := model.EnsureModelMetadata(model.ModelMetadataOnlyRequest{ModelName: "gpt-lock-order"})
+			done <- err
+		}()
+		go func() { <-start; _, err := model.DeleteModelMetadata([]int{id}, false, true); done <- err }()
+		close(start)
+		for range 2 {
+			require.NoError(t, <-done)
+		}
+		return
+	}
 	var err error
 	if kind == "generic" {
 		row := model.Model{ModelName: "gpt-process-create", Status: 1, SyncOfficial: 1}
@@ -425,15 +458,15 @@ func TestModelMetadataEnsureEligibilityAndStrictContract(t *testing.T) {
 		{"missing", "default", 0, nil, 404},
 		{"metadata-text", "default", 0, nil, 409},
 		{"METADATA-TEXT", "default", 0, nil, 409},
-		{"gpt-private-only", "private", common.ChannelStatusEnabled, nil, 409},
-		{"gpt-disabled-only", "default", common.ChannelStatusManuallyDisabled, nil, 409},
+		{"gpt-private-only", "private", common.ChannelStatusEnabled, nil, 404},
+		{"gpt-disabled-only", "default", common.ChannelStatusManuallyDisabled, nil, 404},
 		{"gpt-public-prefix", "default", common.ChannelStatusEnabled, &model.Model{ModelName: "gpt-public-", NameRule: model.NameRulePrefix, Status: 0, SyncOfficial: 0}, 409},
 		{"gpt-public-suffix", "default", common.ChannelStatusEnabled, &model.Model{ModelName: "-suffix", NameRule: model.NameRuleSuffix, Status: 1, SyncOfficial: 0}, 409},
 		{"gpt-public-contained", "default", common.ChannelStatusEnabled, &model.Model{ModelName: "public-contained", NameRule: model.NameRuleContains, Status: 0, SyncOfficial: 0}, 409},
-		{"gpt-hidden-synthetic", "default", common.ChannelStatusEnabled, nil, 409},
-		{"gpt-hidden[1m]", "default", common.ChannelStatusEnabled, nil, 409},
-		{"gpt-modifier@thinking:on", "default", common.ChannelStatusEnabled, nil, 409},
-		{"*", "default", common.ChannelStatusEnabled, nil, 409},
+		{"gpt-hidden-synthetic", "default", common.ChannelStatusEnabled, nil, 404},
+		{"gpt-hidden[1m]", "default", common.ChannelStatusEnabled, nil, 404},
+		{"gpt-modifier@thinking:on", "default", common.ChannelStatusEnabled, nil, 404},
+		{"*", "default", common.ChannelStatusEnabled, nil, 404},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if tc.status != 0 {
@@ -447,14 +480,25 @@ func TestModelMetadataEnsureEligibilityAndStrictContract(t *testing.T) {
 			require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{"global.catalog_hidden_models": `["gpt-hidden-synthetic"]`}))
 			var before []model.Model
 			require.NoError(t, db.Order("id").Find(&before).Error)
+			revision := model.PricingCacheRevision()
 			response := metadataEnsureRequest(engine, metadataEnsureBody(t, tc.name, []string{}, map[string]any{}), "")
 			assert.Equal(t, tc.code, response.Code, response.Body.String())
-			if tc.rule != nil || tc.status != 0 {
-				assert.Contains(t, response.Body.String(), "MODEL_METADATA_NOT_ELIGIBLE")
+			code := "MODEL_METADATA_NOT_FOUND"
+			if tc.rule != nil {
+				code = "MODEL_METADATA_NOT_ELIGIBLE"
+			} else if tc.code == 409 {
+				code = "MODEL_METADATA_CONFLICT"
 			}
+			assert.Contains(t, response.Body.String(), code)
 			var after []model.Model
 			require.NoError(t, db.Order("id").Find(&after).Error)
 			assert.Equal(t, before, after)
+			assert.Equal(t, revision, model.PricingCacheRevision())
+			var count int64
+			require.NoError(t, db.Model(&model.Option{}).Where(clause.Eq{Column: clause.Column{Name: "key"}, Value: "metadata_sync_lock"}).Count(&count).Error)
+			assert.Zero(t, count)
+			require.NoError(t, db.Model(&model.SystemTask{}).Count(&count).Error)
+			assert.Zero(t, count)
 			if tc.rule != nil {
 				require.NoError(t, db.Unscoped().Delete(tc.rule).Error)
 			}
@@ -463,7 +507,9 @@ func TestModelMetadataEnsureEligibilityAndStrictContract(t *testing.T) {
 	// A stale enabled ability alone cannot make a disabled channel eligible.
 	channel := addMetadataPublicChannel(t, db, "gpt-stale-ability", "default", common.ChannelStatusEnabled)
 	require.NoError(t, db.Model(&model.Channel{}).Where("id = ?", channel.Id).Update("status", common.ChannelStatusManuallyDisabled).Error)
-	assert.Equal(t, 409, metadataEnsureRequest(engine, metadataEnsureBody(t, channel.Models, []string{}, map[string]any{}), "").Code)
+	response := metadataEnsureRequest(engine, metadataEnsureBody(t, channel.Models, []string{}, map[string]any{}), "")
+	assert.Equal(t, 404, response.Code)
+	assert.Contains(t, response.Body.String(), "MODEL_METADATA_NOT_FOUND")
 	for _, condition := range []string{"disabled ability", "no usable group"} {
 		name := "gpt-ability-" + strings.ReplaceAll(condition, " ", "-")
 		channel := addMetadataPublicChannel(t, db, name, "default", common.ChannelStatusEnabled)
@@ -473,7 +519,8 @@ func TestModelMetadataEnsureEligibilityAndStrictContract(t *testing.T) {
 		}
 		require.NoError(t, db.Model(&model.Ability{}).Where("channel_id = ?", channel.Id).Updates(change).Error)
 		response := metadataEnsureRequest(engine, metadataEnsureBody(t, name, []string{}, map[string]any{}), "")
-		assert.Equal(t, 409, response.Code, response.Body.String())
+		assert.Equal(t, 404, response.Code, response.Body.String())
+		assert.Contains(t, response.Body.String(), "MODEL_METADATA_NOT_FOUND")
 	}
 	for _, public := range []string{`{}`, `{"default":"Default"}`} {
 		require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(public))
@@ -481,7 +528,8 @@ func TestModelMetadataEnsureEligibilityAndStrictContract(t *testing.T) {
 		addMetadataPublicChannel(t, db, all, "all", common.ChannelStatusEnabled)
 		response := metadataEnsureRequest(engine, metadataEnsureBody(t, all, []string{}, map[string]any{}), "")
 		if public == `{}` {
-			assert.Equal(t, 409, response.Code)
+			assert.Equal(t, 404, response.Code)
+			assert.Contains(t, response.Body.String(), "MODEL_METADATA_NOT_FOUND")
 		} else {
 			assert.Equal(t, 200, response.Code, response.Body.String())
 		}

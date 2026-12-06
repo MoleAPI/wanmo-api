@@ -359,6 +359,9 @@ func vendorMatches(vendorName, filter string) bool {
 
 func vendorsByID() map[int]model.PricingVendor {
 	out := make(map[int]model.PricingVendor)
+	for _, v := range model.DefaultPricingVendors() {
+		out[v.ID] = v
+	}
 	for _, v := range model.GetVendors() {
 		out[v.ID] = v
 	}
@@ -498,7 +501,10 @@ func catalogRow(
 	ctx catalogCtx,
 ) dto.PricingCatalogModel {
 	md, modelType, chat, vendorName := d.md, d.modelType, d.chat, d.vendorName
-	icon := ctx.vendorByID[m.VendorID].Icon
+	icon := m.Icon
+	if icon == "" {
+		icon = ctx.vendorByID[m.VendorID].Icon
+	}
 	groupRatio, showOriginal, rel := ctx.groupRatio, ctx.showOriginal, ctx.rel
 	price := catalogPricing(m, groupRatio, showOriginal)
 	publicPrice, publicOffers := ctx.public.offers(m)

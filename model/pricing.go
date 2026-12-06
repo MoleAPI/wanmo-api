@@ -774,6 +774,13 @@ func GetPricingByModelName(modelName string) (Pricing, bool) {
 	if meta.Status != 1 {
 		return Pricing{}, false
 	}
+	metadata := map[string]*Model{modelName: &meta}
+	vendors := make(map[int]*Vendor)
+	for _, vendor := range GetVendors() {
+		vendors[vendor.ID] = &Vendor{Id: vendor.ID, Name: vendor.Name, Icon: vendor.Icon}
+	}
+	initDefaultVendorMapping(metadata, vendors, []AbilityWithChannel{{Ability: Ability{Model: modelName}}})
+	meta = *metadata[modelName]
 	pricing := Pricing{
 		ModelName:              modelName,
 		Description:            meta.Description,

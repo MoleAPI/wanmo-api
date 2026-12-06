@@ -35,6 +35,25 @@ func UpdateModelMetadataOnly(c *gin.Context) {
 		return
 	}
 	result, err := model.UpdateModelMetadataOnly(id, request)
+	writeModelMetadataResult(c, result, err)
+}
+
+func EnsureModelMetadata(c *gin.Context) {
+	raw, err := io.ReadAll(http.MaxBytesReader(c.Writer, c.Request.Body, 1<<20))
+	if err != nil {
+		writeModelMetadataResult(c, model.ModelMetadataOnlyResult{}, model.ErrModelMetadataInvalid)
+		return
+	}
+	request, err := model.ParseModelMetadataEnsure(raw)
+	if err != nil {
+		writeModelMetadataResult(c, model.ModelMetadataOnlyResult{}, err)
+		return
+	}
+	result, err := model.EnsureModelMetadata(request)
+	writeModelMetadataResult(c, result, err)
+}
+
+func writeModelMetadataResult(c *gin.Context, result model.ModelMetadataOnlyResult, err error) {
 	if err == nil {
 		c.JSON(http.StatusOK, gin.H{"success": true, "message": "", "data": result})
 		return

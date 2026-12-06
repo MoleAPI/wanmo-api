@@ -12,6 +12,20 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+// modelMetadataReadRow always returns raw tags on the admin read paths.
+// An empty string is an exact CAS expectation, not an omitted/unknown field.
+type modelMetadataReadRow struct {
+	*model.Model
+	Tags string `json:"tags"`
+}
+
+func metadataReadRow(row *model.Model) *modelMetadataReadRow {
+	if row == nil {
+		return nil
+	}
+	return &modelMetadataReadRow{Model: row, Tags: row.Tags}
+}
+
 // GetAllModelsMeta 获取模型列表（分页）
 func GetAllModelsMeta(c *gin.Context) {
 	listModelsMeta(c, "", "")
@@ -73,9 +87,13 @@ func listModelsMeta(c *gin.Context, keyword, vendor string) {
 
 	vendorCounts, _ := model.GetVendorModelCounts()
 	pageInfo.SetTotal(int(total))
-	pageInfo.SetItems(modelsMeta)
+	items := make([]*modelMetadataReadRow, 0, len(modelsMeta))
+	for _, row := range modelsMeta {
+		items = append(items, metadataReadRow(row))
+	}
+	pageInfo.SetItems(items)
 	common.ApiSuccess(c, gin.H{
-		"items":         modelsMeta,
+		"items":         items,
 		"total":         total,
 		"page":          pageInfo.GetPage(),
 		"page_size":     pageInfo.GetPageSize(),
@@ -100,7 +118,7 @@ func GetModelMeta(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	common.ApiSuccess(c, &m)
+	common.ApiSuccess(c, metadataReadRow(&m))
 }
 
 // CreateModelMeta 新建模型

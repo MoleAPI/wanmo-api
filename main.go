@@ -133,6 +133,7 @@ func main() {
 	service.RegisterSyncTopic(model.SyncTopicPlugins, controller.SyncTaskPluginsOnceContext)
 	service.RegisterSyncTopic(model.SyncTopicOAuthProviders, func(context.Context) error { return oauth.LoadCustomProviders() })
 	service.RegisterSyncTopic(model.SyncTopicModels, func(context.Context) error {
+		model.InvalidatePricingCache()
 		model.RefreshPricing()
 		return nil
 	})

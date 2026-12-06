@@ -166,9 +166,7 @@ type PricingCatalogDetail struct {
 	IsTiered    bool   `json:"is_tiered"`
 	CreatedTime int64  `json:"created_time,omitempty"`
 	BillingExpr string `json:"billing_expr,omitempty"`
-	// Full text, not the list's truncated blurb. Deliberately SHADOWS the embedded
-	// row's field: the outer one wins on marshal, so deleting this as a duplicate
-	// would silently serve every detail page the 200-character blurb.
+	// The outer field preserves the full description in the embedded detail response.
 	Description string `json:"description,omitempty"`
 }
 

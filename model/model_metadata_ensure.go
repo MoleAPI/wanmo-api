@@ -13,7 +13,12 @@ import (
 
 func ParseModelMetadataEnsure(raw []byte) (ModelMetadataOnlyRequest, error) {
 	fields, err := common.UnmarshalUniqueObject(raw)
-	if err != nil || len(fields) != 4 || string(fields["expected_absent"]) != "true" {
+	_, hasDescription := fields["description"]
+	wantFields := 4
+	if hasDescription {
+		wantFields = 6
+	}
+	if err != nil || len(fields) != wantFields || string(fields["expected_absent"]) != "true" {
 		return ModelMetadataOnlyRequest{}, ErrModelMetadataInvalid
 	}
 	for _, key := range []string{"model_name", "append_tags", "metadata_patch"} {
@@ -21,7 +26,20 @@ func ParseModelMetadataEnsure(raw []byte) (ModelMetadataOnlyRequest, error) {
 			return ModelMetadataOnlyRequest{}, ErrModelMetadataInvalid
 		}
 	}
-	return parseModelMetadataDisplay(fields)
+	request, err := parseModelMetadataDisplay(fields)
+	if err != nil {
+		return request, err
+	}
+	if hasDescription {
+		expected, err := common.UnmarshalUniqueObject(fields["expected"])
+		if err != nil || len(expected) != 1 || common.GetJsonType(expected["description"]) != "string" || common.Unmarshal(fields["expected"], &request.Expected) != nil {
+			return request, ErrModelMetadataInvalid
+		}
+		if *request.Expected.Description != "" {
+			return request, ErrModelMetadataConflict
+		}
+	}
+	return request, nil
 }
 
 // modelNameCollision also checks the database collation, which may fold accents.
@@ -72,6 +90,9 @@ func EnsureModelMetadata(request ModelMetadataOnlyRequest) (ModelMetadataOnlyRes
 			}
 			now := common.GetTimestamp()
 			row := Model{ModelName: request.ModelName, Tags: result.Tags, Metadata: result.Metadata, NameRule: NameRuleExact, Status: 1, SyncOfficial: 1, CreatedTime: now, UpdatedTime: now}
+			if result.Description != nil {
+				row.Description = *result.Description
+			}
 			if err := tx.Create(&row).Error; err != nil {
 				return err
 			}

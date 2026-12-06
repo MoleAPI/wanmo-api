@@ -48,6 +48,213 @@ func metadataOnlyBody(t *testing.T, row model.Model, tags []string, patch map[st
 	return string(raw)
 }
 
+func metadataDescriptionBody(t *testing.T, base, description, expected string) string {
+	t.Helper()
+	var body map[string]any
+	require.NoError(t, common.UnmarshalJsonStr(base, &body))
+	previous, ok := body["expected"].(map[string]any)
+	if !ok {
+		previous = map[string]any{}
+		body["expected"] = previous
+	}
+	previous["description"] = expected
+	body["description"] = description
+	raw, err := common.Marshal(body)
+	require.NoError(t, err)
+	return string(raw)
+}
+
+func TestModelMetadataDescription(t *testing.T) {
+	for _, dialect := range []struct{ name, env string }{{"sqlite", ""}, {"mysql", "TEST_MYSQL_DSN"}, {"postgres", "TEST_POSTGRES_DSN"}} {
+		t.Run(dialect.name, func(t *testing.T) {
+			if dialect.env != "" && os.Getenv(dialect.env) == "" {
+				t.Skip("test database is not configured")
+			}
+			db, engine, row := setupMetadataOnlyTest(t, dialect.name, os.Getenv(dialect.env))
+			engine.GET("/api/models/:id", GetModelMeta)
+			saved := setting.UserUsableGroups2JSONString()
+			t.Cleanup(func() { require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(saved)) })
+			require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(`{"default":"Default"}`))
+			id := strconv.Itoa(row.Id)
+			read := func() model.Model {
+				t.Helper()
+				var found model.Model
+				require.NoError(t, db.First(&found, row.Id).Error)
+				return found
+			}
+			receipt := func(response *httptest.ResponseRecorder, patched bool, description string) {
+				t.Helper()
+				require.Equal(t, 200, response.Code, response.Body.String())
+				var result map[string]any
+				require.NoError(t, common.Unmarshal(response.Body.Bytes(), &result))
+				require.Equal(t, true, result["success"])
+				data := result["data"].(map[string]any)
+				for _, key := range []string{"id", "model_name", "tags", "metadata", "changed", "updated_time"} {
+					assert.Contains(t, data, key)
+				}
+				if patched {
+					assert.Len(t, data, 7)
+					assert.Equal(t, description, data["description"])
+					assert.Contains(t, data, "description")
+				} else {
+					assert.Len(t, data, 6)
+					assert.NotContains(t, data, "description")
+				}
+			}
+			// Old requests preserve arbitrary legacy text and the exact six-field receipt.
+			legacy := "  legacy <manual> " + string(rune(9)) + "  "
+			require.NoError(t, db.Model(&row).Update("description", legacy).Error)
+			row = read()
+			revision := model.PricingCacheRevision()
+			response := metadataOnlyRequest(engine, id, metadataOnlyBody(t, row, []string{}, map[string]any{}), "")
+			receipt(response, false, "")
+			assert.Equal(t, row, read())
+			assert.Equal(t, revision, model.PricingCacheRevision())
+			// A description conflict must roll back accompanying tags and release dates.
+			base := metadataOnlyBody(t, row, []string{"Cache"}, map[string]any{"releaseDate": "2025-01-02", "releaseTs": int64(1735776000000)})
+			for _, expected := range []string{legacy, strings.TrimSpace(legacy)} {
+				response = metadataOnlyRequest(engine, id, metadataDescriptionBody(t, base, "Replacement", expected), "")
+				assert.Equal(t, 409, response.Code, response.Body.String())
+				assert.Contains(t, response.Body.String(), "MODEL_METADATA_CONFLICT")
+				assert.Equal(t, row, read())
+				assert.Equal(t, revision, model.PricingCacheRevision())
+			}
+			require.NoError(t, db.Model(&row).Update("description", "").Error)
+			row = read()
+			model.InvalidatePricingCache()
+			admin := httptest.NewRecorder()
+			engine.ServeHTTP(admin, httptest.NewRequest(http.MethodGet, "/api/models/"+id, nil))
+			var adminBody map[string]any
+			require.NoError(t, common.Unmarshal(admin.Body.Bytes(), &adminBody))
+			assert.Equal(t, "", adminBody["data"].(map[string]any)["description"])
+			assert.Contains(t, adminBody["data"], "description")
+			paths := []string{"/api/pricing/catalog", "/api/pricing/catalog?full=true", "/api/pricing/catalog/model?model=" + row.ModelName}
+			// Public empty descriptions may be omitted; lean always omits them.
+			before := make([]map[string]any, len(paths))
+			for i, path := range paths {
+				before[i] = metadataCatalogRow(t, engine, path, row.ModelName)
+				assert.NotContains(t, before[i], "description")
+			}
+			revision = model.PricingCacheRevision()
+			response = metadataOnlyRequest(engine, id, metadataDescriptionBody(t, metadataOnlyBody(t, row, []string{}, map[string]any{}), "", ""), "")
+			receipt(response, true, "")
+			assert.Equal(t, row, read())
+			assert.Equal(t, revision, model.PricingCacheRevision())
+			long := " " + strings.Repeat("Unicode display text ", 13) + strings.Repeat("界", 80) + " "
+			response = metadataOnlyRequest(engine, id, metadataDescriptionBody(t, metadataOnlyBody(t, row, []string{}, map[string]any{}), long, ""), "")
+			receipt(response, true, long)
+			stored := read()
+			assert.Equal(t, long, stored.Description)
+			unchanged := stored
+			unchanged.Description, unchanged.UpdatedTime = row.Description, row.UpdatedTime
+			assert.Equal(t, row, unchanged)
+			for i, path := range paths {
+				after := metadataCatalogRow(t, engine, path, row.ModelName)
+				if i == 0 {
+					assert.NotContains(t, after, "description")
+				} else {
+					assert.Equal(t, long, after["description"])
+				}
+				delete(after, "description")
+				assert.Equal(t, before[i], after)
+			}
+			admin = httptest.NewRecorder()
+			engine.ServeHTTP(admin, httptest.NewRequest(http.MethodGet, "/api/models/"+id, nil))
+			require.NoError(t, common.Unmarshal(admin.Body.Bytes(), &adminBody))
+			assert.Equal(t, long, adminBody["data"].(map[string]any)["description"])
+			revision = model.PricingCacheRevision()
+			var tasks int64
+			require.NoError(t, db.Model(&model.SystemTask{}).Count(&tasks).Error)
+			response = metadataOnlyRequest(engine, id, metadataDescriptionBody(t, metadataOnlyBody(t, stored, []string{}, map[string]any{}), long, long), "")
+			receipt(response, true, long)
+			assert.Equal(t, stored, read())
+			assert.Equal(t, revision, model.PricingCacheRevision())
+			var afterTasks int64
+			require.NoError(t, db.Model(&model.SystemTask{}).Count(&afterTasks).Error)
+			assert.Equal(t, tasks, afterTasks)
+			response = metadataOnlyRequest(engine, id, metadataDescriptionBody(t, metadataOnlyBody(t, stored, []string{}, map[string]any{}), long, strings.TrimSpace(long)), "")
+			assert.Equal(t, 409, response.Code)
+			assert.Equal(t, stored, read())
+			// Both ensure wire generations remain distinct, including an explicit empty patch.
+			for i, description := range []string{"", strings.Repeat("界", 600), "2 < 3 and 4 > 3"} {
+				name := "gpt-description-ensure-" + strconv.Itoa(i)
+				addMetadataPublicChannel(t, db, name, "default", common.ChannelStatusEnabled)
+				body := metadataEnsureBody(t, name, []string{}, map[string]any{})
+				response = metadataEnsureRequest(engine, metadataDescriptionBody(t, body, description, ""), "")
+				receipt(response, true, description)
+				var created model.Model
+				require.NoError(t, db.Where("model_name = ?", name).First(&created).Error)
+				assert.Equal(t, description, created.Description)
+			}
+			const oldName = "gpt-description-old-ensure"
+			addMetadataPublicChannel(t, db, oldName, "default", common.ChannelStatusEnabled)
+			receipt(metadataEnsureRequest(engine, metadataEnsureBody(t, oldName, []string{}, map[string]any{}), ""), false, "")
+			// Fresh raw expectations on an empty row can commit only one description.
+			require.NoError(t, db.Model(&row).Update("description", "").Error)
+			row = read()
+			start := make(chan struct{})
+			results := make(chan int, 2)
+			var wg sync.WaitGroup
+			for _, description := range []string{"First description", "Second description"} {
+				body := metadataDescriptionBody(t, metadataOnlyBody(t, row, []string{}, map[string]any{}), description, "")
+				wg.Go(func() { <-start; results <- metadataOnlyRequest(engine, id, body, "").Code })
+			}
+			close(start)
+			wg.Wait()
+			close(results)
+			var codes []int
+			for code := range results {
+				codes = append(codes, code)
+			}
+			assert.ElementsMatch(t, []int{200, 409}, codes)
+		})
+	}
+}
+
+func TestModelMetadataDescriptionStrictWire(t *testing.T) {
+	db, engine, row := setupMetadataOnlyTest(t, "sqlite", "")
+	id := strconv.Itoa(row.Id)
+	base := metadataOnlyBody(t, row, []string{}, map[string]any{})
+	valid := metadataDescriptionBody(t, base, "Plain text", row.Description)
+	for _, body := range []string{
+		strings.Replace(valid, `"description":"Plain text"`, `"description":null`, 1), strings.Replace(valid, `"description":"Plain text"`, `"description":false`, 1),
+		strings.Replace(valid, `"description":"Manual description",`, "", 1),
+		strings.TrimSuffix(valid, "}") + `,"description":"Duplicate"}`, strings.TrimSuffix(valid, "}") + `,"unknown":true}`,
+		strings.Replace(valid, `"description":"Plain text",`, "", 1),
+		strings.Replace(valid, "Plain text", string([]byte{0xff}), 1),
+	} {
+		response := metadataOnlyRequest(engine, id, body, "")
+		assert.Equal(t, 400, response.Code, response.Body.String())
+	}
+	for _, description := range []string{strings.Repeat("界", 601), "<b>Text</b>", "https://example.invalid", "www.example.invalid", "example.invalid", "Line\nBreak", "Tab\tText", string(rune(0)), "Text\u200b"} {
+		response := metadataOnlyRequest(engine, id, metadataDescriptionBody(t, base, description, row.Description), "")
+		assert.Equal(t, 400, response.Code, response.Body.String())
+		assert.Contains(t, response.Body.String(), "MODEL_METADATA_INVALID")
+	}
+	ensure := metadataEnsureBody(t, "gpt-description-invalid", []string{}, map[string]any{})
+	validEnsure := metadataDescriptionBody(t, ensure, "Plain text", "")
+	for _, body := range []string{
+		strings.Replace(validEnsure, `"expected":{"description":""}`, `"expected":{"description":null}`, 1),
+		strings.Replace(validEnsure, `"expected":{"description":""}`, `"expected":{"description":"","tags":""}`, 1),
+		strings.Replace(validEnsure, `"expected":{"description":""}`, `"expected":{"description":"","description":""}`, 1),
+		strings.Replace(validEnsure, `"expected":{"description":""},`, "", 1),
+		strings.Replace(validEnsure, `"description":"Plain text",`, "", 1),
+		strings.Replace(validEnsure, `"description":"Plain text"`, `"description":null`, 1),
+	} {
+		response := metadataEnsureRequest(engine, body, "")
+		assert.Equal(t, 400, response.Code, response.Body.String())
+	}
+	response := metadataEnsureRequest(engine, metadataDescriptionBody(t, ensure, "Plain text", "nonempty"), "")
+	assert.Equal(t, 409, response.Code)
+	assert.Contains(t, response.Body.String(), "MODEL_METADATA_CONFLICT")
+	var stored model.Model
+	require.NoError(t, db.First(&stored, row.Id).Error)
+	assert.Equal(t, row, stored)
+	var tasks int64
+	require.NoError(t, db.Model(&model.SystemTask{}).Count(&tasks).Error)
+	assert.Zero(t, tasks)
+}
+
 func setupMetadataOnlyTest(t *testing.T, dialect, dsn string) (*gorm.DB, *gin.Engine, model.Model) {
 	t.Helper()
 	preserveLanePricingConfig(t)

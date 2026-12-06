@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/QuantumNous/new-api/common"
@@ -20,32 +21,43 @@ var (
 	ErrModelMetadataNotEligible = errors.New("model metadata is not eligible")
 	errModelMetadataUnchanged   = errors.New("model metadata unchanged")
 	contextDisplayTag           = regexp.MustCompile(`^([0-9]+)(?:\.([0-9]))?([KM])$`)
+	descriptionURL              = regexp.MustCompile(`(?i)[a-z][a-z0-9+.-]*://|(?:mailto|data|javascript|file):|www\.|[\pL\pN-]+\.[a-z]{2,}\b`)
+	descriptionMarkup           = regexp.MustCompile(`(?is)<(?:/?[a-z][^>]*|![^>]*|\?[^>]*)>`)
 )
 
 type ModelMetadataOnlyRequest struct {
 	ModelName string `json:"model_name"`
 	Expected  struct {
-		Tags     string `json:"tags"`
-		Metadata string `json:"metadata"`
+		Tags        string  `json:"tags"`
+		Metadata    string  `json:"metadata"`
+		Description *string `json:"description,omitempty"`
 	} `json:"expected"`
+	Description   *string                      `json:"description,omitempty"`
 	AppendTags    []string                     `json:"append_tags"`
 	MetadataPatch map[string]common.RawMessage `json:"metadata_patch"`
 }
 
 type ModelMetadataOnlyResult struct {
-	ID          int    `json:"id"`
-	ModelName   string `json:"model_name"`
-	Tags        string `json:"tags"`
-	Metadata    string `json:"metadata"`
-	Changed     bool   `json:"changed"`
-	UpdatedTime int64  `json:"updated_time"`
+	ID          int     `json:"id"`
+	ModelName   string  `json:"model_name"`
+	Tags        string  `json:"tags"`
+	Metadata    string  `json:"metadata"`
+	Changed     bool    `json:"changed"`
+	UpdatedTime int64   `json:"updated_time"`
+	Description *string `json:"description,omitempty"`
 }
 
 // ParseModelMetadataOnly requires the complete narrow contract before any database access.
 func ParseModelMetadataOnly(raw []byte) (ModelMetadataOnlyRequest, error) {
 	var request ModelMetadataOnlyRequest
 	fields, err := common.UnmarshalUniqueObject(raw)
-	if err != nil || len(fields) != 4 {
+	_, hasDescription := fields["description"]
+	wantFields, wantExpected := 4, 2
+	if hasDescription {
+		wantFields++
+		wantExpected++
+	}
+	if err != nil || len(fields) != wantFields {
 		return request, ErrModelMetadataInvalid
 	}
 	for _, key := range []string{"model_name", "expected", "append_tags", "metadata_patch"} {
@@ -54,7 +66,7 @@ func ParseModelMetadataOnly(raw []byte) (ModelMetadataOnlyRequest, error) {
 		}
 	}
 	expected, err := common.UnmarshalUniqueObject(fields["expected"])
-	if err != nil || len(expected) != 2 || common.GetJsonType(expected["tags"]) != "string" || common.GetJsonType(expected["metadata"]) != "string" {
+	if err != nil || len(expected) != wantExpected || common.GetJsonType(expected["tags"]) != "string" || common.GetJsonType(expected["metadata"]) != "string" || hasDescription && common.GetJsonType(expected["description"]) != "string" {
 		return request, ErrModelMetadataInvalid
 	}
 	request, err = parseModelMetadataDisplay(fields)
@@ -69,6 +81,13 @@ func ParseModelMetadataOnly(raw []byte) (ModelMetadataOnlyRequest, error) {
 
 func parseModelMetadataDisplay(fields map[string]common.RawMessage) (ModelMetadataOnlyRequest, error) {
 	var request ModelMetadataOnlyRequest
+	if raw, exists := fields["description"]; exists {
+		var description string
+		if common.GetJsonType(raw) != "string" || common.Unmarshal(raw, &description) != nil || !validMetadataDescription(description) {
+			return request, ErrModelMetadataInvalid
+		}
+		request.Description = &description
+	}
 	patch, err := common.UnmarshalUniqueObject(fields["metadata_patch"])
 	if err != nil || len(patch) != 0 && len(patch) != 2 {
 		return request, ErrModelMetadataInvalid
@@ -100,6 +119,18 @@ func parseModelMetadataDisplay(fields map[string]common.RawMessage) (ModelMetada
 	}
 	request.MetadataPatch = patch
 	return request, nil
+}
+
+func validMetadataDescription(value string) bool {
+	if !utf8.ValidString(value) || utf8.RuneCountInString(value) > 600 || descriptionMarkup.MatchString(value) || descriptionURL.MatchString(value) {
+		return false
+	}
+	for _, char := range value {
+		if unicode.IsControl(char) || unicode.Is(unicode.Cf, char) {
+			return false
+		}
+	}
+	return true
 }
 
 func metadataReleaseTime(date string) (time.Time, bool) {
@@ -168,7 +199,11 @@ func UpdateModelMetadataOnly(id int, request ModelMetadataOnlyRequest) (ModelMet
 			return errModelMetadataUnchanged
 		}
 		result.UpdatedTime = common.GetTimestamp()
-		if err := tx.Model(&row).Updates(map[string]any{"tags": result.Tags, "metadata": result.Metadata, "updated_time": result.UpdatedTime}).Error; err != nil {
+		changes := map[string]any{"tags": result.Tags, "metadata": result.Metadata, "updated_time": result.UpdatedTime}
+		if result.Description != nil {
+			changes["description"] = *result.Description
+		}
+		if err := tx.Model(&row).Updates(changes).Error; err != nil {
 			return err
 		}
 		return bumpSyncTopic(tx, SyncTopicModels)
@@ -186,6 +221,12 @@ func UpdateModelMetadataOnly(id int, request ModelMetadataOnlyRequest) (ModelMet
 // applyModelMetadataDisplay preserves opaque values while changing only display fields.
 func applyModelMetadataDisplay(row Model, request ModelMetadataOnlyRequest) (ModelMetadataOnlyResult, error) {
 	var result ModelMetadataOnlyResult
+	if request.Description != nil {
+		if request.Expected.Description == nil || row.Description != *request.Expected.Description || row.Description != "" && row.Description != *request.Description {
+			return result, ErrModelMetadataConflict
+		}
+		result.Description = request.Description
+	}
 	metadata := map[string]common.RawMessage{}
 	if row.Metadata != "" {
 		var err error
@@ -252,7 +293,7 @@ func applyModelMetadataDisplay(row Model, request ModelMetadataOnlyRequest) (Mod
 		metadata[key] = proposed
 		metadataChanged = true
 	}
-	result = ModelMetadataOnlyResult{ID: row.Id, ModelName: row.ModelName, Tags: tags, Metadata: row.Metadata, UpdatedTime: row.UpdatedTime}
+	result = ModelMetadataOnlyResult{ID: row.Id, ModelName: row.ModelName, Tags: tags, Metadata: row.Metadata, UpdatedTime: row.UpdatedTime, Description: result.Description}
 	if metadataChanged {
 		encoded, err := common.Marshal(metadata)
 		if err != nil {
@@ -260,6 +301,6 @@ func applyModelMetadataDisplay(row Model, request ModelMetadataOnlyRequest) (Mod
 		}
 		result.Metadata = string(encoded)
 	}
-	result.Changed = tags != row.Tags || metadataChanged
+	result.Changed = tags != row.Tags || metadataChanged || result.Description != nil && *result.Description != row.Description
 	return result, nil
 }

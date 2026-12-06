@@ -238,6 +238,7 @@ func TestModelMetadataOnlyRejectsUnsafeInput(t *testing.T) {
 		{"null field", strings.Replace(valid, `["Cache"]`, `null`, 1), "", 400},
 		{"null element", strings.Replace(valid, `["Cache"]`, `[null]`, 1), "", 400},
 		{"extra value", valid + `{}`, "", 400},
+		{"invalid UTF-8", strings.Replace(valid, "metadata-text", "metadata-\xfftext", 1), "", 400},
 		{"array body", `[]`, "", 400},
 		{"null body", `null`, "", 400},
 		{"wrong expected type", strings.Replace(valid, `"tags":"Manual,Unknown,Text"`, `"tags":null`, 1), "", 400},
@@ -372,7 +373,7 @@ func TestModelMetadataOnlyDateTagsAndPreservation(t *testing.T) {
 		{name: "exact column limit", metadata: "{}", tags: strings.Repeat("x", 249), append: []string{"Cache"}, status: 200},
 		{name: "column overflow", metadata: "{}", tags: strings.Repeat("x", 250), append: []string{"Cache"}, status: 400},
 		{name: "all supported enums", metadata: "{}", append: []string{"Text", "Image", "Audio", "Video", "Reasoning", "Tools", "ParallelTools", "Files", "Vision", "Cache", "StructuredOutput", "WebSearch", "ComputerUse", "CodeExecution", "FileSearch", "Streaming", "AudioInput", "AudioOutput", "VideoInput", "VideoOutput"}, status: 200},
-		{name: "opaque malformed no-op", metadata: "legacy manual text", append: []string{}, status: 200},
+		{name: "opaque malformed no-op", metadata: "legacy manual text", append: []string{}, status: 400},
 		{name: "manual whitespace and unknown tag", metadata: "{}", tags: " Manual ,Text,Unknown,", append: []string{"Text", "Tools", "Tools"}, status: 200},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -398,9 +399,6 @@ func TestModelMetadataOnlyDateTagsAndPreservation(t *testing.T) {
 			if tc.name == "manual whitespace and unknown tag" {
 				assert.Equal(t, " Manual ,Text,Unknown,Tools", stored.Tags)
 			}
-			if tc.name == "opaque malformed no-op" {
-				assert.Equal(t, prior, stored)
-			}
 		})
 	}
 	for tag, field := range map[string]string{"Reasoning": "isReasoning", "Tools": "supportsTools", "ParallelTools": "supportsParallelTools", "Files": "supportsPdf", "Vision": "supportsVision", "Cache": "supportsCache", "StructuredOutput": "supportsResponseFormat", "WebSearch": "supportsWebSearch", "ComputerUse": "supportsComputerUse", "CodeExecution": "supportsCodeExecution", "FileSearch": "supportsFileSearch", "Streaming": "supportsNativeStreaming", "Audio": "supportsAudio", "AudioInput": "supportsAudio", "AudioOutput": "supportsAudioOutput", "Video": "supportsVideo", "VideoInput": "supportsVideo", "VideoOutput": "supportsVideoOutput"} {
@@ -419,4 +417,70 @@ func TestModelMetadataOnlyDateTagsAndPreservation(t *testing.T) {
 	require.NoError(t, db.Delete(&original).Error)
 	response := metadataOnlyRequest(engine, strconv.Itoa(original.Id), metadataOnlyBody(t, original, []string{}, map[string]any{}), "")
 	assert.Equal(t, 404, response.Code, response.Body.String())
+}
+
+// The IMS contract requires exact raw strings even before a model has any tags.
+func TestModelMetadataOnlyReadbackEmptyTags(t *testing.T) {
+	db, engine, row := setupMetadataOnlyTest(t, "sqlite", "")
+	require.NoError(t, db.Model(&model.Model{}).Where("id = ?", row.Id).Updates(map[string]any{"tags": "", "metadata": ""}).Error)
+	engine.GET("/api/models/list", GetAllModelsMeta)
+	engine.GET("/api/models/:id", GetModelMeta)
+	read := func(path string) map[string]any {
+		t.Helper()
+		response := httptest.NewRecorder()
+		engine.ServeHTTP(response, httptest.NewRequest(http.MethodGet, path, nil))
+		require.Equal(t, 200, response.Code, response.Body.String())
+		var envelope struct {
+			Success bool
+			Data    map[string]any
+		}
+		require.NoError(t, common.Unmarshal(response.Body.Bytes(), &envelope))
+		require.True(t, envelope.Success, response.Body.String())
+		if strings.HasSuffix(path, "/list") {
+			list, ok := envelope.Data["items"].([]any)
+			require.True(t, ok)
+			for _, item := range list {
+				record, ok := item.(map[string]any)
+				if ok && record["model_name"] == row.ModelName {
+					return record
+				}
+			}
+			t.Fatalf("missing model in admin list")
+		}
+		return envelope.Data
+	}
+	path := "/api/models/" + strconv.Itoa(row.Id)
+	for _, readPath := range []string{"/api/models/list", path} {
+		record := read(readPath)
+		assert.Equal(t, "", record["tags"])
+		assert.Equal(t, "", record["metadata"])
+		assert.Equal(t, float64(0), record["name_rule"])
+		assert.Equal(t, float64(1), record["sync_official"])
+	}
+	before := read(path)
+	body, err := common.Marshal(map[string]any{
+		"model_name":     before["model_name"],
+		"expected":       map[string]any{"tags": before["tags"], "metadata": before["metadata"]},
+		"append_tags":    []string{"Text", "Tools"},
+		"metadata_patch": map[string]any{"releaseDate": "2025-01-15", "releaseTs": int64(1736899200000)},
+	})
+	require.NoError(t, err)
+	response := metadataOnlyRequest(engine, strconv.Itoa(row.Id), string(body), "")
+	require.Equal(t, 200, response.Code, response.Body.String())
+	var result struct {
+		Success bool
+		Message string
+		Data    model.ModelMetadataOnlyResult
+	}
+	require.NoError(t, common.Unmarshal(response.Body.Bytes(), &result))
+	require.True(t, result.Success)
+	assert.Empty(t, result.Message)
+	assert.True(t, result.Data.Changed)
+	assert.Equal(t, "Text,Tools", result.Data.Tags)
+	for _, readPath := range []string{"/api/models/list", path} {
+		after := read(readPath)
+		assert.Equal(t, result.Data.Tags, after["tags"])
+		assert.Equal(t, result.Data.Metadata, after["metadata"])
+		assert.Equal(t, float64(result.Data.UpdatedTime), after["updated_time"])
+	}
 }

@@ -5,6 +5,7 @@ import (
 	stdjson "encoding/json"
 	"errors"
 	"io"
+	"unicode/utf8"
 
 	"github.com/MoeForge/moego/json"
 	kitutil "github.com/QuantumNous/new-api/relaykit/relayconvert/kitutil"
@@ -61,6 +62,9 @@ func UnmarshalJsonStr(data string, v any) error {
 
 // UnmarshalUniqueObject rejects duplicate decoded keys instead of silently choosing a value.
 func UnmarshalUniqueObject(data []byte) (map[string]RawMessage, error) {
+	if !utf8.Valid(data) {
+		return nil, errors.New("invalid UTF-8 JSON")
+	}
 	decoder := stdjson.NewDecoder(bytes.NewReader(data))
 	start, err := decoder.Token()
 	if err != nil || start != stdjson.Delim('{') {

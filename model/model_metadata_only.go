@@ -147,9 +147,6 @@ func UpdateModelMetadataOnly(id int, request ModelMetadataOnlyRequest) (ModelMet
 			return ErrModelMetadataConflict
 		}
 		result = ModelMetadataOnlyResult{ID: row.Id, ModelName: row.ModelName, Tags: row.Tags, Metadata: row.Metadata, UpdatedTime: row.UpdatedTime}
-		if len(request.AppendTags) == 0 && len(request.MetadataPatch) == 0 {
-			return errModelMetadataUnchanged
-		}
 		metadata := map[string]common.RawMessage{}
 		if row.Metadata != "" {
 			var err error

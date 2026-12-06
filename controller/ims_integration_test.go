@@ -436,7 +436,7 @@ func TestIMSGroupTiersContract(t *testing.T) {
 	capabilities := serveIMSRequest(t, engine, http.MethodGet, "/api/ims/v1/capabilities", nil)
 	assert.Equal(t, map[string]any{"success": true, "message": "", "data": map[string]any{
 		"api_version": "1",
-		"features":    []any{"atomic_option_batch", "channel_status_route", "group_tiers", "free_tier_invariant", "lane_cache_pricing_v1", "model_metadata_only_cas_v1"},
+		"features":    []any{"atomic_option_batch", "channel_status_route", "group_tiers", "free_tier_invariant", "lane_cache_pricing_v1", "model_metadata_only_cas_v1", "model_metadata_ensure_v1"},
 	}}, capabilities)
 
 	response := serveIMSRequest(t, engine, http.MethodGet, "/api/ims/v1/group-tiers", nil)

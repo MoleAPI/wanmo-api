@@ -57,6 +57,18 @@ func ParseModelMetadataOnly(raw []byte) (ModelMetadataOnlyRequest, error) {
 	if err != nil || len(expected) != 2 || common.GetJsonType(expected["tags"]) != "string" || common.GetJsonType(expected["metadata"]) != "string" {
 		return request, ErrModelMetadataInvalid
 	}
+	request, err = parseModelMetadataDisplay(fields)
+	if err != nil {
+		return request, err
+	}
+	if common.Unmarshal(fields["expected"], &request.Expected) != nil {
+		return request, ErrModelMetadataInvalid
+	}
+	return request, nil
+}
+
+func parseModelMetadataDisplay(fields map[string]common.RawMessage) (ModelMetadataOnlyRequest, error) {
+	var request ModelMetadataOnlyRequest
 	patch, err := common.UnmarshalUniqueObject(fields["metadata_patch"])
 	if err != nil || len(patch) != 0 && len(patch) != 2 {
 		return request, ErrModelMetadataInvalid
@@ -73,7 +85,7 @@ func ParseModelMetadataOnly(raw []byte) (ModelMetadataOnlyRequest, error) {
 			return request, ErrModelMetadataInvalid
 		}
 	}
-	if common.Unmarshal(raw, &request) != nil || request.ModelName == "" || utf8.RuneCountInString(request.ModelName) > 128 || request.AppendTags == nil {
+	if common.Unmarshal(fields["model_name"], &request.ModelName) != nil || common.Unmarshal(fields["append_tags"], &request.AppendTags) != nil || request.ModelName == "" || utf8.RuneCountInString(request.ModelName) > 128 || request.AppendTags == nil {
 		return request, ErrModelMetadataInvalid
 	}
 	// A null array member would otherwise silently decode into an empty string.
@@ -86,6 +98,7 @@ func ParseModelMetadataOnly(raw []byte) (ModelMetadataOnlyRequest, error) {
 			return request, ErrModelMetadataInvalid
 		}
 	}
+	request.MetadataPatch = patch
 	return request, nil
 }
 
@@ -146,82 +159,11 @@ func UpdateModelMetadataOnly(id int, request ModelMetadataOnlyRequest) (ModelMet
 		if row.ModelName != request.ModelName || row.Tags != request.Expected.Tags || row.Metadata != request.Expected.Metadata {
 			return ErrModelMetadataConflict
 		}
-		result = ModelMetadataOnlyResult{ID: row.Id, ModelName: row.ModelName, Tags: row.Tags, Metadata: row.Metadata, UpdatedTime: row.UpdatedTime}
-		metadata := map[string]common.RawMessage{}
-		if row.Metadata != "" {
-			var err error
-			metadata, err = common.UnmarshalUniqueObject([]byte(row.Metadata))
-			if err != nil {
-				return ErrModelMetadataInvalid
-			}
+		var err error
+		result, err = applyModelMetadataDisplay(row, request)
+		if err != nil {
+			return err
 		}
-		falseFields := map[string][]string{
-			"Text": {"supportsText"}, "Image": {"supportsImageGeneration"}, "Reasoning": {"isReasoning"},
-			"Tools": {"supportsTools"}, "ParallelTools": {"supportsTools", "supportsParallelTools"},
-			"Files": {"supportsFiles", "supportsPdf"}, "Vision": {"supportsVision"}, "Cache": {"supportsCache"},
-			"StructuredOutput": {"supportsResponseFormat", "supportsNativeStructuredOutput"},
-			"WebSearch":        {"supportsWebSearch"}, "ComputerUse": {"supportsComputerUse"},
-			"CodeExecution": {"supportsCodeExecution"}, "FileSearch": {"supportsFileSearch"},
-			"Streaming": {"supportsStreaming", "supportsNativeStreaming"},
-			"Audio":     {"supportsAudio"}, "AudioInput": {"supportsAudio", "supportsAudioInput"}, "AudioOutput": {"supportsAudioOutput"},
-			"Video": {"supportsVideo"}, "VideoInput": {"supportsVideo", "supportsVideoInput"}, "VideoOutput": {"supportsVideoOutput"},
-		}
-		tags := row.Tags
-		seen := map[string]bool{}
-		for tag := range strings.SplitSeq(tags, ",") {
-			seen[strings.TrimSpace(tag)] = true
-		}
-		for _, tag := range request.AppendTags {
-			for _, field := range falseFields[tag] {
-				if strings.TrimSpace(string(metadata[field])) == "false" {
-					return ErrModelMetadataConflict
-				}
-			}
-			if !seen[tag] {
-				if tags != "" && !strings.HasSuffix(tags, ",") {
-					tags += ","
-				}
-				tags += tag
-				seen[tag] = true
-			}
-		}
-		if utf8.RuneCountInString(tags) > 255 {
-			return ErrModelMetadataInvalid
-		}
-		metadataChanged := false
-		for key, proposed := range request.MetadataPatch {
-			existing, found := metadata[key]
-			if found && string(existing) != "null" && string(existing) != `""` {
-				if key == "releaseDate" {
-					var oldDate, newDate string
-					if common.Unmarshal(existing, &oldDate) != nil || common.Unmarshal(proposed, &newDate) != nil {
-						return ErrModelMetadataConflict
-					}
-					oldTime, oldValid := metadataReleaseTime(oldDate)
-					newTime, _ := metadataReleaseTime(newDate)
-					if !oldValid || !oldTime.Equal(newTime) {
-						return ErrModelMetadataConflict
-					}
-				} else {
-					var oldTS, newTS int64
-					if common.Unmarshal(existing, &oldTS) != nil || common.Unmarshal(proposed, &newTS) != nil || oldTS != newTS {
-						return ErrModelMetadataConflict
-					}
-				}
-				continue
-			}
-			metadata[key] = proposed
-			metadataChanged = true
-		}
-		result = ModelMetadataOnlyResult{ID: row.Id, ModelName: row.ModelName, Tags: tags, Metadata: row.Metadata, UpdatedTime: row.UpdatedTime}
-		if metadataChanged {
-			encoded, err := common.Marshal(metadata)
-			if err != nil {
-				return err
-			}
-			result.Metadata = string(encoded)
-		}
-		result.Changed = tags != row.Tags || metadataChanged
 		if !result.Changed {
 			return errModelMetadataUnchanged
 		}
@@ -239,4 +181,85 @@ func UpdateModelMetadataOnly(id int, request ModelMetadataOnlyRequest) (ModelMet
 		RefreshPricing()
 	}
 	return result, err
+}
+
+// applyModelMetadataDisplay preserves opaque values while changing only display fields.
+func applyModelMetadataDisplay(row Model, request ModelMetadataOnlyRequest) (ModelMetadataOnlyResult, error) {
+	var result ModelMetadataOnlyResult
+	metadata := map[string]common.RawMessage{}
+	if row.Metadata != "" {
+		var err error
+		metadata, err = common.UnmarshalUniqueObject([]byte(row.Metadata))
+		if err != nil {
+			return result, ErrModelMetadataInvalid
+		}
+	}
+	falseFields := map[string][]string{
+		"Text": {"supportsText"}, "Image": {"supportsImageGeneration"}, "Reasoning": {"isReasoning"},
+		"Tools": {"supportsTools"}, "ParallelTools": {"supportsTools", "supportsParallelTools"},
+		"Files": {"supportsFiles", "supportsPdf"}, "Vision": {"supportsVision"}, "Cache": {"supportsCache"},
+		"StructuredOutput": {"supportsResponseFormat", "supportsNativeStructuredOutput"},
+		"WebSearch":        {"supportsWebSearch"}, "ComputerUse": {"supportsComputerUse"},
+		"CodeExecution": {"supportsCodeExecution"}, "FileSearch": {"supportsFileSearch"},
+		"Streaming": {"supportsStreaming", "supportsNativeStreaming"},
+		"Audio":     {"supportsAudio"}, "AudioInput": {"supportsAudio", "supportsAudioInput"}, "AudioOutput": {"supportsAudioOutput"},
+		"Video": {"supportsVideo"}, "VideoInput": {"supportsVideo", "supportsVideoInput"}, "VideoOutput": {"supportsVideoOutput"},
+	}
+	tags := row.Tags
+	seen := map[string]bool{}
+	for tag := range strings.SplitSeq(tags, ",") {
+		seen[strings.TrimSpace(tag)] = true
+	}
+	for _, tag := range request.AppendTags {
+		for _, field := range falseFields[tag] {
+			if strings.TrimSpace(string(metadata[field])) == "false" {
+				return result, ErrModelMetadataConflict
+			}
+		}
+		if !seen[tag] {
+			if tags != "" && !strings.HasSuffix(tags, ",") {
+				tags += ","
+			}
+			tags += tag
+			seen[tag] = true
+		}
+	}
+	if utf8.RuneCountInString(tags) > 255 {
+		return result, ErrModelMetadataInvalid
+	}
+	metadataChanged := false
+	for key, proposed := range request.MetadataPatch {
+		existing, found := metadata[key]
+		if found && string(existing) != "null" && string(existing) != `""` {
+			if key == "releaseDate" {
+				var oldDate, newDate string
+				if common.Unmarshal(existing, &oldDate) != nil || common.Unmarshal(proposed, &newDate) != nil {
+					return result, ErrModelMetadataConflict
+				}
+				oldTime, oldValid := metadataReleaseTime(oldDate)
+				newTime, _ := metadataReleaseTime(newDate)
+				if !oldValid || !oldTime.Equal(newTime) {
+					return result, ErrModelMetadataConflict
+				}
+			} else {
+				var oldTS, newTS int64
+				if common.Unmarshal(existing, &oldTS) != nil || common.Unmarshal(proposed, &newTS) != nil || oldTS != newTS {
+					return result, ErrModelMetadataConflict
+				}
+			}
+			continue
+		}
+		metadata[key] = proposed
+		metadataChanged = true
+	}
+	result = ModelMetadataOnlyResult{ID: row.Id, ModelName: row.ModelName, Tags: tags, Metadata: row.Metadata, UpdatedTime: row.UpdatedTime}
+	if metadataChanged {
+		encoded, err := common.Marshal(metadata)
+		if err != nil {
+			return result, err
+		}
+		result.Metadata = string(encoded)
+	}
+	result.Changed = tags != row.Tags || metadataChanged
+	return result, nil
 }

@@ -296,6 +296,7 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 	"POST /api/models/":                     accessTokenScopeRule("model:write"),
 	"PUT /api/models/":                      accessTokenScopeRule("model:write"),
 	"PUT /api/models/:id/metadata":          accessTokenSessionRule,
+	"POST /api/models/metadata/ensure":      accessTokenSessionRule,
 	"DELETE /api/models/:id":                accessTokenScopeRule("model:write"),
 
 	// router/api-router.go: /api/ims/v1, read by IMS with the sync credential

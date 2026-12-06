@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"errors"
 	"net/http"
 	"sort"
 	"strconv"
@@ -146,6 +147,10 @@ func CreateModelMeta(c *gin.Context) {
 	}
 
 	if err := m.Insert(); err != nil {
+		if errors.Is(err, model.ErrModelMetadataConflict) {
+			common.ApiErrorMsg(c, "Model name already exists")
+			return
+		}
 		common.ApiError(c, err)
 		return
 	}

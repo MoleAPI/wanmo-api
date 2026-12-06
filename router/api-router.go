@@ -771,6 +771,7 @@ func SetApiRouter(router *gin.Engine, engine *fuego.Engine) {
 		models.GinGet("/:id", controller.GetModelMeta, option.Path("id", "Model ID"), dto.GinResp[dto.ApiResponse]())
 		models.GinPost("/", controller.CreateModelMeta, dto.GinResp[dto.ApiResponse]())
 		models.GinPut("/", controller.UpdateModelMeta, dto.GinResp[dto.ApiResponse]())
+		models.GinPut("/:id/metadata", controller.UpdateModelMetadataOnly, option.Path("id", "Model ID"), dto.GinResp[dto.ApiResponse]())
 		models.GinDelete("/orphaned", controller.DeleteOrphanedModels, dto.GinResp[dto.ApiResponse]())
 		models.GinDelete("/:id", controller.DeleteModelMeta, option.Path("id", "Model ID"), dto.GinResp[dto.ApiResponse]())
 

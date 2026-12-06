@@ -166,11 +166,12 @@ const IMSAPIVersion = "1"
 // Features this gateway offers IMS. IMS refuses a write whose feature is
 // missing, so only what is implemented is listed.
 const (
-	IMSFeatureAtomicOptionBatch  = "atomic_option_batch"
-	IMSFeatureChannelStatusRoute = "channel_status_route"
-	IMSFeatureGroupTiers         = "group_tiers"
-	IMSFeatureFreeTierInvariant  = "free_tier_invariant"
-	IMSFeatureLaneCachePricingV1 = "lane_cache_pricing_v1"
+	IMSFeatureAtomicOptionBatch      = "atomic_option_batch"
+	IMSFeatureChannelStatusRoute     = "channel_status_route"
+	IMSFeatureGroupTiers             = "group_tiers"
+	IMSFeatureFreeTierInvariant      = "free_tier_invariant"
+	IMSFeatureLaneCachePricingV1     = "lane_cache_pricing_v1"
+	IMSFeatureModelMetadataOnlyCASV1 = "model_metadata_only_cas_v1"
 )
 
 type IMSCapabilities struct {
@@ -198,7 +199,7 @@ type IMSGroupTiers struct {
 func GetIMSCapabilities(c fuego.ContextNoBody) (*dto.Response[IMSCapabilities], error) {
 	return dto.Ok(IMSCapabilities{
 		APIVersion: IMSAPIVersion,
-		Features:   []string{IMSFeatureAtomicOptionBatch, IMSFeatureChannelStatusRoute, IMSFeatureGroupTiers, IMSFeatureFreeTierInvariant, IMSFeatureLaneCachePricingV1},
+		Features:   []string{IMSFeatureAtomicOptionBatch, IMSFeatureChannelStatusRoute, IMSFeatureGroupTiers, IMSFeatureFreeTierInvariant, IMSFeatureLaneCachePricingV1, IMSFeatureModelMetadataOnlyCASV1},
 	})
 }
 

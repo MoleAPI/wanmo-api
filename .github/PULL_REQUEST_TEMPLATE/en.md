@@ -40,3 +40,4 @@ Chinese template: `.github/PULL_REQUEST_TEMPLATE.md`
 - [ ] **Focused change:** This PR is a single focused change and does not include unrelated code.
 - [ ] **Local verification:** I verified the changed path and recorded the commands and observed results. Stating only that `go build` or tests passed is not valid proof.
 - [ ] **Security:** This change does not include secrets and follows the project's coding guidelines.
+- [ ] **Public Repo OpSec:** PR title, body, comments, commits, diff, and screenshots contain no internal hostnames, IPs/SSH ports, local paths, secret/key paths, real staging domains, or test accounts; no temporary review screenshots committed, and any public screenshot is viewport-only, logged-out/synthetic, and EXIF-stripped.

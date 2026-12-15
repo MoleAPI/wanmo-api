@@ -2,7 +2,6 @@ package controller
 
 import (
 	"fmt"
-	"log"
 	"net/http"
 	"strings"
 	"time"
@@ -40,7 +39,7 @@ func applyStripeManagedPayments(params *stripe.CheckoutSessionParams) {
 
 func SubscriptionRequestStripePay(c fuego.ContextWithBody[dto.SubscriptionStripePayRequest]) (*dto.Response[dto.StripePayLinkData], error) {
 	ginCtx := dto.GinCtx(c)
-	if !operation_setting.IsPaymentComplianceConfirmed() {
+	if !operation_setting.IsPaymentComplianceConfirmed() || !setting.StripeEnabled {
 		return dto.Fail[dto.StripePayLinkData]("Payment, redemption, subscription, and invitation reward features are disabled. The administrator must confirm compliance terms before enabling them.")
 	}
 	req, err := c.Body()
@@ -93,16 +92,24 @@ func SubscriptionRequestStripePay(c fuego.ContextWithBody[dto.SubscriptionStripe
 	reference := fmt.Sprintf("sub-stripe-ref-%d-%d-%s", user.Id, time.Now().UnixMilli(), randstr.String(4))
 	referenceId := "sub_ref_" + common.Sha1([]byte(reference))
 
-	payLink, err := genStripeSubscriptionLink(ginCtx, referenceId, user.StripeCustomer, user.Email, plan.StripePriceId)
-	if err != nil {
-		log.Println("failed to get Stripe Checkout payment link", err)
+	checkout, err := genStripeSubscriptionLink(ginCtx, referenceId, user.StripeCustomer, user.Email, plan.StripePriceId)
+	if err != nil || checkout == nil || checkout.ID == "" || checkout.URL == "" || checkout.AmountSubtotal <= 0 {
 		return dto.Fail[dto.StripePayLinkData]("Failed to start payment")
+	}
+	scale := stripeCurrencyScale(checkout.Currency)
+	if scale == 0 || !strings.EqualFold(string(checkout.Currency), plan.Currency) ||
+		!stripeAmountMatches(plan.PriceAmount, checkout.AmountSubtotal, scale) {
+		return dto.Fail[dto.StripePayLinkData]("Stripe checkout price is unavailable")
 	}
 
 	order := &model.SubscriptionOrder{
-		UserId:          userId,
-		PlanId:          plan.Id,
-		Money:           plan.PriceAmount,
+		UserId:       userId,
+		PlanId:       plan.Id,
+		Money:        plan.PriceAmount,
+		ChargedMoney: float64(checkout.AmountSubtotal) / float64(scale),
+		PaymentCheckout: model.PaymentCheckout{
+			CheckoutID: checkout.ID, CheckoutCurrency: string(checkout.Currency), CheckoutMode: string(stripe.CheckoutSessionModeSubscription),
+		},
 		TradeNo:         referenceId,
 		PaymentMethod:   PaymentMethodStripe,
 		PaymentProvider: model.PaymentProviderStripe,
@@ -113,12 +120,10 @@ func SubscriptionRequestStripePay(c fuego.ContextWithBody[dto.SubscriptionStripe
 		return dto.Fail[dto.StripePayLinkData]("Failed to create order")
 	}
 
-	return dto.Ok(dto.StripePayLinkData{PayLink: payLink})
+	return dto.Ok(dto.StripePayLinkData{PayLink: checkout.URL})
 }
 
-func genStripeSubscriptionLink(c *gin.Context, referenceId string, customerId string, email string, priceId string) (string, error) {
-	stripe.Key = setting.StripeApiSecret
-
+func genStripeSubscriptionLink(c *gin.Context, referenceId string, customerId string, email string, priceId string) (*stripe.CheckoutSession, error) {
 	params := &stripe.CheckoutSessionParams{
 		ClientReferenceID: stripe.String(referenceId),
 		SuccessURL:        stripe.String(paymentReturnPath(c, "/wallet")),
@@ -129,7 +134,8 @@ func genStripeSubscriptionLink(c *gin.Context, referenceId string, customerId st
 				Quantity: stripe.Int64(1),
 			},
 		},
-		Mode: stripe.String(string(stripe.CheckoutSessionModeSubscription)),
+		Mode:            stripe.String(string(stripe.CheckoutSessionModeSubscription)),
+		AdaptivePricing: &stripe.CheckoutSessionAdaptivePricingParams{Enabled: stripe.Bool(false)},
 	}
 
 	if "" == customerId {
@@ -144,9 +150,6 @@ func genStripeSubscriptionLink(c *gin.Context, referenceId string, customerId st
 
 	applyStripeManagedPayments(params)
 
-	result, err := session.New(params)
-	if err != nil {
-		return "", err
-	}
-	return result.URL, nil
+	params.Context = c.Request.Context()
+	return (session.Client{B: stripe.GetBackend(stripe.APIBackend), Key: setting.StripeApiSecret}).New(params)
 }

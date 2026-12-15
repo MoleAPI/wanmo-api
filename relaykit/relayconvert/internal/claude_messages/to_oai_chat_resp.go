@@ -128,6 +128,13 @@ type ClaudeToChatStreamState struct {
 	toolIndexByContentBlock map[int]int
 	blockTypeByContentBlock map[int]string
 	nextToolIndex           int
+	thinkingByContentBlock  map[int]*chatThinkingBlock
+}
+
+type chatThinkingBlock struct {
+	block     dto.ClaudeMediaMessage
+	text      strings.Builder
+	signature strings.Builder
 }
 
 func NewClaudeToChatStreamState() *ClaudeToChatStreamState {
@@ -166,6 +173,17 @@ func (s *ClaudeToChatStreamState) ConvertChunk(claudeResponse *dto.ClaudeRespons
 		}
 		contentBlockIndex := *claudeResponse.Index
 		s.blockTypeByContentBlock[contentBlockIndex] = blockType
+		if blockType == "thinking" || blockType == "redacted_thinking" {
+			if s.thinkingByContentBlock == nil {
+				s.thinkingByContentBlock = make(map[int]*chatThinkingBlock)
+			}
+			block := &chatThinkingBlock{block: *claudeResponse.ContentBlock}
+			if block.block.Thinking != nil {
+				block.text.WriteString(*block.block.Thinking)
+			}
+			block.signature.WriteString(block.block.Signature)
+			s.thinkingByContentBlock[contentBlockIndex] = block
+		}
 		if blockType != "tool_use" {
 			if isClaudeHostedToolStreamBlock(blockType) {
 				return nil, nil
@@ -180,7 +198,22 @@ func (s *ClaudeToChatStreamState) ConvertChunk(claudeResponse *dto.ClaudeRespons
 		}
 		converted.Index = kitutil.GetPointer(toolIndex)
 	case "content_block_delta":
-		if claudeResponse.Delta == nil || claudeResponse.Delta.Type != "input_json_delta" {
+		if claudeResponse.Delta == nil {
+			break
+		}
+		if claudeResponse.Index != nil {
+			if block := s.thinkingByContentBlock[*claudeResponse.Index]; block != nil {
+				switch claudeResponse.Delta.Type {
+				case "thinking_delta":
+					if text := claudeResponse.Delta.Thinking; text != nil {
+						block.text.WriteString(*text)
+					}
+				case "signature_delta":
+					block.signature.WriteString(claudeResponse.Delta.Signature)
+				}
+			}
+		}
+		if claudeResponse.Delta.Type != "input_json_delta" {
 			break
 		}
 		if claudeResponse.Index == nil {
@@ -199,8 +232,27 @@ func (s *ClaudeToChatStreamState) ConvertChunk(claudeResponse *dto.ClaudeRespons
 		}
 		converted.Index = kitutil.GetPointer(toolIndex)
 	case "content_block_stop":
-		if claudeResponse.Index != nil {
-			delete(s.blockTypeByContentBlock, *claudeResponse.Index)
+		if claudeResponse.Index == nil {
+			break
+		}
+		index := *claudeResponse.Index
+		delete(s.blockTypeByContentBlock, index)
+		if block := s.thinkingByContentBlock[index]; block != nil {
+			delete(s.thinkingByContentBlock, index)
+			if block.block.Type == "thinking" {
+				block.block.Thinking = kitutil.GetPointer(block.text.String())
+				block.block.Signature = block.signature.String()
+			}
+			details, err := kitutil.Marshal([]dto.ClaudeMediaMessage{block.block})
+			if err != nil {
+				return nil, err
+			}
+			return &dto.ChatCompletionsStreamResponse{
+				Object: "chat.completion.chunk",
+				Choices: []dto.ChatCompletionsStreamResponseChoice{{Delta: dto.ChatCompletionsStreamResponseChoiceDelta{
+					ReasoningDetails: details,
+				}}},
+			}, nil
 		}
 	}
 
@@ -232,7 +284,8 @@ func ResponseClaude2OpenAI(claudeResponse *dto.ClaudeResponse) *dto.OpenAITextRe
 		}
 	}
 	tools := make([]dto.ToolCallResponse, 0)
-	thinkingContent := ""
+	var thinkingBlocks []dto.ClaudeMediaMessage
+	var thinkingContent strings.Builder
 	annotations := make([]any, 0)
 
 	fullTextResponse.Id = claudeResponse.Id
@@ -248,9 +301,10 @@ func ResponseClaude2OpenAI(claudeResponse *dto.ClaudeResponse) *dto.OpenAITextRe
 					Arguments: string(args),
 				},
 			})
-		case "thinking":
-			if message.Thinking != nil {
-				thinkingContent = *message.Thinking
+		case "thinking", "redacted_thinking":
+			thinkingBlocks = append(thinkingBlocks, message)
+			if message.Type == "thinking" && message.Thinking != nil {
+				thinkingContent.WriteString(*message.Thinking)
 			}
 		case "text":
 			text := message.GetText()
@@ -280,8 +334,11 @@ func ResponseClaude2OpenAI(claudeResponse *dto.ClaudeResponse) *dto.OpenAITextRe
 	if len(tools) > 0 {
 		choice.Message.SetToolCalls(tools)
 	}
-	if thinkingContent != "" {
-		choice.Message.ReasoningContent = &thinkingContent
+	if text := thinkingContent.String(); text != "" {
+		choice.Message.ReasoningContent = &text
+	}
+	if len(thinkingBlocks) > 0 {
+		choice.Message.ReasoningDetails, _ = kitutil.Marshal(thinkingBlocks)
 	}
 	fullTextResponse.Model = claudeResponse.Model
 	choices = append(choices, choice)
@@ -561,7 +618,7 @@ func FormatClaudeResponseInfo(claudeResponse *dto.ClaudeResponse, oaiResponse *d
 			claudeInfo.ResponseText.WriteString(block.Name)
 			claudeInfo.ToolUseCount++
 		}
-	} else {
+	} else if claudeResponse.Type != "content_block_stop" || oaiResponse == nil {
 		return false
 	}
 	if oaiResponse != nil {

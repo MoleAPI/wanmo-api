@@ -17,6 +17,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
+	"github.com/tidwall/gjson"
 )
 
 // streamKeepAliveWriter 在业务写入前保活，写入开始时等待心跳退出。
@@ -251,7 +252,7 @@ func ClaudeChunkData(c *gin.Context, resp dto.ClaudeResponse, data string) {
 		return
 	}
 
-	RenderMarkedEvent(c, resp.Type, []byte(data))
+	RenderMarkedEvent(c, resp.Type, publicStreamError(c, resp.Type, []byte(data)))
 	_ = FlushWriter(c)
 }
 
@@ -260,13 +261,17 @@ func ResponseChunkData(c *gin.Context, resp dto.ResponsesStreamResponse, data st
 		return fmt.Errorf("request context done: %w", c.Request.Context().Err())
 	}
 
-	if err := RenderMarkedEvent(c, resp.Type, []byte(data)); err != nil {
+	if err := RenderMarkedEvent(c, resp.Type, publicStreamError(c, resp.Type, []byte(data))); err != nil {
 		return err
 	}
 	return FlushWriter(c)
 }
 
 func StringData(c *gin.Context, str string) error {
+	return writeStreamData(c, publicStreamError(c, "", []byte(str)))
+}
+
+func writeStreamData(c *gin.Context, data []byte) error {
 	if c == nil || c.Writer == nil {
 		return errors.New("context or writer is nil")
 	}
@@ -275,8 +280,38 @@ func StringData(c *gin.Context, str string) error {
 		return fmt.Errorf("request context done: %w", c.Request.Context().Err())
 	}
 
-	RenderMarkedEvent(c, "", []byte(str))
+	RenderMarkedEvent(c, "", data)
 	return FlushWriter(c)
+}
+
+func publicStreamError(c *gin.Context, eventType string, data []byte) []byte {
+	if eventType == "" {
+		eventType = gjson.GetBytes(data, "type").String()
+	}
+	errorData := gjson.GetBytes(data, "error")
+	switch eventType {
+	case "response.failed", "response.error", "error", "upstream_error":
+	default:
+		if !errorData.Exists() || errorData.Type == gjson.Null || errorData.Raw == "{}" || errorData.Raw == `""` {
+			return data
+		}
+	}
+	if c != nil {
+		logger.LogWarn(c, "upstream stream error: %s", string(data))
+	}
+	_, public := service.PublicUpstreamError(http.StatusServiceUnavailable, string(data))
+	switch eventType {
+	case "response.failed":
+		data, _ = common.Marshal(gin.H{
+			"type":     eventType,
+			"response": gin.H{"status": "failed", "error": public},
+		})
+	case "response.error":
+		data, _ = common.Marshal(gin.H{"type": eventType, "code": public.Code, "message": public.Message})
+	default:
+		data, _ = common.Marshal(gin.H{"type": "error", "error": public})
+	}
+	return data
 }
 
 // RenderMarkedEvent writes one SSE event with its generated media marked, after
@@ -335,7 +370,7 @@ func ObjectData(c *gin.Context, object any) error {
 	if err != nil {
 		return fmt.Errorf("error marshalling object: %w", err)
 	}
-	return StringData(c, string(jsonData))
+	return writeStreamData(c, jsonData)
 }
 
 const doneSentKey = "uno_stream_done_sent"

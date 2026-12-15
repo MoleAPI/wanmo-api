@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -14,6 +15,7 @@ import (
 	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/notify"
+	"github.com/QuantumNous/new-api/pkg/channelprobe"
 	kitdto "github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 )
@@ -63,6 +65,9 @@ func InitChannelCache() {
 		if channel.Status != common.ChannelStatusEnabled {
 			continue // skip disabled channels
 		}
+		// A model paused or disabled on this channel is not routed to it, as
+		// its ability row says (see syncChannelAbilityStatus).
+		probeState := channelprobe.StateFromOtherInfo(channel.OtherInfo)
 		groups := strings.SplitSeq(channel.Group, ",")
 		for group := range groups {
 			if newGroup2model2channels[group] == nil {
@@ -70,6 +75,9 @@ func InitChannelCache() {
 			}
 			models := channel.GetModels()
 			for _, model := range models {
+				if probeState.IsBlocked(model) {
+					continue
+				}
 				if _, ok := newGroup2model2channels[group][model]; !ok {
 					newGroup2model2channels[group][model] = make([]int, 0)
 				}
@@ -455,6 +463,50 @@ func CacheUpdateChannelStatus(id int, status int) {
 				}
 			}
 		}
+	}
+}
+
+// CacheSetChannelModelBlocked takes one model of a channel out of the routing
+// cache, or puts it back, without a full InitChannelCache. Putting it back
+// needs the channel enabled and still serving the model; the full reload
+// remains the fallback that corrects anything this misses.
+func CacheSetChannelModelBlocked(channelID int, modelName string, blocked bool) {
+	if !common.MemoryCacheEnabled {
+		return
+	}
+	channelSyncLock.Lock()
+	defer channelSyncLock.Unlock()
+	channel, ok := channelsIDM[channelID]
+	if !ok {
+		return
+	}
+	if !blocked && (channel.Status != common.ChannelStatusEnabled || !slices.Contains(channel.GetModels(), modelName)) {
+		return
+	}
+	if group2model2channels == nil {
+		group2model2channels = make(map[string]map[string][]int)
+	}
+	for group := range strings.SplitSeq(channel.Group, ",") {
+		current := group2model2channels[group][modelName]
+		if blocked {
+			if !slices.Contains(current, channelID) {
+				continue
+			}
+			// A new slice: a reader may still hold the old one.
+			group2model2channels[group][modelName] = slices.DeleteFunc(slices.Clone(current), func(id int) bool { return id == channelID })
+			continue
+		}
+		if slices.Contains(current, channelID) {
+			continue
+		}
+		if group2model2channels[group] == nil {
+			group2model2channels[group] = make(map[string][]int)
+		}
+		ids := append(slices.Clone(current), channelID)
+		sort.SliceStable(ids, func(i, j int) bool {
+			return channelsIDM[ids[i]].GetPriority() > channelsIDM[ids[j]].GetPriority()
+		})
+		group2model2channels[group][modelName] = ids
 	}
 }
 

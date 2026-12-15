@@ -1250,6 +1250,11 @@ func respondPluginProtocolSubmissionError(c *gin.Context, taskErr *dto.TaskError
 		respondPluginProtocolError(c, status, taskErr.Code, common.MessageWithRequestId(taskErr.Message, c.GetString(common.RequestIdKey)))
 		return
 	}
+	if taskErr != nil && !taskErr.LocalError {
+		public := publicTaskError(c, taskErr)
+		respondPluginProtocolError(c, public.StatusCode, public.Code, public.Message)
+		return
+	}
 	switch status {
 	case http.StatusBadRequest:
 		message := "Invalid task protocol request"

@@ -1053,3 +1053,24 @@ func GetUserModelPerf(userId int, since int64) ([]UserModelPerf, error) {
 		Scan(&rows).Error
 	return rows, err
 }
+
+// ChannelModelLogCount is the number of consume or error rows of one model on
+// a channel in a time range, and the newest of them.
+type ChannelModelLogCount struct {
+	ModelName string `gorm:"column:model_name"`
+	Type      int    `gorm:"column:type"`
+	Count     int64  `gorm:"column:cnt"`
+	LastAt    int64  `gorm:"column:last_at"`
+}
+
+// GetChannelModelLogCounts counts the consume and error rows of each model on
+// the channel in [start, end).
+func GetChannelModelLogCounts(ctx context.Context, channelID int, start int64, end int64) ([]ChannelModelLogCount, error) {
+	var rows []ChannelModelLogCount
+	err := LOG_DB.WithContext(ctx).Table("logs").
+		Select("model_name, type, COUNT(*) AS cnt, MAX(created_at) AS last_at").
+		Where("channel_id = ? AND created_at >= ? AND created_at < ? AND type IN ?", channelID, start, end, []int{LogTypeConsume, LogTypeError}).
+		Group("model_name, type").
+		Scan(&rows).Error
+	return rows, err
+}

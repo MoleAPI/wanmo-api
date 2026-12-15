@@ -19,7 +19,8 @@ For commercial licensing, please contact support@quantumnous.com
 import type { StatusBadgeProps } from '@/components/status-badge'
 import { formatTimestampToDate } from '@/lib/format'
 
-import type { TopupStatus } from '../types'
+import { PAYMENT_TYPES } from '../constants'
+import type { TopupRecord, TopupStatus } from '../types'
 
 // ============================================================================
 // Billing Utility Functions
@@ -81,4 +82,11 @@ export function getPaymentMethodName(
  */
 export function formatTimestamp(timestamp: number): string {
   return formatTimestampToDate(timestamp)
+}
+
+export function usesProviderInvoice(record: TopupRecord): boolean {
+  return (
+    (record.payment_provider || record.payment_method) ===
+    PAYMENT_TYPES.WAFFO_PANCAKE
+  )
 }

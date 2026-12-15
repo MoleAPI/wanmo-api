@@ -1,6 +1,9 @@
 package operation_setting
 
 import (
+	"errors"
+	"math"
+	"strconv"
 	"strings"
 
 	"github.com/Calcium-Ion/go-epay/epay"
@@ -9,8 +12,11 @@ import (
 )
 
 type PaymentSetting struct {
-	AmountOptions  []int           `json:"amount_options"`
-	AmountDiscount map[int]float64 `json:"amount_discount"` // 充值金额对应的折扣，例如 100 元 0.9 表示 100 元充值享受 9 折优惠
+	AmountBonus               map[int]float64 `json:"amount_bonus"`
+	PartnerInvoiceFeePercent  float64         `json:"partner_invoice_fee_percent"`
+	PartnerInvoiceWaiveMinUSD float64         `json:"partner_invoice_waive_min_usd"`
+	AmountOptions             []int           `json:"amount_options"`
+	AmountDiscount            map[int]float64 `json:"amount_discount"` // 充值金额对应的折扣，例如 100 元 0.9 表示 100 元充值享受 9 折优惠
 
 	ComplianceConfirmed    bool   `json:"compliance_confirmed"`
 	ComplianceTermsVersion string `json:"compliance_terms_version"`
@@ -37,8 +43,11 @@ const (
 
 // 默认配置
 var paymentSetting = PaymentSetting{
-	AmountOptions:  []int{10, 20, 50, 100, 200, 500},
-	AmountDiscount: map[int]float64{},
+	AmountBonus:               map[int]float64{},
+	PartnerInvoiceFeePercent:  0.05,
+	PartnerInvoiceWaiveMinUSD: 1000,
+	AmountOptions:             []int{10, 20, 50, 100, 200, 500},
+	AmountDiscount:            map[int]float64{},
 	// 没有保存过签名方式的站点按 MD5 运行，升级后行为不变。
 	EpaySignType: EpaySignTypeMD5,
 }
@@ -50,6 +59,79 @@ func init() {
 
 func GetPaymentSetting() *PaymentSetting {
 	return &paymentSetting
+}
+
+func validTopupBonusRate(rate float64) bool {
+	return !math.IsNaN(rate) && !math.IsInf(rate, 0) && rate >= 0 && rate <= 1
+}
+
+func GetTopupBonusRateChecked(amount int64) (float64, error) {
+	common.OptionMapRWMutex.RLock()
+	defer common.OptionMapRWMutex.RUnlock()
+	matched, rate := -1, 0.0
+	for tier, bonus := range paymentSetting.AmountBonus {
+		if tier >= 0 && int64(tier) <= amount && tier > matched {
+			matched, rate = tier, bonus
+		}
+	}
+	if !validTopupBonusRate(rate) {
+		return 0, errors.New("Invalid parameters")
+	}
+	return rate, nil
+}
+
+func GetTopupBonusMapForAPI() map[int]float64 {
+	common.OptionMapRWMutex.RLock()
+	defer common.OptionMapRWMutex.RUnlock()
+	result := make(map[int]float64)
+	for tier, rate := range paymentSetting.AmountBonus {
+		if tier >= 0 && validTopupBonusRate(rate) {
+			result[tier] = rate
+		}
+	}
+	return result
+}
+
+func GetPartnerInvoiceFeePercent() float64 {
+	common.OptionMapRWMutex.RLock()
+	defer common.OptionMapRWMutex.RUnlock()
+	rate := paymentSetting.PartnerInvoiceFeePercent
+	if math.IsNaN(rate) || math.IsInf(rate, 0) || rate < 0 || rate > 0.5 {
+		return 0.05
+	}
+	return rate
+}
+
+func GetPartnerInvoiceWaiveMinUSD() float64 {
+	common.OptionMapRWMutex.RLock()
+	defer common.OptionMapRWMutex.RUnlock()
+	amount := paymentSetting.PartnerInvoiceWaiveMinUSD
+	if math.IsNaN(amount) || math.IsInf(amount, 0) || amount < 0 {
+		return 1000
+	}
+	return amount
+}
+
+func ValidatePaymentPricingOption(key, value string) error {
+	switch key {
+	case "payment_setting.amount_bonus":
+		var tiers map[int]float64
+		if err := common.UnmarshalJsonStr(value, &tiers); err != nil || tiers == nil {
+			return errors.New("Invalid parameters")
+		}
+		for tier, rate := range tiers {
+			if tier < 0 || !validTopupBonusRate(rate) {
+				return errors.New("Invalid parameters")
+			}
+		}
+	case "payment_setting.partner_invoice_fee_percent", "payment_setting.partner_invoice_waive_min_usd":
+		value, err := strconv.ParseFloat(value, 64)
+		if err != nil || math.IsNaN(value) || math.IsInf(value, 0) || value < 0 ||
+			(key == "payment_setting.partner_invoice_fee_percent" && value > 0.5) {
+			return errors.New("Invalid parameters")
+		}
+	}
+	return nil
 }
 
 func IsPaymentComplianceConfirmed() bool {

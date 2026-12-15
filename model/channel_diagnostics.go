@@ -21,6 +21,27 @@ const (
 	ChannelStatusTriggerBalance       = "balance"
 )
 
+// Trigger sources of a model-scope diagnostic row (Scope ==
+// ChannelDiagnosticScopeModel).
+const (
+	ModelTriggerSuspect       = "model_suspect"
+	ModelTriggerAutoPause     = "model_auto_pause"
+	ModelTriggerAutoRecover   = "model_auto_recover"
+	ModelTriggerManualDisable = "model_manual_disable"
+	ModelTriggerManualEnable  = "model_manual_enable"
+	ModelTriggerClearAuto     = "model_clear_auto"
+	ModelTriggerManualRetest  = "model_manual_retest"
+	ModelTriggerEscalated     = "model_escalated"
+)
+
+// What a diagnostic row is about. An empty scope is a row written before the
+// column existed and reads as channel.
+const (
+	ChannelDiagnosticScopeChannel = "channel"
+	ChannelDiagnosticScopeKey     = "key"
+	ChannelDiagnosticScopeModel   = "model"
+)
+
 // ChannelDiagnostic holds two kinds of row for one channel, distinguished by
 // ProbeOnly:
 //   - a status TRANSITION (ProbeOnly=false): one append-only row per enable<->disable
@@ -60,6 +81,17 @@ type ChannelDiagnostic struct {
 	// 0 for normal transition rows (they are point-in-time, use CreatedAt).
 	FirstSeenAt int64 `json:"first_seen_at"`
 	CreatedAt   int64 `json:"created_at" gorm:"bigint;index:idx_cd_created_channel,priority:1"`
+	// Scope is channel, key or model. Model rows are probe-only, so every
+	// transition and uptime query skips them already; the channel queries that
+	// read probe-only rows filter them out with channelScopeRows. No default
+	// tag: an empty value (rows from before the column) means channel.
+	Scope string `json:"scope" gorm:"type:varchar(16)"`
+}
+
+// channelScopeRows keeps the rows about the channel itself, written before
+// or after the scope column existed.
+func channelScopeRows(db *gorm.DB) *gorm.DB {
+	return db.Where("(scope IS NULL OR scope = ? OR scope = ?)", "", ChannelDiagnosticScopeChannel)
 }
 
 func (ChannelDiagnostic) TableName() string {
@@ -99,7 +131,7 @@ func ParseStatusReason(reason string) (int, string) {
 // row.
 func lastDiagnosticCreatedAt(channelId int) int64 {
 	var ts int64
-	DB.Model(&ChannelDiagnostic{}).
+	channelScopeRows(DB.Model(&ChannelDiagnostic{})).
 		Where("channel_id = ?", channelId).
 		Order("created_at DESC").
 		Limit(1).
@@ -176,6 +208,48 @@ func RecordChannelProbeFailure(channel *Channel, statusCode int, errorCode, reas
 	gopool.Go(func() { upsertChannelProbeFailure(row) })
 }
 
+// RecordModelDiagnostic writes one model-scope row: a model of the channel
+// paused, recovered, was disabled or enabled by an operator, or would have
+// paused while the breaker only observes. The row is probe-only and the
+// channel status stays in from/to, so channel transition analytics never
+// count it. Each event is its own row; they are rare by construction.
+func RecordModelDiagnostic(channel *Channel, modelName, triggerSource, reason string, statusCode int, errorCode string) {
+	if channel == nil || DB == nil {
+		return
+	}
+	baseURL := ""
+	if channel.BaseURL != nil {
+		baseURL = *channel.BaseURL
+	}
+	if len(errorCode) > 64 {
+		errorCode = errorCode[:64]
+	}
+	now := common.GetTimestamp()
+	row := &ChannelDiagnostic{
+		ChannelId:       channel.Id,
+		ChannelName:     channel.Name,
+		BaseURL:         baseURL,
+		FromStatus:      channel.Status,
+		ToStatus:        channel.Status,
+		StatusReason:    reason,
+		StatusCode:      statusCode,
+		ErrorCode:       errorCode,
+		ModelName:       modelName,
+		TriggerSource:   triggerSource,
+		ProbeOnly:       true,
+		OccurrenceCount: 1,
+		FirstSeenAt:     now,
+		CreatedAt:       now,
+		// SecondsInPrevStatus describes channel transitions; a model row
+		// leaves it unset and InsertChannelDiagnostic would fill it, so the
+		// row is created directly.
+		Scope: ChannelDiagnosticScopeModel,
+	}
+	if err := DB.Create(row).Error; err != nil {
+		common.SysLog("failed to insert model diagnostic: " + err.Error())
+	}
+}
+
 // upsertChannelProbeFailure is the synchronous core of RecordChannelProbeFailure:
 // bump the matching probe-only row's occurrence_count if one exists for the same
 // stable (status_code, error_code) signature, else insert a fresh one. Split out so
@@ -183,7 +257,7 @@ func RecordChannelProbeFailure(channel *Channel, statusCode int, errorCode, reas
 func upsertChannelProbeFailure(row *ChannelDiagnostic) {
 	now := common.GetTimestamp()
 	var existing ChannelDiagnostic
-	err := DB.Where(
+	err := channelScopeRows(DB).Where(
 		"channel_id = ? AND probe_only = ? AND status_code = ? AND error_code = ?",
 		row.ChannelId, true, row.StatusCode, row.ErrorCode,
 	).Order("created_at DESC, id DESC").Limit(1).Find(&existing).Error
@@ -360,6 +434,7 @@ type ChannelDiagnosticFilter struct {
 	ModelName      string
 	Keyword        string
 	RowType        string // "" = all, "transitions" = real flips, "probe" = probe failures
+	Scope          string // "" = all, "channel" (also rows from before the column), "key", "model"
 	StartTimestamp int64
 	EndTimestamp   int64
 	SortBy         string
@@ -375,6 +450,13 @@ func (f ChannelDiagnosticFilter) apply(db *gorm.DB) *gorm.DB {
 		db = db.Where("probe_only = ?", false)
 	case "probe":
 		db = db.Where("probe_only = ?", true)
+	}
+	switch f.Scope {
+	case "":
+	case ChannelDiagnosticScopeChannel:
+		db = channelScopeRows(db)
+	default:
+		db = db.Where("scope = ?", f.Scope)
 	}
 	if f.ToStatus != 0 {
 		db = db.Where("to_status = ?", f.ToStatus)
@@ -625,4 +707,26 @@ func ChannelIdsWithRecentTransition(since int64) map[int]bool {
 		out[id] = true
 	}
 	return out
+}
+
+// LatestTransitionTriggers maps each of the channels to the trigger source of
+// its most recent status transition. Channels with none are absent.
+func LatestTransitionTriggers(channelIds []int) (map[int]string, error) {
+	out := make(map[int]string, len(channelIds))
+	if len(channelIds) == 0 {
+		return out, nil
+	}
+	latest := DB.Model(&ChannelDiagnostic{}).Select("MAX(id)").
+		Where("probe_only = ? AND channel_id IN ?", false, channelIds).Group("channel_id")
+	var rows []struct {
+		ChannelId     int
+		TriggerSource string
+	}
+	if err := DB.Model(&ChannelDiagnostic{}).Select("channel_id", "trigger_source").Where("id IN (?)", latest).Scan(&rows).Error; err != nil {
+		return nil, err
+	}
+	for _, row := range rows {
+		out[row.ChannelId] = row.TriggerSource
+	}
+	return out, nil
 }

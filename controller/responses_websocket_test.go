@@ -1006,14 +1006,13 @@ func TestResponsesStreamOutcomesPreserveAccounting(t *testing.T) {
 
 func TestResponsesHTTPHealthCountsFinalResult(t *testing.T) {
 	for _, tc := range []struct {
-		name, code            string
-		firstStatus, attempts int
-		success               bool
-		ignored               bool
+		name, code                          string
+		firstStatus, publicStatus, attempts int
+		ignored                             bool
 	}{
-		{"business rejection", "context_length_exceeded", 400, 1, false, true},
-		{"credentials rejected as 400", "invalid_api_key", 400, 1, false, false},
-		{"retry succeeds", "server_error", 500, 2, true, false},
+		{"business rejection", "context_length_exceeded", http.StatusBadRequest, http.StatusBadRequest, 1, true},
+		{"credentials rejected as 400", "invalid_api_key", http.StatusBadRequest, http.StatusServiceUnavailable, 1, false},
+		{"retry succeeds", "server_error", http.StatusInternalServerError, http.StatusOK, 2, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fixture := newResponsesWSBillingTest(t, `tier("request", fixed(0.002))`, func(*websocket.Conn, *http.Request) {})
@@ -1048,11 +1047,7 @@ func TestResponsesHTTPHealthCountsFinalResult(t *testing.T) {
 			}
 			fixture.closeAndWait(t)
 			assert.Equal(t, int64(tc.attempts), attempts.Load())
-			if !tc.success {
-				assert.Equal(t, tc.firstStatus, response.StatusCode)
-			} else {
-				assert.Equal(t, http.StatusOK, response.StatusCode)
-			}
+			assert.Equal(t, tc.publicStatus, response.StatusCode)
 			if tc.ignored {
 				keys, err := common.RDB.Keys(context.Background(), "perf:ws-billing:*").Result()
 				require.NoError(t, err)
@@ -1061,7 +1056,7 @@ func TestResponsesHTTPHealthCountsFinalResult(t *testing.T) {
 			}
 			requests, successes := waitPerfCounters(t, 1)
 			assert.Equal(t, int64(1), requests)
-			if tc.success {
+			if tc.publicStatus == http.StatusOK {
 				assert.Equal(t, int64(1), successes)
 			} else {
 				assert.Zero(t, successes)

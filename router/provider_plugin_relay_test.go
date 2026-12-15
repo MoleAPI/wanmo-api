@@ -515,7 +515,8 @@ func TestSecondRejectionTakesTheUsualErrorPath(t *testing.T) {
 
 	outcome := harness.post(t, "/v1/chat/completions", relayTestBody)
 
-	assert.Equal(t, http.StatusUnauthorized, outcome.status, outcome.body)
+	assert.Equal(t, http.StatusServiceUnavailable, outcome.status, outcome.body)
+	assert.NotContains(t, outcome.body, "still rejected")
 	requests := harness.upstream.captured()
 	assert.Len(t, requestsTo(requests, "/oauth/token"), 1)
 	assert.Len(t, requests, 3, "one send, one refresh, one resend")
@@ -535,7 +536,8 @@ func TestRejectionWithoutRefreshIsAnOrdinaryError(t *testing.T) {
 
 	outcome := harness.post(t, "/v1/chat/completions", relayTestBody)
 
-	assert.Equal(t, http.StatusUnauthorized, outcome.status, outcome.body)
+	assert.Equal(t, http.StatusServiceUnavailable, outcome.status, outcome.body)
+	assert.NotContains(t, outcome.body, "rejected")
 	assert.Len(t, harness.upstream.captured(), 1)
 }
 
@@ -946,9 +948,20 @@ func TestPluginConverterLeavesErrorsToTheHost(t *testing.T) {
 	outcome := harness.post(t, "/v1/chat/completions", relayTestBody)
 
 	assert.Equal(t, http.StatusBadRequest, outcome.status, outcome.body)
-	assert.Contains(t, outcome.body, "bad prompt")
+	assert.Equal(t, "invalid_request", gjson.Get(outcome.body, "error.code").String())
+	assert.NotContains(t, outcome.body, "bad prompt")
 	assert.Zero(t, outcome.quota)
 }
+
+const (
+	claudeReply  = `{"id":"msg_1","type":"message","role":"assistant","model":"m","content":[{"type":"text","text":"hi"}],"stop_reason":"end_turn","stop_sequence":null,"usage":{"input_tokens":1000,"output_tokens":2000,"cache_read_input_tokens":300,"cache_creation_input_tokens":200}}`
+	claudeStream = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"m\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":1000,\"output_tokens\":1,\"cache_read_input_tokens\":300,\"cache_creation_input_tokens\":200}}}\n\n" +
+		"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" +
+		"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n" +
+		"event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n" +
+		"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":2000}}\n\n" +
+		"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+)
 
 // A chained route converts the client request with its registered converter
 // before the hooks, which see a Claude Messages body here. A nativeResponse
@@ -956,15 +969,6 @@ func TestPluginConverterLeavesErrorsToTheHost(t *testing.T) {
 // pays what an Advanced Custom channel with the converter returns; a failed
 // one still goes to convertResponse.
 func TestChainedConverterWithNativeResponse(t *testing.T) {
-	const (
-		claudeReply  = `{"id":"msg_1","type":"message","role":"assistant","model":"m","content":[{"type":"text","text":"hi"}],"stop_reason":"end_turn","stop_sequence":null,"usage":{"input_tokens":1000,"output_tokens":2000,"cache_read_input_tokens":300,"cache_creation_input_tokens":200}}`
-		claudeStream = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"m\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":1000,\"output_tokens\":1,\"cache_read_input_tokens\":300,\"cache_creation_input_tokens\":200}}}\n\n" +
-			"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" +
-			"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n" +
-			"event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n" +
-			"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":2000}}\n\n" +
-			"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
-	)
 	harness := newRelayHarness(t)
 	registerRelayPlugin(t, `export const meta = {apiVersion: 1, key: "relay-chained", name: "Chained", version: "1.0.0", author: {name: "Test"}, relay: [
   {incoming_path: "/v1/chat/completions", upstream_path: "/generate", converter: "openai_chat_completions_to_anthropic_messages+plugin"}
@@ -1036,7 +1040,8 @@ export function convertStreamEvent() { throw new Error("a native response skips 
 	}
 	outcome := harness.post(t, "/v1/chat/completions", relayTestBody)
 	assert.Equal(t, http.StatusTooManyRequests, outcome.status, outcome.body)
-	assert.Contains(t, outcome.body, "vendor said slow down")
+	assert.Equal(t, "rate_limit_exceeded", gjson.Get(outcome.body, "error.code").String())
+	assert.NotContains(t, outcome.body, "slow down")
 	assert.Zero(t, outcome.quota)
 }
 
@@ -1129,10 +1134,10 @@ func respondWith(status int, contentType, body string) func(w http.ResponseWrite
 func TestPluginConverterMapsVendorErrors(t *testing.T) {
 	const rateLimited = `{"code":1302,"msg":"too many requests"}`
 	protocols := map[string]struct{ path, body, format string }{
-		"chat":      {path: "/v1/chat/completions", body: relayTestBody, format: `"code":"1302"`},
-		"responses": {path: "/v1/responses", body: `{"model":"` + relayTestModel + `","input":"hello there"}`, format: `"code":"1302"`},
+		"chat":      {path: "/v1/chat/completions", body: relayTestBody, format: `"code":"rate_limit_exceeded"`},
+		"responses": {path: "/v1/responses", body: `{"model":"` + relayTestModel + `","input":"hello there"}`, format: `"code":"rate_limit_exceeded"`},
 		"messages":  {path: "/v1/messages", body: `{"model":"` + relayTestModel + `","max_tokens":32,"messages":[{"role":"user","content":"hello there"}]}`, format: `"type":"error"`},
-		"gemini":    {path: "/v1beta/models/" + relayTestModel + ":generateContent", body: `{"contents":[{"role":"user","parts":[{"text":"hello there"}]}]}`, format: `"code":"1302"`},
+		"gemini":    {path: "/v1beta/models/" + relayTestModel + ":generateContent", body: `{"contents":[{"role":"user","parts":[{"text":"hello there"}]}]}`, format: `"code":"rate_limit_exceeded"`},
 	}
 	for name, protocol := range protocols {
 		t.Run("200 with an error code on "+name, func(t *testing.T) {
@@ -1144,7 +1149,9 @@ func TestPluginConverterMapsVendorErrors(t *testing.T) {
 			outcome := harness.post(t, protocol.path, protocol.body)
 
 			assert.Equal(t, http.StatusTooManyRequests, outcome.status, outcome.body)
-			assert.Contains(t, outcome.body, "too many requests")
+			assert.Equal(t, "rate_limit_error", gjson.Get(outcome.body, "error.type").String())
+			assert.NotContains(t, outcome.body, "too many requests")
+			assert.NotContains(t, outcome.body, `"code":"1302"`)
 			assert.Contains(t, outcome.body, protocol.format, "the error comes in the client's protocol")
 			assert.Len(t, harness.upstream.captured(), 1)
 			assert.Zero(t, outcome.quota, "an error reply is refunded")
@@ -1159,8 +1166,9 @@ func TestPluginConverterMapsVendorErrors(t *testing.T) {
 		outcome := harness.post(t, "/v1/chat/completions", relayTestBody)
 
 		assert.Equal(t, http.StatusBadRequest, outcome.status, outcome.body)
-		assert.Contains(t, outcome.body, "prompt too long")
-		assert.Contains(t, outcome.body, `"code":"1214"`)
+		assert.Equal(t, "invalid_request", gjson.Get(outcome.body, "error.code").String())
+		assert.NotContains(t, outcome.body, "prompt too long")
+		assert.NotContains(t, outcome.body, `"code":"1214"`)
 		assert.Zero(t, outcome.quota)
 	})
 	for name, tc := range map[string]struct {
@@ -1575,7 +1583,7 @@ func TestPluginConverterEndpointsBillLikeAdvancedCustom(t *testing.T) {
 		"image generations": {path: "/v1/images/generations", body: `{"model":"` + relayTestModel + `","prompt":"a cat","n":2}`,
 			standard: `{"created":1730000000,"data":[{"url":"https://img.example/1.png"},{"url":"https://img.example/2.png"}]}`},
 		// Prod routes /v1/responses/compact to the -openai-compact model name and does not register /v1/tools/search.
-		"alpha search": {path: "/v1/alpha/search", body: `{"model":"` + relayTestModel + `","query":"weather"}`, standard: `{"results":[{"title":"Weather","url":"https://w.example"}]}`},
+		"alpha search":  {path: "/v1/alpha/search", body: `{"model":"` + relayTestModel + `","query":"weather"}`, standard: `{"results":[{"title":"Weather","url":"https://w.example"}]}`},
 		"speech stream": {path: "/v1/audio/speech", body: `{"model":"` + relayTestModel + `","input":"hello there","voice":"alloy","stream_format":"sse"}`, standard: speech, stream: true},
 	} {
 		t.Run(name, func(t *testing.T) {

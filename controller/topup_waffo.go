@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -205,7 +206,7 @@ func RequestWaffoPay(c *gin.Context) {
 
 	group, _ := model.GetUserGroup(id, true)
 	payMoney := getWaffoPayMoney(float64(req.Amount), group)
-	if payMoney < 0.01 {
+	if payMoney < 0.01 || math.IsNaN(payMoney) || math.IsInf(payMoney, 0) {
 		c.JSON(http.StatusOK, gin.H{"message": "error", "data": "Recharge amount is too low"})
 		return
 	}
@@ -214,12 +215,16 @@ func RequestWaffoPay(c *gin.Context) {
 	merchantOrderId := fmt.Sprintf("WAFFO-%d-%d-%s", id, time.Now().UnixMilli(), randstr.String(6))
 	paymentRequestId := merchantOrderId
 
-	// Token 模式下归一化 Amount（存等价美元/CNY 数量，避免 RechargeWaffo 双重放大）
-	amount := req.Amount
-	if operation_setting.GetQuotaDisplayType() == operation_setting.QuotaDisplayTypeTokens {
-		amount = max(int64(float64(req.Amount)/common.QuotaPerUnit), 1)
+	amount, err := normalizeCurrencyTopUpAmount(req.Amount)
+	if err != nil {
+		c.JSON(http.StatusOK, gin.H{"message": "error", "data": err.Error()})
+		return
 	}
-
+	currency := getWaffoCurrency()
+	mode := "prod"
+	if setting.WaffoSandbox {
+		mode = "test"
+	}
 	// 创建本地订单
 	topUp := &model.TopUp{
 		UserId:          id,
@@ -228,6 +233,7 @@ func RequestWaffoPay(c *gin.Context) {
 		TradeNo:         merchantOrderId,
 		PaymentMethod:   model.PaymentMethodWaffo,
 		PaymentProvider: model.PaymentProviderWaffo,
+		PaymentCheckout: model.PaymentCheckout{CheckoutCurrency: currency, CheckoutMode: mode},
 		CreateTime:      time.Now().Unix(),
 		Status:          common.TopUpStatusPending,
 	}
@@ -256,7 +262,6 @@ func RequestWaffoPay(c *gin.Context) {
 		returnUrl = setting.WaffoReturnUrl
 	}
 
-	currency := getWaffoCurrency()
 	goodsInfo := buildWaffoTopUpGoodsInfo(req.Amount)
 	createParams := &order.CreateOrderParams{
 		PaymentRequestID: paymentRequestId,
@@ -291,8 +296,8 @@ func RequestWaffoPay(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"message": "error", "data": "Failed to initiate payment"})
 		return
 	}
-	if !resp.IsSuccess() {
-		logger.LogWarn(c.Request.Context(), fmt.Sprintf("Waffo create order business failure user_id=%d trade_no=%s code=%s message=%q response=%q", id, merchantOrderId, resp.Code, resp.Message, common.GetJsonString(resp)))
+	if resp == nil || !resp.IsSuccess() {
+		logger.LogWarn(c.Request.Context(), fmt.Sprintf("Waffo rejected checkout trade_no=%s", merchantOrderId))
 		topUp.Status = common.TopUpStatusFailed
 		_ = topUp.Update()
 		c.JSON(http.StatusOK, gin.H{"message": "error", "data": "Failed to initiate payment"})
@@ -300,11 +305,26 @@ func RequestWaffoPay(c *gin.Context) {
 	}
 
 	orderData := resp.GetData()
+	if orderData == nil || (orderData.MerchantOrderID != "" && orderData.MerchantOrderID != merchantOrderId) ||
+		(orderData.PaymentRequestID != "" && orderData.PaymentRequestID != paymentRequestId) {
+		c.JSON(http.StatusOK, gin.H{"message": "error", "data": "Failed to initiate payment"})
+		return
+	}
+	if orderData.AcquiringOrderID != "" {
+		if err := model.SetTopUpProviderPaymentId(merchantOrderId, orderData.AcquiringOrderID); err != nil {
+			c.JSON(http.StatusOK, gin.H{"message": "error", "data": "Failed to create order"})
+			return
+		}
+	}
 	logger.LogInfo(c.Request.Context(), fmt.Sprintf("Waffo recharge order created successfully user_id=%d trade_no=%s amount=%d money=%.2f pay_method_type=%s pay_method_name=%q", id, merchantOrderId, req.Amount, payMoney, resolvedPayMethodType, resolvedPayMethodName))
 
 	paymentUrl := orderData.FetchRedirectURL()
 	if paymentUrl == "" {
 		paymentUrl = orderData.OrderAction
+	}
+	if !validHostedPaymentURL(paymentUrl) {
+		c.JSON(http.StatusOK, gin.H{"message": "error", "data": "Failed to initiate payment"})
+		return
 	}
 
 	c.JSON(http.StatusOK, gin.H{
@@ -357,18 +377,17 @@ func WaffoWebhook(c *gin.Context) {
 	wh := sdk.Webhook()
 	bodyStr := string(bodyBytes)
 	signature := c.GetHeader("X-SIGNATURE")
-	logger.LogInfo(c.Request.Context(), fmt.Sprintf("Waffo webhook received request path=%q client_ip=%s signature=%q body=%q", c.Request.RequestURI, c.ClientIP(), signature, bodyStr))
 
 	// 验证请求签名
 	if !wh.VerifySignature(bodyStr, signature) {
-		logger.LogWarn(c.Request.Context(), fmt.Sprintf("Waffo webhook signature verification failed path=%q client_ip=%s signature=%q body=%q", c.Request.RequestURI, c.ClientIP(), signature, bodyStr))
+		logger.LogWarn(c.Request.Context(), fmt.Sprintf("Waffo webhook signature verification failed client_ip=%s", c.ClientIP()))
 		c.AbortWithStatus(http.StatusBadRequest)
 		return
 	}
 
 	var event core.WebhookEvent
 	if err := common.Unmarshal(bodyBytes, &event); err != nil {
-		logger.LogError(c.Request.Context(), fmt.Sprintf("Waffo webhook parse failed path=%q client_ip=%s error=%q body=%q", c.Request.RequestURI, c.ClientIP(), err.Error(), bodyStr))
+		logger.LogError(c.Request.Context(), fmt.Sprintf("Waffo webhook parse failed client_ip=%s", c.ClientIP()))
 		sendWaffoWebhookResponse(c, wh, false, "invalid payload")
 		return
 	}
@@ -378,7 +397,7 @@ func WaffoWebhook(c *gin.Context) {
 		// 解析为扩展类型，区分普通支付和订阅支付
 		var payload webhookPayloadWithSubInfo
 		if err := common.Unmarshal(bodyBytes, &payload); err != nil {
-			logger.LogError(c.Request.Context(), fmt.Sprintf("Waffo payment callback payload parse failed event_type=%s client_ip=%s error=%q body=%q", event.EventType, c.ClientIP(), err.Error(), bodyStr))
+			logger.LogError(c.Request.Context(), fmt.Sprintf("Waffo payment callback payload parse failed client_ip=%s", c.ClientIP()))
 			sendWaffoWebhookResponse(c, wh, false, "invalid payment payload")
 			return
 		}
@@ -392,33 +411,64 @@ func WaffoWebhook(c *gin.Context) {
 
 // handleWaffoPayment 处理支付完成通知
 func handleWaffoPayment(c *gin.Context, wh *core.WebhookHandler, result *core.PaymentNotificationResult) {
-	if result.OrderStatus != "PAY_SUCCESS" {
-		logger.LogInfo(c.Request.Context(), fmt.Sprintf("Waffo order status not successful, ignoring recharge trade_no=%s order_status=%s client_ip=%s", result.MerchantOrderID, result.OrderStatus, c.ClientIP()))
-		// 终态失败订单标记为 failed，避免永远停在 pending
-		if result.MerchantOrderID != "" {
-			if err := model.UpdatePendingTopUpStatus(result.MerchantOrderID, model.PaymentProviderWaffo, common.TopUpStatusFailed); err != nil &&
-				!errors.Is(err, model.ErrTopUpNotFound) &&
-				!errors.Is(err, model.ErrTopUpStatusInvalid) {
-				logger.LogError(c.Request.Context(), fmt.Sprintf("Waffo failed to mark order status as failed trade_no=%s error=%q", result.MerchantOrderID, err.Error()))
-			}
-		}
+	if result.OrderStatus != core.OrderStatusPaySuccess && result.OrderStatus != core.OrderStatusOrderClose {
 		sendWaffoWebhookResponse(c, wh, true, "")
 		return
 	}
-
-	merchantOrderId := result.MerchantOrderID
-
-	LockOrder(merchantOrderId)
-	defer UnlockOrder(merchantOrderId)
-
-	if err := model.RechargeWaffo(merchantOrderId, c.ClientIP()); err != nil {
-		logger.LogError(c.Request.Context(), fmt.Sprintf("Waffo recharge processing failed trade_no=%s client_ip=%s error=%q", merchantOrderId, c.ClientIP(), err.Error()))
-		sendWaffoWebhookResponse(c, wh, false, err.Error())
+	tradeNo := result.MerchantOrderID
+	LockOrder(tradeNo)
+	defer UnlockOrder(tradeNo)
+	topUp := model.GetTopUpByTradeNo(tradeNo)
+	if !waffoPaymentMatches(topUp, result) {
+		sendWaffoWebhookResponse(c, wh, false, "payment did not match order")
 		return
 	}
-
-	logger.LogInfo(c.Request.Context(), fmt.Sprintf("Waffo recharge successful trade_no=%s client_ip=%s", merchantOrderId, c.ClientIP()))
+	if topUp.Status != common.TopUpStatusPending {
+		sendWaffoWebhookResponse(c, wh, true, "")
+		return
+	}
+	var err error
+	if result.OrderStatus == core.OrderStatusOrderClose {
+		err = model.UpdatePendingTopUpStatus(tradeNo, model.PaymentProviderWaffo, common.TopUpStatusFailed)
+	} else {
+		if err = model.SetTopUpProviderPaymentId(tradeNo, result.AcquiringOrderID); err == nil {
+			err = model.RechargeWaffo(tradeNo, c.ClientIP())
+		}
+	}
+	if err != nil && !errors.Is(err, model.ErrTopUpStatusInvalid) {
+		logger.LogWarn(c.Request.Context(), fmt.Sprintf("Waffo settlement failed trade_no=%s", tradeNo))
+		sendWaffoWebhookResponse(c, wh, false, "settlement failed")
+		return
+	}
 	sendWaffoWebhookResponse(c, wh, true, "")
+}
+
+func waffoPaymentMatches(order *model.TopUp, result *core.PaymentNotificationResult) bool {
+	if order == nil || order.PaymentProvider != model.PaymentProviderWaffo ||
+		order.TradeNo != result.MerchantOrderID || order.TradeNo != result.PaymentRequestID {
+		return false
+	}
+	merchantID, _ := result.MerchantInfo["merchantId"].(string)
+	if merchantID == "" || merchantID != setting.WaffoMerchantId {
+		return false
+	}
+	mode := "prod"
+	if setting.WaffoSandbox {
+		mode = "test"
+	}
+	if order.CheckoutMode != "" && order.CheckoutMode != mode {
+		return false
+	}
+	if (order.ProviderPaymentId != "" && order.ProviderPaymentId != result.AcquiringOrderID) ||
+		(result.OrderStatus == core.OrderStatusPaySuccess && result.AcquiringOrderID == "") {
+		return false
+	}
+	currency := order.CheckoutCurrency
+	if currency == "" {
+		currency = getWaffoCurrency()
+	}
+	expected, err := strconv.ParseFloat(formatWaffoAmount(order.Money, currency), 64)
+	return err == nil && strings.EqualFold(result.OrderCurrency, currency) && paymentMoneyMatches(expected, result.OrderAmount)
 }
 
 // sendWaffoWebhookResponse 发送签名响应

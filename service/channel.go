@@ -381,9 +381,14 @@ func ResetRecoveryProbePasses(channelId int) {
 // first hit so the count self-expires, and returns the new value. Falls back to an
 // in-process fixed window when Redis is unavailable.
 func bumpWindowCounter(key string, fallback *sync.Map, id any) int {
+	return bumpWindowCounterFor(key, fallback, id, emptyResponseCounterTTL)
+}
+
+// bumpWindowCounterFor is bumpWindowCounter over a window of ttl.
+func bumpWindowCounterFor(key string, fallback *sync.Map, id any, ttl time.Duration) int {
 	if common.RedisEnabled {
 		ctx := context.Background()
-		n, err := common.RedisIncrExpire(ctx, key, emptyResponseCounterTTL)
+		n, err := common.RedisIncrExpire(ctx, key, ttl)
 		if err == nil {
 			return int(n)
 		}
@@ -393,7 +398,7 @@ func bumpWindowCounter(key string, fallback *sync.Map, id any) int {
 	next := emptyResponseWindow{count: 1, start: now}
 	if v, ok := fallback.Load(id); ok {
 		prev := v.(emptyResponseWindow)
-		if now.Sub(prev.start) < emptyResponseCounterTTL {
+		if now.Sub(prev.start) < ttl {
 			next = emptyResponseWindow{count: prev.count + 1, start: prev.start}
 		}
 	}
@@ -404,6 +409,11 @@ func bumpWindowCounter(key string, fallback *sync.Map, id any) int {
 // readWindowCounter returns the current value of a fixed-window counter without
 // mutating it (Redis GET, or the live in-process window).
 func readWindowCounter(key string, fallback *sync.Map, id any) int {
+	return readWindowCounterFor(key, fallback, id, emptyResponseCounterTTL)
+}
+
+// readWindowCounterFor is readWindowCounter over a window of ttl.
+func readWindowCounterFor(key string, fallback *sync.Map, id any, ttl time.Duration) int {
 	if common.RedisEnabled {
 		ctx := context.Background()
 		n, err := common.RDB.Get(ctx, key).Int()
@@ -414,7 +424,7 @@ func readWindowCounter(key string, fallback *sync.Map, id any) int {
 	}
 	if v, ok := fallback.Load(id); ok {
 		w := v.(emptyResponseWindow)
-		if time.Since(w.start) < emptyResponseCounterTTL {
+		if time.Since(w.start) < ttl {
 			return w.count
 		}
 	}
@@ -695,6 +705,9 @@ func DisableChannel(channelError types.ChannelError, reason string, opts ...mode
 	success := model.UpdateChannelStatus(channelError.ChannelId, channelError.UsingKey, common.ChannelStatusAutoDisabled, reason, opts...)
 	if success {
 		closeWebSockets, channel := shouldCloseActiveWebSocketsAfterDisable(channelError.ChannelId)
+		if channel != nil && channel.Status == common.ChannelStatusAutoDisabled {
+			EmitIMSChannelEvent(NewIMSChannelEvent(channel, "disabled", reason, false))
+		}
 		if closeWebSockets {
 			CloseActiveWebSocketsForChannel(channelError.ChannelId, ChannelDisabledCloseReason)
 		}
@@ -712,6 +725,11 @@ func DisableChannel(channelError types.ChannelError, reason string, opts ...mode
 
 func EnableChannel(channelId int, usingKey string, channelName string, opts ...model.ChannelStatusChangeOpt) {
 	success := model.UpdateChannelStatus(channelId, usingKey, common.ChannelStatusEnabled, "", opts...)
+	if success {
+		if channel, err := model.GetChannelById(channelId, true); err == nil && channel.Status == common.ChannelStatusEnabled {
+			EmitIMSChannelEvent(NewIMSChannelEvent(channel, "enabled", "", false))
+		}
+	}
 	if success && operation_setting.GetMonitorSetting().ChannelStatusNotifyEnabled {
 		params := map[string]any{"Name": channelName, "Id": channelId}
 		NotifyChannelWatchers(formatNotifyType(channelId, common.ChannelStatusEnabled), func(lang string) (string, string) {

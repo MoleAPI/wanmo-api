@@ -2,6 +2,9 @@ package gemini
 
 import (
 	"bytes"
+	"encoding/base64"
+	"image"
+	"image/png"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -10,9 +13,11 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/tokenkit"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
@@ -751,6 +756,103 @@ func TestGeminiHandlersCountGroundingQueries(t *testing.T) {
 				}
 			}
 			assert.Equal(t, tt.want, counts)
+		})
+	}
+}
+
+func TestGeminiImageOutputUsage(t *testing.T) {
+	const model = "gemini-3.1-flash-image-preview"
+	imagePart := func(width, height int) dto.GeminiPart {
+		var encoded bytes.Buffer
+		require.NoError(t, png.Encode(&encoded, image.NewGray(image.Rect(0, 0, width, height))))
+		return dto.GeminiPart{InlineData: &dto.GeminiInlineData{MimeType: "image/png", Data: base64.StdEncoding.EncodeToString(encoded.Bytes())}}
+	}
+	half := imagePart(512, 512)
+	one := imagePart(1024, 1024)
+	two := imagePart(2048, 2048)
+	four := imagePart(4096, 2560)
+	thought := half
+	thought.Thought = true
+	for _, tc := range []struct {
+		name, upstream            string
+		parts                     []dto.GeminiPart
+		metadata                  dto.GeminiUsageMetadata
+		image, completion, prompt int
+		estimated                 bool
+	}{
+		{name: "half plus one", upstream: model, parts: []dto.GeminiPart{half, one}, image: 1867, completion: 1867, prompt: 19, estimated: true},
+		{name: "two with reasoning and measured text", upstream: model, parts: []dto.GeminiPart{two},
+			metadata: dto.GeminiUsageMetadata{PromptTokenCount: 25, ToolUsePromptTokenCount: 5, CandidatesTokenCount: 20, ThoughtsTokenCount: 10,
+				CandidatesTokensDetails: []dto.GeminiPromptTokensDetails{{Modality: "TEXT", TokenCount: 20}}},
+			image: 1680, completion: 1710, prompt: 30, estimated: true},
+		{name: "four", upstream: model, parts: []dto.GeminiPart{four}, image: 2520, completion: 2520, prompt: 19, estimated: true},
+		{name: "pro four", upstream: "gemini-3-pro-image-preview", parts: []dto.GeminiPart{four}, image: 2000, completion: 2000, prompt: 19, estimated: true},
+		{name: "provider facts win", upstream: model, parts: []dto.GeminiPart{four},
+			metadata: dto.GeminiUsageMetadata{PromptTokenCount: 19, CandidatesTokenCount: 20,
+				CandidatesTokensDetails: []dto.GeminiPromptTokensDetails{{Modality: "IMAGE", TokenCount: 20}}},
+			image: 20, completion: 20, prompt: 19},
+		{name: "partial, corrupt and non-image", upstream: model, parts: []dto.GeminiPart{thought,
+			{InlineData: &dto.GeminiInlineData{MimeType: "image/png", Data: "invalid"}},
+			{InlineData: &dto.GeminiInlineData{MimeType: "image/png"}},
+			{InlineData: &dto.GeminiInlineData{MimeType: "audio/wav", Data: half.InlineData.Data}}},
+			metadata: dto.GeminiUsageMetadata{PromptTokenCount: 19}, prompt: 19},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			info := &relaycommon.RelayInfo{OriginModelName: "public-alias", ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: tc.upstream}}
+			info.SetEstimatePromptTokens(19)
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+			usage := buildUsageFromGeminiResponse(c, info, &dto.GeminiChatResponse{
+				Candidates:    []dto.GeminiChatCandidate{{Content: dto.GeminiChatContent{Parts: tc.parts}}},
+				UsageMetadata: tc.metadata,
+			})
+			require.NotNil(t, usage.BillingUsage)
+			assert.Equal(t, tc.estimated, usage.BillingUsage.Estimated)
+			assert.Equal(t, tc.image, usage.CompletionTokenDetails.ImageTokens)
+			assert.Equal(t, tc.completion, usage.CompletionTokens)
+			assert.Equal(t, tc.prompt, usage.PromptTokens)
+			assert.Equal(t, tc.metadata.ToolUsePromptTokenCount, usage.BillingUsage.GeminiUsageMetadata.ToolUsePromptTokenCount)
+			canonical, ok := usage.BillingUsage.CanonicalUsage()
+			require.True(t, ok)
+			params := service.BuildTieredTokenParams(canonical, false, billingexpr.UsedVars(`tier("test", p + c + img_o * 2)`))
+			assert.Equal(t, float64(tc.image), params.ImgO)
+			assert.Equal(t, float64(tc.completion-tc.image), params.C)
+		})
+	}
+}
+
+func TestGeminiImageOutputStreamUsage(t *testing.T) {
+	oldTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = oldTimeout })
+	var raw bytes.Buffer
+	require.NoError(t, png.Encode(&raw, image.NewGray(image.Rect(0, 0, 512, 512))))
+	generated := dto.GeminiChatResponse{
+		Candidates: []dto.GeminiChatCandidate{{Content: dto.GeminiChatContent{Parts: []dto.GeminiPart{
+			{InlineData: &dto.GeminiInlineData{MimeType: "image/png", Data: base64.StdEncoding.EncodeToString(raw.Bytes())}},
+		}}}},
+	}
+	imageFrame, err := common.Marshal(generated)
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		name, metadata string
+		want           int
+	}{
+		{"missing image count", `{"promptTokenCount":7,"thoughtsTokenCount":3}`, 747},
+		{"late measured image count", `{"promptTokenCount":7,"candidatesTokenCount":91,"candidatesTokensDetails":[{"modality":"IMAGE","tokenCount":91}]}`, 91},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+			info := &relaycommon.RelayInfo{DisablePing: true, ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "gemini-3.1-flash-image-preview"}}
+			body := "data: " + string(imageFrame) + "\n\ndata: {\"usageMetadata\":" + tc.metadata + "}\n\ndata: [DONE]\n\n"
+			resp := &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}
+			usage, apiErr := geminiStreamHandler(c, info, resp, func(string, *dto.GeminiChatResponse) bool { return true })
+			require.Nil(t, apiErr)
+			require.NotNil(t, usage)
+			canonical, ok := usage.BillingUsage.CanonicalUsage()
+			require.True(t, ok)
+			assert.Equal(t, tc.want, canonical.CompletionTokenDetails.ImageTokens)
 		})
 	}
 }

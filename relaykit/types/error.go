@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"slices"
 	"strings"
 
 	kitutil "github.com/QuantumNous/new-api/relaykit/relayconvert/kitutil"
@@ -112,6 +113,8 @@ type NewAPIError struct {
 	errorCode       ErrorCode
 	StatusCode      int
 	Metadata        json.RawMessage
+	publicError     *OpenAIError
+	publicStatus    int
 }
 
 // Unwrap enables errors.Is / errors.As to work with NewAPIError by exposing the underlying error.
@@ -192,9 +195,26 @@ func (e *NewAPIError) SetMessage(message string) {
 	e.Err = errors.New(message)
 }
 
+// SetPublicError sets the client response without changing the error used for routing and logs.
+func (e *NewAPIError) SetPublicError(statusCode int, publicError OpenAIError) {
+	publicError.Metadata = nil
+	e.publicError = &publicError
+	e.publicStatus = statusCode
+}
+
+func (e *NewAPIError) PublicStatusCode() int {
+	if e.publicStatus != 0 {
+		return e.publicStatus
+	}
+	return e.StatusCode
+}
+
 // ToOpenAIError masks the upstream addresses in the message; pass those of the
 // channel that produced the error, or none when no channel did.
 func (e *NewAPIError) ToOpenAIError(upstreamURLs ...string) OpenAIError {
+	if e.publicError != nil {
+		return *e.publicError
+	}
 	var result OpenAIError
 	switch e.errorType {
 	case ErrorTypeOpenAIError:
@@ -235,6 +255,20 @@ func (e *NewAPIError) ToOpenAIError(upstreamURLs ...string) OpenAIError {
 
 // ToClaudeError masks the upstream addresses like ToOpenAIError.
 func (e *NewAPIError) ToClaudeError(upstreamURLs ...string) ClaudeError {
+	if e.publicError != nil {
+		errorType := e.publicError.Type
+		switch e.publicStatus {
+		case http.StatusServiceUnavailable:
+			errorType = "overloaded_error"
+		case http.StatusNotFound:
+			errorType = "not_found_error"
+		default:
+			if e.publicStatus >= http.StatusInternalServerError {
+				errorType = "api_error"
+			}
+		}
+		return ClaudeError{Message: e.publicError.Message, Type: errorType}
+	}
 	var result ClaudeError
 	switch e.errorType {
 	case ErrorTypeOpenAIError:
@@ -901,4 +935,53 @@ func openRouterErrorDetail(metadata json.RawMessage) string {
 		return detail
 	}
 	return meta.ProviderName + ": " + detail
+}
+
+// imageInputClientErrorStatusCodes are the statuses an upstream uses when it
+// refuses an image the client attached. The same text under a 5xx is the
+// upstream failing, not the request, so the markers only count under these.
+var imageInputClientErrorStatusCodes = []int{
+	http.StatusBadRequest,            // 400
+	http.StatusRequestEntityTooLarge, // 413
+	http.StatusUnprocessableEntity,   // 422
+}
+
+// imageInputClientErrorMarkers name an attached image the upstream cannot
+// take: its size, dimensions or format. Every sibling receives the same image,
+// so none of these is a fault of the channel, key or model that answered.
+var imageInputClientErrorMarkers = []string{
+	"image dimensions",
+	"unsupported image",
+	"invalid image",
+	"image too large",
+}
+
+// gifInputClientErrorMarkers pair with "gif": a GIF whose frames or size the
+// upstream refuses ("GIF frame size exceeds limit").
+var gifInputClientErrorMarkers = []string{"frame", "size", "exceed"}
+
+// IsImageInputClientError reports an upstream refusal of an image or GIF the
+// client attached (dimensions, size, frames or format) under 400, 413 or 422.
+func IsImageInputClientError(err *NewAPIError) bool {
+	if err == nil || err.errorType == ErrorTypeNewAPIError {
+		return false
+	}
+	if !slices.Contains(imageInputClientErrorStatusCodes, err.StatusCode) {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	for _, marker := range imageInputClientErrorMarkers {
+		if strings.Contains(msg, marker) {
+			return true
+		}
+	}
+	if !strings.Contains(msg, "gif") {
+		return false
+	}
+	for _, marker := range gifInputClientErrorMarkers {
+		if strings.Contains(msg, marker) {
+			return true
+		}
+	}
+	return false
 }

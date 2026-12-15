@@ -1,6 +1,7 @@
 package service
 
 import (
+	"fmt"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -91,9 +92,7 @@ func RecordRelayErrorLog(c *gin.Context, channelId int, err *types.NewAPIError, 
 	if c.Request != nil && c.Request.URL != nil {
 		other.SetPublic("request_path", c.Request.URL.Path)
 	}
-	other.SetPublic("error_type", err.GetErrorType())
-	other.SetPublic("error_code", err.GetErrorCode())
-	other.SetPublic("status_code", err.StatusCode)
+	content := RelayErrorLogContent(c, err, other)
 	AppendRelayLogAdminInfo(c, relayInfo, other)
 	AppendRequestPluginRecord(relayInfo, other)
 	AppendResponseModelLogInfo(relayInfo, other)
@@ -103,5 +102,23 @@ func RecordRelayErrorLog(c *gin.Context, channelId int, err *types.NewAPIError, 
 		startTime = time.Now()
 	}
 	useTimeSeconds := int(time.Since(startTime).Seconds())
-	model.RecordErrorLog(c, userId, channelId, modelName, tokenName, err.MaskSensitiveErrorWithStatusCode(common.UpstreamAddresses(c)...), tokenId, useTimeSeconds, common.GetContextKeyBool(c, constant.ContextKeyIsStream), userGroup, 0, other)
+	model.RecordErrorLog(c, userId, channelId, modelName, tokenName, content, tokenId, useTimeSeconds, common.GetContextKeyBool(c, constant.ContextKeyIsStream), userGroup, 0, other)
+}
+
+// RelayErrorLogContent keeps provider detail in the admin portion of a shared log row.
+func RelayErrorLogContent(c *gin.Context, err *types.NewAPIError, other *model.LogOther) string {
+	clientErr := *err
+	if SetPublicUpstreamError(&clientErr) {
+		public := clientErr.ToOpenAIError()
+		other.SetAdmin("upstream_message", err.ErrorWithStatusCode())
+		other.SetAdmin("upstream_error_code", err.GetErrorCode())
+		other.SetPublic("error_type", public.Type)
+		other.SetPublic("error_code", public.Code)
+		other.SetPublic("status_code", clientErr.PublicStatusCode())
+		return fmt.Sprintf("status_code=%d, %s", clientErr.PublicStatusCode(), public.Message)
+	}
+	other.SetPublic("error_type", err.GetErrorType())
+	other.SetPublic("error_code", err.GetErrorCode())
+	other.SetPublic("status_code", err.StatusCode)
+	return err.MaskSensitiveErrorWithStatusCode(common.UpstreamAddresses(c)...)
 }

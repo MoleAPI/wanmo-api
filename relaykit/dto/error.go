@@ -22,6 +22,8 @@ type OpenAIErrorWithStatusCode struct {
 
 type GeneralErrorResponse struct {
 	Error    json.RawMessage `json:"error"`
+	Code     any             `json:"code,omitempty"`
+	Type     string          `json:"type,omitempty"`
 	Errors   json.RawMessage `json:"errors"`
 	Message  string          `json:"message"`
 	Msg      string          `json:"msg"`
@@ -46,6 +48,9 @@ func (e GeneralErrorResponse) TryToOpenAIError() *types.OpenAIError {
 		if err == nil && openAIError.Message != "" {
 			return &openAIError
 		}
+	}
+	if message := e.ToMessage(); e.Code != nil && message != "" {
+		return &types.OpenAIError{Message: message, Type: e.Type, Code: e.Code}
 	}
 	return nil
 }

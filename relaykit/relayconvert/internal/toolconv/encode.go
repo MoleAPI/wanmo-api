@@ -71,7 +71,8 @@ func attachOpenAIChatRequest(request any, set Set, options *convmeta.Options) (a
 			}
 			diagnostics = append(diagnostics, schemaDiagnostics...)
 			target.Tools = append(target.Tools, dto.ToolCallRequest{
-				Type: "function",
+				Type:         "function",
+				CacheControl: definition.Function.CacheControl,
 				Function: dto.FunctionRequest{
 					Name:        definition.Function.Name,
 					Description: definition.Function.Description,
@@ -559,10 +560,11 @@ func attachClaudeRequest(request any, set Set, options *convmeta.Options) (any, 
 				return nil, diagnostics, fmt.Errorf("tools[%d].input_schema: function parameters must be a JSON object", index)
 			}
 			tools = append(tools, &dto.Tool{
-				Name:        definition.Function.Name,
-				Description: definition.Function.Description,
-				InputSchema: inputSchema,
-				Strict:      definition.Function.Strict,
+				Name:         definition.Function.Name,
+				Description:  definition.Function.Description,
+				InputSchema:  inputSchema,
+				Strict:       definition.Function.Strict,
+				CacheControl: definition.Function.CacheControl,
 			})
 		case KindWebSearch:
 			if set.Source == types.RelayFormatGemini {

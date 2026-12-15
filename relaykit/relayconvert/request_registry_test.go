@@ -1159,3 +1159,58 @@ func TestGeminiToOpenAIChatPreservesTextAlongsideToolCalls(t *testing.T) {
 		})
 	}
 }
+
+func TestClaudeChatRoundTripKeepsReasoningAndCacheControl(t *testing.T) {
+	ctx := context.Background()
+	var request dto.ClaudeRequest
+	require.NoError(t, kitutil.Unmarshal([]byte(`{
+		"model":"claude-test","max_tokens":256,"cache_control":{"type":"ephemeral","ttl":"1h"},
+		"system":[{"type":"text","text":"sys","cache_control":{"type":"ephemeral"}}],
+		"tools":[{"name":"lookup","input_schema":{"type":"object"},"cache_control":{"type":"ephemeral"}}],
+		"messages":[
+			{"role":"user","content":"weather"},
+			{"role":"assistant","content":[
+				{"type":"thinking","thinking":"look up","signature":"signed"},
+				{"type":"redacted_thinking","data":"encrypted"},
+				{"type":"text","text":"checking","cache_control":{"type":"ephemeral"}},
+				{"type":"tool_use","id":"call_1","name":"lookup","input":{"city":"Paris"},"cache_control":{"type":"ephemeral"}}
+			]},
+			{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":"19 C","cache_control":{"type":"ephemeral"}}]}
+		]
+	}`), &request))
+	chatResult, err := ConvertRequest(ctx, &convmeta.Values{}, types.RelayFormatOpenAI, &request)
+	require.NoError(t, err)
+	chat := chatResult.Value.(*dto.GeneralOpenAIRequest)
+	// Exercise the generic JSON decoding path used by a downstream gateway.
+	wire, err := kitutil.Marshal(chat)
+	require.NoError(t, err)
+	var replay dto.GeneralOpenAIRequest
+	require.NoError(t, kitutil.Unmarshal(wire, &replay))
+	claudeResult, err := ConvertRequest(ctx, &convmeta.Values{}, types.RelayFormatClaude, &replay)
+	require.NoError(t, err)
+	got := claudeResult.Value.(*dto.ClaudeRequest)
+	assert.JSONEq(t, string(request.CacheControl), string(got.CacheControl))
+	require.Len(t, got.ParseSystem(), 1)
+	assert.JSONEq(t, `{"type":"ephemeral"}`, string(got.ParseSystem()[0].CacheControl))
+	var tools []dto.Tool
+	wire, err = kitutil.Marshal(got.Tools)
+	require.NoError(t, err)
+	require.NoError(t, kitutil.Unmarshal(wire, &tools))
+	require.Len(t, tools, 1)
+	assert.JSONEq(t, `{"type":"ephemeral"}`, string(tools[0].CacheControl))
+	require.Len(t, got.Messages, 3)
+	assistant, err := got.Messages[1].ParseContent()
+	require.NoError(t, err)
+	require.Len(t, assistant, 4)
+	assert.Equal(t, "signed", assistant[0].Signature)
+	assert.Equal(t, "look up", *assistant[0].Thinking)
+	assert.Equal(t, "encrypted", assistant[1].Data)
+	assert.JSONEq(t, `{"type":"ephemeral"}`, string(assistant[2].CacheControl))
+	assert.Equal(t, "call_1", assistant[3].Id)
+	assert.JSONEq(t, `{"type":"ephemeral"}`, string(assistant[3].CacheControl))
+	result, err := got.Messages[2].ParseContent()
+	require.NoError(t, err)
+	require.Len(t, result, 1)
+	assert.Equal(t, "call_1", result[0].ToolUseId)
+	assert.JSONEq(t, `{"type":"ephemeral"}`, string(result[0].CacheControl))
+}

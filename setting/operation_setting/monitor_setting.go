@@ -9,6 +9,8 @@ import (
 )
 
 type MonitorSetting struct {
+	IMSWebhookURL                    string  `json:"ims_webhook_url"`
+	IMSWebhookSecret                 string  `json:"ims_webhook_secret"`
 	AutoTestChannelEnabled           bool    `json:"auto_test_channel_enabled"`
 	AutoTestChannelMinutes           float64 `json:"auto_test_channel_minutes"`
 	AutoTestDisabledChannelsOnly     bool    `json:"auto_test_disabled_channels_only"`
@@ -102,6 +104,31 @@ type MonitorSetting struct {
 	ProviderStallLanes         int   `json:"provider_stall_lanes"`
 	ProviderStallWindowSeconds int   `json:"provider_stall_window_seconds"`
 	ProviderStallUserIds       []int `json:"provider_stall_user_ids"`
+	// The model breaker pauses one model of a channel instead of the whole
+	// channel. Off, it only observes: it counts model faults, records the
+	// models that would have paused, and leaves the channel-level handling
+	// exactly as it was. On, it pauses confirmed models and escalates to the
+	// channel when several of them fail together.
+	ModelBreakerEnabled bool `json:"model_breaker_enabled"`
+	// Minutes between two runs of the paused model probe (it rides the channel
+	// test cycle, so a shorter value runs it on every cycle).
+	ModelHealthCheckMinutes int `json:"model_health_check_minutes"`
+	// Passing probes in a row that bring a paused model back.
+	ModelReenableProbePasses int `json:"model_reenable_probe_passes"`
+	// Paused models probed per run, earliest due first.
+	ModelProbeBudgetPerCycle int `json:"model_probe_budget_per_cycle"`
+	// Seconds after a recovery in which one model fault pauses it again.
+	ModelProbationSeconds int `json:"model_probation_seconds"`
+	// Wait before the probe after the first pause, doubling per strike up to
+	// the max.
+	ModelProbeBaseSeconds int `json:"model_probe_base_seconds"`
+	ModelProbeMaxSeconds  int `json:"model_probe_max_seconds"`
+	// Different requests failing in a row that make a model a pause candidate.
+	ModelFailureMinRequests int `json:"model_failure_min_requests"`
+	// Failure share over at least ModelFailureMinSamples requests in the
+	// window that makes a model a pause candidate.
+	ModelFailureRate       float64 `json:"model_failure_rate"`
+	ModelFailureMinSamples int     `json:"model_failure_min_samples"`
 }
 
 const (
@@ -160,6 +187,16 @@ var monitorSetting = MonitorSetting{
 	ProviderCooldownSeconds:          60,
 	ProviderStallLanes:               3,
 	ProviderStallWindowSeconds:       120,
+	ModelBreakerEnabled:              false,
+	ModelHealthCheckMinutes:          5,
+	ModelReenableProbePasses:         2,
+	ModelProbeBudgetPerCycle:         20,
+	ModelProbationSeconds:            900,
+	ModelProbeBaseSeconds:            300,
+	ModelProbeMaxSeconds:             21600,
+	ModelFailureMinRequests:          3,
+	ModelFailureRate:                 0.8,
+	ModelFailureMinSamples:           10,
 }
 
 func init() {
@@ -205,6 +242,46 @@ func ValidateChannelTestConcurrency(value string) error {
 	concurrency, err := strconv.Atoi(value)
 	if err != nil || concurrency < 1 || concurrency > MaxChannelTestConcurrency {
 		return fmt.Errorf("channel test concurrency must be between 1 and %d", MaxChannelTestConcurrency)
+	}
+	return nil
+}
+
+// modelBreakerIntOptions are the integer model breaker options and their
+// accepted range.
+var modelBreakerIntOptions = map[string][2]int{
+	"monitor_setting.model_health_check_minutes":   {1, 1440},
+	"monitor_setting.model_reenable_probe_passes":  {1, 10},
+	"monitor_setting.model_probe_budget_per_cycle": {0, 1000},
+	"monitor_setting.model_probation_seconds":      {0, 86400},
+	"monitor_setting.model_probe_base_seconds":     {30, 86400},
+	"monitor_setting.model_probe_max_seconds":      {30, 7 * 86400},
+	"monitor_setting.model_failure_min_requests":   {1, 100},
+	"monitor_setting.model_failure_min_samples":    {1, 10000},
+}
+
+// ValidateModelBreakerOption checks one monitor_setting.model_* option value.
+// Keys it does not know pass.
+func ValidateModelBreakerOption(key string, value string) error {
+	switch key {
+	case "monitor_setting.model_breaker_enabled":
+		if _, err := strconv.ParseBool(value); err != nil {
+			return fmt.Errorf("%s must be true or false", key)
+		}
+		return nil
+	case "monitor_setting.model_failure_rate":
+		rate, err := strconv.ParseFloat(value, 64)
+		if err != nil || rate <= 0 || rate > 1 {
+			return fmt.Errorf("%s must be above 0 and at most 1", key)
+		}
+		return nil
+	}
+	bounds, ok := modelBreakerIntOptions[key]
+	if !ok {
+		return nil
+	}
+	n, err := strconv.Atoi(value)
+	if err != nil || n < bounds[0] || n > bounds[1] {
+		return fmt.Errorf("%s must be between %d and %d", key, bounds[0], bounds[1])
 	}
 	return nil
 }

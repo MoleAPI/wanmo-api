@@ -70,7 +70,35 @@ func TestLoadTaskArtifactStoreConfigFallsBackToUpstream(t *testing.T) {
 	t.Setenv(TaskArtifactStoreS3PresignTTLEnv, "600")
 	config = LoadTaskArtifactStoreConfig()
 
-	assert.Equal(t, TaskArtifactStoreModeUpstream, config.Mode)
+	assert.Equal(t, TaskArtifactStoreModeS3, config.Mode)
 	assert.Equal(t, "https://objects.example.com", config.S3Endpoint)
 	assert.Equal(t, 600, config.S3PresignTTLSeconds)
+}
+
+func TestArtifactStoreDefaultsAndIncompleteCredentials(t *testing.T) {
+	t.Setenv(TaskArtifactStoreModeEnv, "upstream")
+	cfg := LoadTaskArtifactStoreConfig()
+	assert.Equal(t, "auto", cfg.S3Region)
+	assert.Equal(t, 7, cfg.RetentionDays)
+	assert.Equal(t, 30, cfg.MaxRetentionDays)
+	assert.Equal(t, 25<<20, cfg.ImageMaxBytes)
+	assert.Equal(t, 500<<20, cfg.VideoMaxBytes)
+	assert.Equal(t, 100<<20, cfg.AudioMaxBytes)
+	assert.Equal(t, 4, cfg.Concurrency)
+	assert.Equal(t, 1, cfg.PerUserConcurrency)
+	assert.Equal(t, 600, cfg.FetchTimeoutSeconds)
+	t.Setenv(TaskArtifactStoreModeEnv, "s3")
+	t.Setenv(TaskArtifactStoreS3EndpointEnv, "https://example.com")
+	t.Setenv(TaskArtifactStoreS3BucketEnv, "artifacts")
+	for _, pair := range [][2]string{{"", ""}, {"test-only", ""}, {"", "test-only"}} {
+		t.Setenv(TaskArtifactStoreS3AccessKeyEnv, pair[0])
+		t.Setenv(TaskArtifactStoreS3SecretKeyEnv, pair[1])
+		cfg = LoadTaskArtifactStoreConfig()
+		assert.Equal(t, "upstream", cfg.Mode)
+		assert.True(t, cfg.Degraded)
+	}
+	t.Setenv("TASK_ARTIFACT_STORE_CONCURRENCY", "0")
+	cfg = LoadTaskArtifactStoreConfig()
+	assert.Equal(t, "upstream", cfg.Mode)
+	assert.True(t, cfg.Degraded)
 }

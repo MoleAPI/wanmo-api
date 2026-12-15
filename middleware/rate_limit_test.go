@@ -4,8 +4,10 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -116,6 +118,97 @@ func TestRedisEmailVerificationRateLimiterPreservesResponseAndTTL(t *testing.T) 
 	key := redisIPRateLimitKey(EmailVerificationRateLimitMark, "192.0.2.30")
 	assert.True(t, redisServer.Exists(key))
 	assert.Equal(t, time.Duration(EmailVerificationDuration)*time.Second, redisServer.TTL(key))
+}
+
+func TestEmailRecipientRateLimit(t *testing.T) {
+	for _, store := range []string{"memory", "redis"} {
+		t.Run(store, func(t *testing.T) {
+			previousEnabled := common.RedisEnabled
+			common.RedisEnabled = false
+			t.Cleanup(func() { common.RedisEnabled = previousEnabled })
+			if store == "redis" {
+				useRateLimitMiniRedis(t)
+			}
+			router := gin.New()
+			require.NoError(t, router.SetTrustedProxies(nil))
+			send := func(c *gin.Context) { c.Status(http.StatusNoContent) }
+			router.GET("/verification", EmailRecipientRateLimit(), send)
+			router.GET("/reset_password", EmailRecipientRateLimit(), send)
+			name := "recipient." + store
+			for i, request := range []struct {
+				path, email string
+			}{
+				{"/verification", name + "+one@GMAIL.com"},
+				{"/reset_password", name + "@googlemail.com"},
+				{"/verification", name + "+two@gmail.com"},
+				{"/reset_password", name + "@gmail.com"},
+				{"/verification", name + "other@gmail.com"},
+			} {
+				response := performRateLimitRequest(router, request.path+"?email="+url.QueryEscape(request.email), "192.0.2."+strconv.Itoa(40+i)+":12345")
+				if i == 3 {
+					assert.Equal(t, http.StatusTooManyRequests, response.Code)
+					assert.Equal(t, "600", response.Header().Get("Retry-After"))
+				} else {
+					assert.Equal(t, http.StatusNoContent, response.Code)
+				}
+			}
+		})
+	}
+}
+
+func TestPasswordLoginCooldown(t *testing.T) {
+	for _, store := range []string{"memory", "redis", "redis-server"} {
+		t.Run(store, func(t *testing.T) {
+			ctx := context.Background()
+			previousEnabled, previousClient := common.RedisEnabled, common.RDB
+			common.RedisEnabled = false
+			t.Cleanup(func() { common.RedisEnabled, common.RDB = previousEnabled, previousClient })
+			var clock *miniredis.Miniredis
+			switch store {
+			case "redis":
+				clock, _ = useRateLimitMiniRedis(t)
+			case "redis-server":
+				addr := os.Getenv("TEST_AUTH_REDIS_ADDR")
+				if addr == "" {
+					t.Skip("TEST_AUTH_REDIS_ADDR is not set")
+				}
+				client := redis.NewClient(&redis.Options{Addr: addr})
+				t.Cleanup(func() { _ = client.Close() })
+				require.NoError(t, client.Ping(ctx).Err())
+				common.RedisEnabled, common.RDB = true, client
+			}
+			now := time.Now()
+			cooldown := func(attempt *passwordLoginAttempt, fail bool) time.Duration {
+				if store == "memory" {
+					return attempt.memoryCooldown(now, fail)
+				}
+				return attempt.cooldown(ctx, fail)
+			}
+			prefix := "test-login:" + common.NewRequestId()
+			attempt := &passwordLoginAttempt{pairKey: prefix + ":pair", ipKey: prefix + ":ip"}
+			for range 4 {
+				assert.Zero(t, cooldown(attempt, true))
+			}
+			assert.Greater(t, cooldown(attempt, true), 14*time.Minute)
+			assert.Greater(t, cooldown(attempt, false), 14*time.Minute)
+			other := &passwordLoginAttempt{pairKey: prefix + ":other", ipKey: attempt.ipKey}
+			assert.Zero(t, cooldown(other, false))
+			for i := range 15 {
+				other.pairKey = prefix + ":other:" + strconv.Itoa(i)
+				cooldown(other, true)
+			}
+			assert.Greater(t, cooldown(other, false), 29*time.Minute)
+			assert.Greater(t, cooldown(attempt, false), 29*time.Minute)
+			if clock != nil {
+				clock.FastForward(30 * time.Minute)
+			}
+			now = now.Add(30 * time.Minute)
+			if store != "redis-server" {
+				assert.Zero(t, cooldown(attempt, false))
+				assert.Zero(t, cooldown(attempt, true))
+			}
+		})
+	}
 }
 
 func TestRedisFixedWindowIsAtomicUnderConcurrency(t *testing.T) {

@@ -12,6 +12,7 @@ import (
 	"log"
 	"math"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -62,11 +63,11 @@ func persistCreemCustomerID(event *dto.CreemWebhookEvent) {
 
 	var userId int
 	var subOrder model.SubscriptionOrder
-	if err := model.DB.Where("trade_no = ?", referenceId).First(&subOrder).Error; err == nil {
+	if err := model.DB.Where("trade_no = ? AND payment_provider = ?", referenceId, model.PaymentProviderCreem).First(&subOrder).Error; err == nil {
 		userId = subOrder.UserId
 	} else {
 		topUp := model.GetTopUpByTradeNo(referenceId)
-		if topUp != nil {
+		if topUp != nil && topUp.PaymentProvider == model.PaymentProviderCreem {
 			userId = topUp.UserId
 		}
 	}
@@ -90,12 +91,7 @@ func generateCreemSignature(payload string, secret string) string {
 
 // 验证Creem webhook签名
 func verifyCreemSignature(payload string, signature string, secret string) bool {
-	if secret == "" {
-		logger.LogWarn(context.Background(), fmt.Sprintf("Creem webhook secret not configured test_mode=%t signature=%q body=%q", setting.CreemTestMode, signature, payload))
-		if setting.CreemTestMode {
-			logger.LogInfo(context.Background(), fmt.Sprintf("Creem webhook signature verification skipped reason=test_mode signature=%q body=%q", signature, payload))
-			return true
-		}
+	if secret == "" || signature == "" {
 		return false
 	}
 
@@ -104,6 +100,9 @@ func verifyCreemSignature(payload string, signature string, secret string) bool 
 }
 
 func RequestCreemPay(c fuego.ContextWithBody[dto.CreemPayRequest]) (*dto.Response[dto.CreemPayData], error) {
+	if !isCreemWebhookEnabled() {
+		return dto.Fail[dto.CreemPayData]("Online payment is disabled")
+	}
 	req, err := c.Body()
 	if err != nil {
 		return dto.Fail[dto.CreemPayData]("Invalid parameters")
@@ -222,23 +221,24 @@ func RequestCreemPay(c fuego.ContextWithBody[dto.CreemPayRequest]) (*dto.Respons
 		CreateTime:      time.Now().Unix(),
 		Status:          common.TopUpStatusPending,
 	}
-	err = topUp.Insert()
+	checkout, err := genCreemLink(dto.GinCtx(c).Request.Context(), referenceId, selectedProduct, user.Email, user.Username, customPriceCents)
 	if err != nil {
-		log.Printf("failed to create Creem order: %s", err.Error())
-		return dto.Fail[dto.CreemPayData]("Failed to create order")
-	}
-
-	// 创建支付链接，传入用户邮箱
-	checkoutUrl, err := genCreemLink(referenceId, selectedProduct, user.Email, user.Username, customPriceCents)
-	if err != nil {
-		log.Printf("failed to get Creem payment link: %s", err.Error())
 		return dto.Fail[dto.CreemPayData]("Failed to start payment")
+	}
+	topUp.PaymentCheckout = model.PaymentCheckout{
+		CheckoutID:        checkout.Id,
+		CheckoutCurrency:  selectedProduct.Currency,
+		CheckoutMode:      creemMode(),
+		CheckoutProductID: selectedProduct.ProductId,
+	}
+	if err := topUp.Insert(); err != nil {
+		return dto.Fail[dto.CreemPayData]("Failed to create order")
 	}
 
 	log.Printf("Creem order created - UserID: %d, OrderNo: %s, Product: %s, Quota: %d, PayAmount: %.2f, CustomPriceCents: %d", id, referenceId, selectedProduct.Name, payQuota, payAmount, customPriceCents)
 
 	return dto.Ok(dto.CreemPayData{
-		CheckoutUrl: checkoutUrl,
+		CheckoutUrl: checkout.CheckoutUrl,
 		OrderId:     referenceId,
 	})
 }
@@ -275,48 +275,26 @@ func creemAmountDiscount(amount float64) float64 {
 // 新的Creem Webhook结构体，匹配实际的webhook数据格式
 
 func CreemWebhook(c *gin.Context) {
-	// 读取body内容用于打印，同时保留原始数据供后续使用
-	bodyBytes, err := io.ReadAll(c.Request.Body)
-	if err != nil {
-		logger.LogError(c.Request.Context(), fmt.Sprintf("Creem webhook failed to read request body path=%q client_ip=%s error=%q", c.Request.RequestURI, c.ClientIP(), err.Error()))
+	if !isCreemWebhookConfigured() {
+		c.AbortWithStatus(http.StatusForbidden)
+		return
+	}
+	const bodyLimit = 256 << 10
+	bodyBytes, err := io.ReadAll(io.LimitReader(c.Request.Body, bodyLimit+1))
+	if err != nil || len(bodyBytes) > bodyLimit {
 		c.AbortWithStatus(http.StatusBadRequest)
 		return
 	}
-
-	// 获取签名头
 	signature := c.GetHeader(CreemSignatureHeader)
-
-	// 打印关键信息（避免输出完整敏感payload）
-	log.Printf("Creem Webhook - URI: %s", c.Request.RequestURI)
-	if setting.CreemTestMode {
-		log.Printf("Creem Webhook - Signature: %s , Body: %s", signature, bodyBytes)
-	} else if signature == "" {
-		log.Printf("Creem webhook missing signature header")
-		c.AbortWithStatus(http.StatusUnauthorized)
-		return
-	}
-
-	// 验证签名
 	if !verifyCreemSignature(string(bodyBytes), signature, setting.CreemWebhookSecret) {
-		logger.LogWarn(c.Request.Context(), fmt.Sprintf("Creem webhook signature verification failed path=%q client_ip=%s signature=%q body=%q", c.Request.RequestURI, c.ClientIP(), signature, string(bodyBytes)))
 		c.AbortWithStatus(http.StatusUnauthorized)
 		return
 	}
-
-	logger.LogInfo(c.Request.Context(), fmt.Sprintf("Creem webhook signature verification succeeded path=%q client_ip=%s", c.Request.RequestURI, c.ClientIP()))
-
-	// 重新设置body供后续的ShouldBindJSON使用
-	c.Request.Body = io.NopCloser(bytes.NewReader(bodyBytes))
-
-	// 解析新格式的webhook数据
 	var webhookEvent dto.CreemWebhookEvent
-	if err := c.ShouldBindJSON(&webhookEvent); err != nil {
-		logger.LogError(c.Request.Context(), fmt.Sprintf("Creem webhook parse failed path=%q client_ip=%s error=%q body=%q", c.Request.RequestURI, c.ClientIP(), err.Error(), string(bodyBytes)))
+	if err := common.Unmarshal(bodyBytes, &webhookEvent); err != nil {
 		c.AbortWithStatus(http.StatusBadRequest)
 		return
 	}
-
-	logger.LogInfo(c.Request.Context(), fmt.Sprintf("Creem webhook parse succeeded event_type=%s event_id=%s request_id=%s order_id=%s order_status=%s", webhookEvent.EventType, webhookEvent.Id, webhookEvent.Object.RequestId, webhookEvent.Object.Order.Id, webhookEvent.Object.Order.Status))
 
 	// 根据事件类型处理不同的webhook
 	switch webhookEvent.EventType {
@@ -326,15 +304,15 @@ func CreemWebhook(c *gin.Context) {
 		// Fires on the initial charge AND every recurring renewal. The initial
 		// charge is already handled by checkout.completed, so this path is the
 		// renewal driver (checkout.completed does not fire on auto-renewal).
-		handleSubscriptionPaid(c, &webhookEvent, string(bodyBytes))
+		handleSubscriptionPaid(c, &webhookEvent)
 	case "refund.created":
 		if webhookEvent.Object.Order.Type == "onetime" {
-			handleTopUpReversal(c, &webhookEvent, string(bodyBytes), false)
+			handleTopUpReversal(c, &webhookEvent, false)
 		} else {
-			handleSubscriptionTerminated(c, &webhookEvent, string(bodyBytes))
+			handleSubscriptionTerminated(c, &webhookEvent)
 		}
 	case "dispute.created":
-		handleTopUpReversal(c, &webhookEvent, string(bodyBytes), true)
+		handleTopUpReversal(c, &webhookEvent, true)
 	case "subscription.expired":
 		// subscription.canceled is deliberately NOT here. Creem fires it the
 		// moment a customer turns off auto-renewal, not at the end of the paid
@@ -342,17 +320,14 @@ func CreemWebhook(c *gin.Context) {
 		// one customer lost his plan 15 minutes after paying $20 because he
 		// switched off renewal straight away. Cancelling stops the NEXT charge;
 		// subscription.expired is the event that ends access.
-		handleSubscriptionTerminated(c, &webhookEvent, string(bodyBytes))
+		handleSubscriptionTerminated(c, &webhookEvent)
 	case "subscription.canceled":
 		// Logged, not acted on: the paid period runs to end_time and Creem simply
 		// will not charge again.
 		logger.LogInfo(c.Request.Context(), fmt.Sprintf("Creem subscription.canceled received (auto-renewal off, paid period left intact) event_id=%s sub_id=%s reference_id=%s customer=%s", webhookEvent.Id, webhookEvent.Object.Id, webhookEvent.Object.RequestId, webhookEvent.Object.Customer.Id))
 		c.Status(http.StatusOK)
 	default:
-		// Log the FULL raw payload for any event we don't handle yet, so the
-		// exact shape (e.g. subscription.active / past_due) is captured for
-		// follow-up instead of silently dropped.
-		logger.LogInfo(c.Request.Context(), fmt.Sprintf("Creem webhook ignored event event_type=%s event_id=%s body=%q", webhookEvent.EventType, webhookEvent.Id, string(bodyBytes)))
+		logger.LogInfo(c.Request.Context(), fmt.Sprintf("Creem webhook ignored event event_type=%s event_id=%s", webhookEvent.EventType, webhookEvent.Id))
 		c.Status(http.StatusOK)
 	}
 }
@@ -360,7 +335,7 @@ func CreemWebhook(c *gin.Context) {
 // handleSubscriptionTerminated ends a subscription when Creem reports a refund,
 // cancellation or expiry, so access stops with the money rather than running to
 // the original end_time.
-func handleSubscriptionTerminated(c *gin.Context, event *dto.CreemWebhookEvent, rawBody string) {
+func handleSubscriptionTerminated(c *gin.Context, event *dto.CreemWebhookEvent) {
 	persistCreemCustomerID(event)
 
 	referenceId := event.ReferenceID()
@@ -397,7 +372,7 @@ func handleSubscriptionTerminated(c *gin.Context, event *dto.CreemWebhookEvent, 
 		if errors.Is(err, model.ErrSubscriptionOrderNotFound) {
 			// Not mappable to a local user. Log the payload for reconciliation and
 			// 200 so Creem stops retrying.
-			logger.LogWarn(c.Request.Context(), fmt.Sprintf("Creem %s could not match user event_id=%s sub_id=%s reference_id=%s customer=%s body=%q", event.EventType, event.Id, event.Object.Id, referenceId, event.Object.Customer.Id, rawBody))
+			logger.LogWarn(c.Request.Context(), fmt.Sprintf("Creem %s could not match user event_id=%s sub_id=%s reference_id=%s customer=%s", event.EventType, event.Id, event.Object.Id, referenceId, event.Object.Customer.Id))
 			c.Status(http.StatusOK)
 			return
 		}
@@ -420,7 +395,7 @@ func handleSubscriptionTerminated(c *gin.Context, event *dto.CreemWebhookEvent, 
 // also locks the account: a chargeback on a prepaid API balance is a stolen
 // card or a customer keeping both the credits and the money, and neither gets
 // to keep making requests. A refund we issued ourselves only reverses credit.
-func handleTopUpReversal(c *gin.Context, event *dto.CreemWebhookEvent, rawBody string, dispute bool) {
+func handleTopUpReversal(c *gin.Context, event *dto.CreemWebhookEvent, dispute bool) {
 	ctx := c.Request.Context()
 	kind := "refund"
 	if dispute {
@@ -464,11 +439,11 @@ func handleTopUpReversal(c *gin.Context, event *dto.CreemWebhookEvent, rawBody s
 	matched := err == nil
 	switch {
 	case errors.Is(err, model.ErrReversalUnmatched):
-		logger.LogWarn(ctx, fmt.Sprintf("Creem %s could not match user event_id=%s order_id=%s transaction_id=%s customer=%s body=%q", kind, event.Id, in.OrderId, in.TransactionId, customerId, rawBody))
+		logger.LogWarn(ctx, fmt.Sprintf("Creem %s could not match user event_id=%s order_id=%s transaction_id=%s customer=%s", kind, event.Id, in.OrderId, in.TransactionId, customerId))
 		c.Status(http.StatusOK)
 		return
 	case errors.Is(err, model.ErrTopUpNotFound):
-		logger.LogWarn(ctx, fmt.Sprintf("Creem %s matched user but no top-up event_id=%s user_id=%d order_id=%s transaction_id=%s amount_paid=%d body=%q", kind, event.Id, res.UserId, in.OrderId, in.TransactionId, paid, rawBody))
+		logger.LogWarn(ctx, fmt.Sprintf("Creem %s matched user but no top-up event_id=%s user_id=%d order_id=%s transaction_id=%s amount_paid=%d", kind, event.Id, res.UserId, in.OrderId, in.TransactionId, paid))
 	case err != nil:
 		logger.LogError(ctx, fmt.Sprintf("Creem %s processing failed event_id=%s order_id=%s error=%q", kind, event.Id, in.OrderId, err.Error()))
 		c.AbortWithStatus(http.StatusInternalServerError)
@@ -516,7 +491,7 @@ func handleTopUpReversal(c *gin.Context, event *dto.CreemWebhookEvent, rawBody s
 
 // handleSubscriptionPaid extends a recurring subscription on each successful
 // Creem renewal charge. Idempotent (dedup on last_transaction_id in the model).
-func handleSubscriptionPaid(c *gin.Context, event *dto.CreemWebhookEvent, rawBody string) {
+func handleSubscriptionPaid(c *gin.Context, event *dto.CreemWebhookEvent) {
 	persistCreemCustomerID(event)
 
 	referenceId := event.ReferenceID()
@@ -550,7 +525,7 @@ func handleSubscriptionPaid(c *gin.Context, event *dto.CreemWebhookEvent, rawBod
 		if errors.Is(err, model.ErrSubscriptionOrderNotFound) {
 			// Could not map this renewal to a user/plan. Log the full payload for
 			// manual reconciliation and 200 so Creem stops retrying.
-			logger.LogWarn(c.Request.Context(), fmt.Sprintf("Creem subscription.paid could not match user event_id=%s sub_id=%s reference_id=%s customer=%s product=%s body=%q", event.Id, event.Object.Id, referenceId, event.Object.Customer.Id, event.Object.Product.Id, rawBody))
+			logger.LogWarn(c.Request.Context(), fmt.Sprintf("Creem subscription.paid could not match user event_id=%s sub_id=%s reference_id=%s customer=%s product=%s", event.Id, event.Object.Id, referenceId, event.Object.Customer.Id, event.Object.Product.Id))
 			c.Status(http.StatusOK)
 			return
 		}
@@ -617,10 +592,6 @@ func handleCheckoutCompleted(c *gin.Context, event *dto.CreemWebhookEvent) {
 		return
 	}
 
-	// Persist the Creem customer ID to the user row so we can call
-	// /v1/customers/billing later for per-user portal links. Best-effort - 	// we don't block the webhook on this.
-	persistCreemCustomerID(event)
-
 	// A checkout completes as "paid" even when a discount took the price to
 	// zero, and a discount code can be minted by anyone holding the merchant
 	// API key. The ledger settles on what was charged, never on the list price.
@@ -631,9 +602,17 @@ func handleCheckoutCompleted(c *gin.Context, event *dto.CreemWebhookEvent) {
 		return
 	}
 
-	// Try complete subscription order first
 	LockOrder(referenceId)
 	defer UnlockOrder(referenceId)
+	if order := model.GetSubscriptionOrderByTradeNo(referenceId); order != nil {
+		if order.PaymentProvider != model.PaymentProviderCreem ||
+			!creemCheckoutMatches(order.PaymentCheckout, order.Money, event) {
+			recordCheckoutRefused(c, "order_mismatch", referenceId, event)
+			c.Status(http.StatusOK)
+			return
+		}
+		persistCreemCustomerID(event)
+	}
 	if err := model.CompleteSubscriptionOrder(referenceId, common.GetJsonString(event), model.PaymentProviderCreem, ""); err == nil {
 		logger.LogInfo(c.Request.Context(), fmt.Sprintf("Creem subscription order processed successfully trade_no=%s creem_order_id=%s", referenceId, event.Object.Order.Id))
 		c.Status(http.StatusOK)
@@ -660,6 +639,17 @@ func handleCheckoutCompleted(c *gin.Context, event *dto.CreemWebhookEvent) {
 		c.AbortWithStatus(http.StatusBadRequest)
 		return
 	}
+
+	expected := topUp.ChargedMoney
+	if expected == 0 {
+		expected = topUp.Money
+	}
+	if topUp.PaymentProvider != model.PaymentProviderCreem || !creemCheckoutMatches(topUp.PaymentCheckout, expected, event) {
+		recordCheckoutRefused(c, "order_mismatch", referenceId, event)
+		c.Status(http.StatusOK)
+		return
+	}
+	persistCreemCustomerID(event)
 
 	if topUp.Status != common.TopUpStatusPending {
 		logger.LogInfo(c.Request.Context(), fmt.Sprintf("Creem topup order status is not pending, ignoring trade_no=%s status=%s creem_order_id=%s", referenceId, topUp.Status, event.Object.Order.Id))
@@ -710,9 +700,29 @@ func handleCheckoutCompleted(c *gin.Context, event *dto.CreemWebhookEvent) {
 
 // customPriceCents > 0 overrides the product's own price for this checkout
 // (Creem's pay-what-you-want field, in cents); 0 leaves the product price.
-func genCreemLink(referenceId string, product *dto.CreemProduct, email string, username string, customPriceCents int) (string, error) {
+func creemMode() string {
+	if setting.CreemTestMode {
+		return "test"
+	}
+	return "prod"
+}
+
+func creemCheckoutMatches(facts model.PaymentCheckout, money float64, event *dto.CreemWebhookEvent) bool {
+	if facts.CheckoutID == "" {
+		return true
+	}
+	checkout, order, product := event.Object, event.Object.Order, event.Object.Product
+	return checkout.Id == facts.CheckoutID &&
+		checkout.Status == "completed" && checkout.Mode == facts.CheckoutMode && order.Mode == facts.CheckoutMode &&
+		(product.Mode == "" || product.Mode == facts.CheckoutMode) &&
+		order.Id != "" && product.Id == facts.CheckoutProductID && order.Product == facts.CheckoutProductID &&
+		strings.EqualFold(order.Currency, facts.CheckoutCurrency) && strings.EqualFold(product.Currency, facts.CheckoutCurrency) &&
+		stripeAmountMatches(money, int64(order.Amount), 100)
+}
+
+func genCreemLink(ctx context.Context, referenceId string, product *dto.CreemProduct, email string, username string, customPriceCents int) (*dto.CreemCheckoutResponse, error) {
 	if setting.CreemApiKey == "" {
-		return "", fmt.Errorf("Creem API key not configured")
+		return nil, fmt.Errorf("Creem API key not configured")
 	}
 
 	// 根据测试模式选择 API 端点
@@ -743,54 +753,50 @@ func genCreemLink(referenceId string, product *dto.CreemProduct, email string, u
 	// 序列化请求数据
 	jsonData, err := common.Marshal(requestData)
 	if err != nil {
-		return "", fmt.Errorf("failed to marshal request data: %v", err)
+		return nil, fmt.Errorf("failed to marshal request data: %v", err)
 	}
 
 	// 创建 HTTP 请求
-	req, err := http.NewRequest("POST", apiUrl, bytes.NewBuffer(jsonData))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, apiUrl, bytes.NewReader(jsonData))
 	if err != nil {
-		return "", fmt.Errorf("failed to create HTTP request: %v", err)
+		return nil, fmt.Errorf("failed to create HTTP request: %v", err)
 	}
 
 	// 设置请求头
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("x-api-key", setting.CreemApiKey)
 
-	log.Printf("sending Creem payment request - URL: %s, ProductID: %s, UserEmail: %s, OrderNo: %s", apiUrl, product.ProductId, email, referenceId)
-
 	// 发送请求
 	client := &http.Client{
-		Timeout: 30 * time.Second,
+		Timeout:       30 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return "", fmt.Errorf("failed to send HTTP request: %v", err)
+		return nil, fmt.Errorf("failed to send HTTP request: %v", err)
 	}
 	defer resp.Body.Close()
 
 	// 读取响应
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, (64<<10)+1))
 	if err != nil {
-		return "", fmt.Errorf("failed to read response: %v", err)
+		return nil, fmt.Errorf("failed to read response: %v", err)
 	}
-
-	log.Printf("Creem API resp - status code: %d, resp: %s", resp.StatusCode, string(body))
 
 	// 检查响应状态
 	if resp.StatusCode/100 != 2 {
-		return "", fmt.Errorf("Creem API http status %d ", resp.StatusCode)
+		return nil, fmt.Errorf("Creem API http status %d ", resp.StatusCode)
 	}
 	// 解析响应
 	var checkoutResp dto.CreemCheckoutResponse
 	err = common.Unmarshal(body, &checkoutResp)
 	if err != nil {
-		return "", fmt.Errorf("failed to parse response: %v", err)
+		return nil, fmt.Errorf("failed to parse response: %v", err)
 	}
 
-	if checkoutResp.CheckoutUrl == "" {
-		return "", errors.New("Creem API resp no checkout url ")
+	if len(body) > 64<<10 || checkoutResp.Id == "" || !validHostedPaymentURL(checkoutResp.CheckoutUrl) {
+		return nil, errors.New("Creem API resp no checkout url ")
 	}
 
-	log.Printf("Creem payment link created - OrderNo: %s, PayLink: %s", referenceId, checkoutResp.CheckoutUrl)
-	return checkoutResp.CheckoutUrl, nil
+	return &checkoutResp, nil
 }

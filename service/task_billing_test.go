@@ -882,7 +882,7 @@ func TestRefundMidjourneyQuotaUsesLegacyChannelFallbackWithoutTokenAdjustment(t 
 // RefundTaskQuota tests
 // ===========================================================================
 
-func TestRefundTaskQuota_Wallet(t *testing.T) {
+func TestRefundTaskQuota_WalletSanitizesFailureLog(t *testing.T) {
 	truncate(t)
 	ctx := context.Background()
 
@@ -898,7 +898,8 @@ func TestRefundTaskQuota_Wallet(t *testing.T) {
 	task := makeTask(userID, channelID, preConsumed, tokenID, BillingSourceWallet, 0)
 	require.NoError(t, model.DB.Create(task).Error)
 
-	assert.True(t, RefundTaskQuota(ctx, task, "task failed: upstream error"))
+	const reason = "task failed at https://provider.internal/?token=sk-private"
+	assert.True(t, RefundTaskQuota(ctx, task, reason))
 
 	// User quota should increase by preConsumed
 	assert.Equal(t, initQuota+preConsumed, getUserQuota(t, userID))
@@ -917,6 +918,10 @@ func TestRefundTaskQuota_Wallet(t *testing.T) {
 	assert.Equal(t, model.LogTypeRefund, log.Type)
 	assert.Equal(t, preConsumed, log.Quota)
 	assert.Equal(t, "test-model", log.ModelName)
+	other, err := common.StrToMap(log.Other)
+	require.NoError(t, err)
+	assert.Equal(t, "The task failed. Please check the request and try again.", other["reason"])
+	assert.Equal(t, reason, other["admin_info"].(map[string]any)["upstream_message"])
 	assert.Zero(t, task.Quota)
 	assert.Zero(t, getTaskQuota(t, task.ID))
 }
@@ -1812,4 +1817,31 @@ func TestSettle_TokenRecalcFallsBackToCompletionTokens(t *testing.T) {
 			assert.Equal(t, testCase.wantQuota, task.Quota)
 		})
 	}
+}
+
+func TestFailedTaskReleasesSubscriptionModelRequest(t *testing.T) {
+	truncate(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.SubscriptionPreConsumeRecord{}, &model.UserSubscriptionModelUsage{}))
+	t.Cleanup(func() {
+		model.DB.Where("request_id = ?", "wave4-task-refund").Delete(&model.SubscriptionPreConsumeRecord{})
+		model.DB.Where("user_subscription_id = ?", 670004).Delete(&model.UserSubscriptionModelUsage{})
+	})
+	seedUser(t, 670004, 96)
+	require.NoError(t, model.DB.Create(&model.UserSubscription{Id: 670004, UserId: 670004, AmountTotal: 100, AmountUsed: 6, StartTime: 1, LastResetTime: 1}).Error)
+	require.NoError(t, model.DB.Create(&model.SubscriptionPreConsumeRecord{RequestId: "wave4-task-refund", UserId: 670004, UserSubscriptionId: 670004, CapKey: "test", PeriodKey: 1, PreConsumed: 10, WalletConsumed: 4, Status: "consumed"}).Error)
+	require.NoError(t, model.DB.Create(&model.UserSubscriptionModelUsage{UserSubscriptionId: 670004, CapKey: "test", PeriodKey: 1, QuotaUsed: 6, RequestCount: 1}).Error)
+	task := &model.Task{TaskID: "wave4-task-refund", UserId: 670004, Quota: 10, PrivateData: model.TaskPrivateData{BillingSource: BillingSourceSubscription, SubscriptionId: 670004, SubscriptionRequestID: "wave4-task-refund"}}
+	require.NoError(t, model.DB.Create(task).Error)
+	other := model.NewLogOther()
+	appendBillingInfo(&relaycommon.RelayInfo{RequestId: "wave4-task-refund", BillingSource: BillingSourceSubscription, SubscriptionId: 670004, SubscriptionPreConsumed: 10, SubscriptionAmountUsedAfterPreConsume: 10, SubscriptionAmountTotal: 100}, other)
+	assert.EqualValues(t, 4, other.Snapshot()["wallet_quota_deducted"])
+	assert.EqualValues(t, 6, other.Snapshot()["subscription_consumed"])
+
+	require.True(t, RefundTaskQuota(context.Background(), task, "failed"))
+	require.True(t, RefundTaskQuota(context.Background(), task, "failed"))
+	var usage model.UserSubscriptionModelUsage
+	require.NoError(t, model.DB.Where("user_subscription_id = ?", 670004).First(&usage).Error)
+	assert.Zero(t, usage.QuotaUsed)
+	assert.Zero(t, usage.RequestCount)
+	assert.Equal(t, 100, getUserQuota(t, 670004))
 }

@@ -2,6 +2,8 @@ package model
 
 import (
 	"math"
+	"reflect"
+	"slices"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
@@ -149,4 +151,99 @@ func TestCreditTopUpQuotaRespectsCeilingWithBonus(t *testing.T) {
 	var user User
 	require.NoError(t, DB.Where("id = ?", userId).First(&user).Error)
 	assert.Equal(t, startingQuota, user.Quota, "a rejected credit must leave the balance untouched")
+}
+
+func TestPublicTopUpBonusSettlementFallback(t *testing.T) {
+	for _, tc := range []struct {
+		base int
+		rate float64
+		want int
+	}{
+		{5, 0.1, 6}, {10, 0, 10}, {100, 1, 200},
+		{100, -1, 100}, {100, 1.01, 100}, {100, math.NaN(), 100},
+		{100, math.Inf(1), 100}, {common.MaxWalletQuota, 0.1, common.MaxWalletQuota},
+	} {
+		assert.Equal(t, tc.want, applyPublicTopUpBonus(tc.base, tc.rate))
+	}
+}
+
+func TestPaymentPricingSchemaUpgrade(t *testing.T) {
+	for _, dialect := range []common.DatabaseType{common.DatabaseTypeSQLite, common.DatabaseTypeMySQL, common.DatabaseTypePostgreSQL} {
+		t.Run(string(dialect), func(t *testing.T) {
+			db := useSettlementMatrixDB(t, dialect, &User{}, &TopUp{}, &Log{})
+			// Exercise a fresh schema and its second startup before testing an upgrade.
+			require.NoError(t, db.AutoMigrate(&User{}, &TopUp{}))
+			require.NoError(t, db.Migrator().DropTable(&TopUp{}, &User{}))
+			// Recreate wanmo-baseline-2026-11-28 fields, retaining indexes and constraints.
+			// The baseline predates checkout binding and credited quota.
+			for _, tc := range []struct {
+				value any
+				added []string
+			}{
+				{User{}, []string{"EnterpriseVerified"}},
+				{TopUp{}, []string{"PublicBonusRate", "NeedInvoice", "InvoiceFeeRate", "CreditedQuota", "PaymentCheckout"}},
+			} {
+				typ := reflect.TypeOf(tc.value)
+				fields := []reflect.StructField{}
+				for i := range typ.NumField() {
+					field := typ.Field(i)
+					if !slices.Contains(tc.added, field.Name) {
+						fields = append(fields, field)
+					}
+				}
+				legacy := reflect.New(reflect.StructOf(fields)).Interface()
+				stmt := &gorm.Statement{DB: db}
+				require.NoError(t, stmt.Parse(tc.value))
+				require.NoError(t, db.Table(stmt.Table).Migrator().CreateTable(legacy))
+			}
+			// Omit new fields when populating a database created by the released version.
+			user := User{Username: "upgrade-user", Password: "stored-hash", Quota: 12345, AffCode: "upgrade-aff"}
+			require.NoError(t, db.Omit("EnterpriseVerified").Create(&user).Error)
+			order := TopUp{UserId: user.Id, Amount: 10, Money: 10.5, TradeNo: "upgrade-trade", Status: common.TopUpStatusSuccess, PaymentProvider: PaymentProviderEpay}
+			require.NoError(t, db.Omit("PublicBonusRate", "NeedInvoice", "InvoiceFeeRate", "CreditedQuota", "CheckoutID", "CheckoutCurrency", "CheckoutMode", "CheckoutProductID").Create(&order).Error)
+			for range 2 {
+				require.NoError(t, db.AutoMigrate(&User{}, &TopUp{}))
+				var gotUser User
+				require.NoError(t, db.First(&gotUser, user.Id).Error)
+				assert.Equal(t, user.Quota, gotUser.Quota)
+				assert.Equal(t, user.Password, gotUser.Password)
+				assert.False(t, gotUser.EnterpriseVerified)
+				got := GetTopUpByTradeNo(order.TradeNo)
+				require.NotNil(t, got)
+				assert.Equal(t, order.Money, got.Money)
+				assert.Equal(t, order.Amount, got.Amount)
+				assert.Zero(t, got.PublicBonusRate)
+				assert.False(t, got.NeedInvoice)
+				assert.Zero(t, got.InvoiceFeeRate)
+				assert.True(t, db.Migrator().HasIndex(&TopUp{}, "TradeNo"))
+				assert.True(t, db.Migrator().HasIndex(&User{}, "Username"))
+			}
+			// Verify the added columns remain stable without rechecking legacy column types.
+			for _, tc := range []struct {
+				value   any
+				columns []string
+			}{
+				{User{}, []string{"Id", "EnterpriseVerified"}},
+				{TopUp{}, []string{"Id", "PublicBonusRate", "NeedInvoice", "InvoiceFeeRate"}},
+			} {
+				fields := []reflect.StructField{}
+				typ := reflect.TypeOf(tc.value)
+				for _, name := range tc.columns {
+					field, ok := typ.FieldByName(name)
+					require.True(t, ok)
+					fields = append(fields, field)
+				}
+				projection := reflect.New(reflect.StructOf(fields)).Interface()
+				stmt := &gorm.Statement{DB: db}
+				require.NoError(t, stmt.Parse(tc.value))
+				recorder := &migrationSQLRecorder{}
+				require.NoError(t, db.Session(&gorm.Session{Logger: recorder}).Table(stmt.Table).AutoMigrate(projection))
+				assert.Empty(t, recorder.schemaMutations())
+			}
+			duplicate := User{Username: user.Username, Password: "other", AffCode: "other"}
+			require.Error(t, db.Create(&duplicate).Error)
+			duplicateOrder := TopUp{TradeNo: order.TradeNo}
+			require.Error(t, db.Create(&duplicateOrder).Error)
+		})
+	}
 }

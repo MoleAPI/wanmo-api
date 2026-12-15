@@ -14,27 +14,31 @@ import (
 	"github.com/go-fuego/fuego"
 )
 
-// applyUserGroupRatio overlays the caller's per-group ratio overrides onto a
-// group-ratio map and returns the group they belong to. Anonymous callers get the
-// public ratios and an empty group, which is what every pricing surface then
-// filters by.
 // pricingCallerGroup is the only thing about a caller that shapes a pricing answer: the
 // group decides which lanes are visible and at which ratio. Anonymous callers have none.
 func pricingCallerGroup(c fuego.ContextNoBody) (string, bool) {
-	userId, exists := dto.GinCtx(c).Get("id")
-	if !exists {
+	ctx := dto.GinCtx(c)
+	userID := ctx.GetInt("id")
+	if userID == 0 {
 		return "", false
 	}
-	user, err := model.GetUserCache(userId.(int))
-	if err != nil {
-		return "", false
+	if _, exists := ctx.Get("group"); exists {
+		return ctx.GetString("group"), true
 	}
-	return user.Group, true
+	user, err := model.GetUserCache(userID)
+	group := ""
+	if err == nil {
+		group = user.Group
+	}
+	ctx.Set("group", group)
+	return group, true
 }
 
+// applyUserGroupRatio overlays the caller's per-group ratios without treating a
+// configured zero as a missing override.
 func applyUserGroupRatio(c fuego.ContextNoBody, groupRatio map[string]float64) string {
-	group, known := pricingCallerGroup(c)
-	if !known {
+	group, _ := pricingCallerGroup(c)
+	if group == "" {
 		return ""
 	}
 	for g := range groupRatio {
@@ -87,7 +91,7 @@ func GetPricing(c fuego.ContextNoBody) (dto.PricingData, error) {
 
 		return dto.PricingData{
 			Success:           true,
-			Data:              toPricingModels(pricing, groupRatio),
+			Data:              toPricingModels(pricing, groupRatio, newPublicPricingView(groupRatio, usableGroup)),
 			Vendors:           toPricingVendors(model.GetVendors()),
 			GroupRatio:        groupRatio,
 			UsableGroup:       usableGroup,
@@ -134,9 +138,10 @@ func modelIsFree(m model.Pricing, groupRatio map[string]float64) bool {
 	return false
 }
 
-func toPricingModels(src []model.Pricing, groupRatio map[string]float64) []dto.PricingModel {
+func toPricingModels(src []model.Pricing, groupRatio map[string]float64, public publicPricingView) []dto.PricingModel {
 	out := make([]dto.PricingModel, len(src))
 	for i, m := range src {
+		publicPrice, publicOffers := public.offers(m)
 		out[i] = dto.PricingModel{
 			ModelName:              m.ModelName,
 			Description:            m.Description,
@@ -162,6 +167,8 @@ func toPricingModels(src []model.Pricing, groupRatio map[string]float64) []dto.P
 			BillingExpr:            m.BillingExpr,
 			Online:                 m.Online,
 			IsFree:                 modelIsFree(m, groupRatio),
+			PublicPrice:            publicPrice,
+			PublicOffers:           publicOffers,
 		}
 	}
 	return out

@@ -38,6 +38,12 @@ export type AmountResponse = ApiResponse<string>
 export type PaymentResponse = ApiResponse<Record<string, unknown>> & {
   url?: string
 }
+export interface LanTuCheckout {
+  trade_no: string
+  pay_link: string
+  pay_link_kind: 'url' | 'qr_image' | 'qr_text'
+  pay_money: string
+}
 export type StripePaymentResponse = ApiResponse<{ pay_link: string }>
 export type AffiliateCodeResponse = ApiResponse<string>
 export type AffiliateTransferResponse = ApiResponse
@@ -134,6 +140,7 @@ export interface PaymentMethod {
   color?: string
   /** Minimum topup amount for this payment method */
   min_topup?: number
+  price_currency?: string
   /** Optional react-icons component name or safe icon URL */
   icon?: string
 }
@@ -160,6 +167,8 @@ export interface TopupInfo {
   enable_online_topup: boolean
   /** Whether Stripe topup is enabled */
   enable_stripe_topup: boolean
+  enable_lantu_topup?: boolean
+  lantu_min_topup?: number
   /** Available payment methods */
   pay_methods: PaymentMethod[]
   /** Minimum topup amount for online topup */
@@ -343,6 +352,7 @@ export interface TopupRecord {
   trade_no: string
   /** Payment method type */
   payment_method: string
+  payment_provider?: string
   /** Creation timestamp */
   create_time: number
   /** Completion timestamp */
@@ -364,4 +374,39 @@ export interface BillingHistoryResponse {
  */
 export interface CompleteOrderRequest {
   trade_no: string
+}
+
+export interface TopUpInvoiceDetails {
+  name: string
+  email: string
+  company: string
+  tax_id: string
+  address: string
+  city: string
+  state: string
+  postal_code: string
+  country: string
+}
+
+export interface TopUpInvoice {
+  system_name: string
+  invoice_no: string
+  invoice_url?: string
+  invoice_details: TopUpInvoiceDetails
+  customer_name: string
+  customer_email: string
+  customer_company: string
+  customer_tax_id: string
+  customer_address: string
+  trade_no: string
+  gateway_trade_no: string
+  payment_method: string
+  payment_provider: string
+  top_up_amount: string
+  credited_quota: string
+  paid_amount: string
+  created_at: string
+  completed_at: string
+  issued_at: string
+  can_edit: boolean
 }

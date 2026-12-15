@@ -20,6 +20,8 @@ type ResponsesUsageAccumulator struct {
 	usage          *dto.Usage
 	outputText     strings.Builder
 	imageCounter   relaycommon.ImageGenerationCallCounter
+	toolCounter    ResponsesToolCallCounter
+	vendorCounts   map[string]int
 	imageCommitted bool
 	started        bool
 	finished       bool
@@ -44,6 +46,9 @@ func (a *ResponsesUsageAccumulator) Observe(event *dto.ResponsesStreamResponse, 
 	case "response.completed", "response.done", "response.failed", "response.incomplete", "response.cancelled", "response.canceled":
 		if event.Response != nil {
 			ApplyResponsesUsage(a.usage, event.Response.Usage)
+			for i := range event.Response.Output {
+				a.toolCounter.Observe(a.info, &event.Response.Output[i], &i)
+			}
 			if a.outputText.Len() == 0 {
 				// Some upstreams carry the output only on the terminal event.
 				a.outputText.WriteString(relayconvert.ExtractOutputTextFromResponses(event.Response))
@@ -51,7 +56,11 @@ func (a *ResponsesUsageAccumulator) Observe(event *dto.ResponsesStreamResponse, 
 		}
 		// Vendor counts are cumulative on the terminal event and replace the
 		// web_search_call items counted from output_item.done.
-		a.info.ApplyVendorToolUsage(raw)
+		if a.info.VendorToolUsage != nil {
+			if counts := a.info.VendorToolUsage(raw); counts != nil {
+				a.vendorCounts = counts
+			}
+		}
 		if a.imageCommitted {
 			return
 		}
@@ -76,7 +85,7 @@ func (a *ResponsesUsageAccumulator) Observe(event *dto.ResponsesStreamResponse, 
 		}
 		switch event.Item.Type {
 		case dto.BuildInCallWebSearchCall, dto.BuildInCallFileSearchCall, dto.BuildInCallFunctionCall:
-			a.info.CountBillableToolCall(event.Item.Type, event.Item.Name)
+			a.toolCounter.Observe(a.info, event.Item, event.OutputIndex)
 		case dto.ResponsesOutputTypeImageGenerationCall:
 			if !a.imageCommitted {
 				a.imageCounter.Observe(event.Item, event.OutputIndex)
@@ -90,6 +99,9 @@ func (a *ResponsesUsageAccumulator) Finish() *dto.Usage {
 		return a.usage
 	}
 	a.finished = true
+	for name, count := range a.vendorCounts {
+		a.info.SetBillableToolCount(name, count)
+	}
 	// A final image item can already have reached the client before the stream
 	// disconnects, so completed tool usage is retained even without a terminal.
 	if !a.imageCommitted {
@@ -108,11 +120,77 @@ func (a *ResponsesUsageAccumulator) Finish() *dto.Usage {
 	if a.usage.PromptTokens == 0 && billsPrompt {
 		a.usage.PromptTokens = a.info.GetEstimatePromptTokens()
 	}
-	a.usage.TotalTokens = a.usage.PromptTokens + a.usage.CompletionTokens
+	total, clamp := common.QuotaRoundChecked(float64(max(a.usage.PromptTokens, 0)) + float64(max(a.usage.CompletionTokens, 0)))
+	a.usage.TotalTokens = total
+	noteQuotaClamp(a.info, clamp)
 	if a.usage.BillingUsage != nil {
 		a.usage.BillingUsage = dto.CloneBillingUsageWithEstimatedCompletion(a.usage.BillingUsage, a.usage.CompletionTokens)
 	}
 	return a.usage
+}
+
+// ResponsesToolCallCounter reconciles completed item events with terminal output.
+type ResponsesToolCallCounter struct {
+	seen      map[string]struct{}
+	positions map[responsesToolPosition]responsesToolIdentity
+}
+
+type responsesToolPosition struct {
+	itemType string
+	index    int
+}
+
+type responsesToolIdentity struct {
+	itemID, callID string
+}
+
+func (c *ResponsesToolCallCounter) Observe(info *relaycommon.RelayInfo, item *dto.ResponsesOutput, index *int) {
+	switch item.Type {
+	case dto.BuildInCallWebSearchCall, dto.BuildInCallFileSearchCall, dto.BuildInCallFunctionCall:
+	default:
+		return
+	}
+	switch item.Status {
+	case "queued", "in_progress", "searching":
+		return
+	}
+	if c.seen == nil {
+		c.seen = make(map[string]struct{})
+		c.positions = make(map[responsesToolPosition]responsesToolIdentity)
+	}
+	duplicate := false
+	if item.ID != "" {
+		key := "id:" + item.ID
+		_, duplicate = c.seen[key]
+		c.seen[key] = struct{}{}
+	}
+	if item.CallId != "" {
+		key := "call:" + item.CallId
+		_, seen := c.seen[key]
+		duplicate = duplicate || seen
+		c.seen[key] = struct{}{}
+	}
+	if index != nil && *index >= 0 {
+		key := responsesToolPosition{item.Type, *index}
+		previous, seen := c.positions[key]
+		// Some terminal snapshots omit earlier output. A different stable
+		// identity at the same position is a separate call.
+		identity := responsesToolIdentity{item.ID, item.CallId}
+		if seen && (previous.itemID == "" || item.ID == "" || previous.itemID == item.ID) &&
+			(previous.callID == "" || item.CallId == "" || previous.callID == item.CallId) {
+			duplicate = true
+			if identity.itemID == "" {
+				identity.itemID = previous.itemID
+			}
+			if identity.callID == "" {
+				identity.callID = previous.callID
+			}
+		}
+		c.positions[key] = identity
+	}
+	if !duplicate {
+		info.CountBillableToolCall(item.Type, item.Name)
+	}
 }
 
 // ObserveResponsesOutcome records the protocol outcome of one Responses event

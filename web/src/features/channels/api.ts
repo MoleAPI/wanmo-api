@@ -27,6 +27,7 @@ import { requireServerSuccess } from '@/lib/server-error-message'
 
 import type { PriorityMove, PriorityOrder } from './lib/channel-priority-order'
 import type { InferenceStatus } from './lib/inference-status'
+import type { ChannelModelHealth, ModelHealthAction } from './lib/model-health'
 import type {
   PluginCredentialSummary,
   PluginLoginInput,
@@ -203,6 +204,34 @@ export async function searchChannels(
 export async function getChannel(id: number): Promise<GetChannelResponse> {
   const res = await api.get(`/api/channel/${id}`)
   return res.data
+}
+
+export async function getChannelModelHealth(id: number, signal: AbortSignal) {
+  const response = await api.get<{
+    success: boolean
+    data: { models: ChannelModelHealth[]; history_available: boolean }
+  }>(
+    `/api/channel/${id}/model-health`,
+    channelActionConfig({
+      signal,
+      disableDuplicate: true,
+    })
+  )
+  return requireServerSuccess(response.data).data
+}
+
+export async function updateChannelModelHealth(
+  id: number,
+  model: string,
+  action: ModelHealthAction
+) {
+  const path = action === 'retest' ? 'retest' : 'status'
+  const response = await api.post(
+    `/api/channel/${id}/model/${path}`,
+    action === 'retest' ? { model } : { model, action },
+    channelActionConfig()
+  )
+  requireServerSuccess(response.data)
 }
 
 /**

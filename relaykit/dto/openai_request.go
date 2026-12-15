@@ -76,6 +76,7 @@ type GeneralOpenAIRequest struct {
 	PromptCacheKey       string          `json:"prompt_cache_key,omitempty"`
 	PromptCacheOptions   json.RawMessage `json:"prompt_cache_options,omitempty"`
 	PromptCacheRetention json.RawMessage `json:"prompt_cache_retention,omitempty"`
+	CacheControl         json.RawMessage `json:"cache_control,omitempty"`
 	LogitBias            json.RawMessage `json:"logit_bias,omitempty"`
 	Metadata             json.RawMessage `json:"metadata,omitempty"`
 	Prediction           json.RawMessage `json:"prediction,omitempty"`
@@ -413,10 +414,11 @@ func (r *GeneralOpenAIRequest) GetSystemRoleName() string {
 const CustomType = "custom"
 
 type ToolCallRequest struct {
-	ID       string          `json:"id,omitempty"`
-	Type     string          `json:"type"`
-	Function FunctionRequest `json:"function"`
-	Custom   json.RawMessage `json:"custom,omitempty"`
+	ID           string          `json:"id,omitempty"`
+	Type         string          `json:"type"`
+	Function     FunctionRequest `json:"function"`
+	Custom       json.RawMessage `json:"custom,omitempty"`
+	CacheControl json.RawMessage `json:"cache_control,omitempty"`
 	// Native is a complete vendor tool object sent instead of the fields
 	// above. Function has no omitempty, so a non-function tool would
 	// otherwise carry "function":{"name":""}, which vendor schemas with
@@ -501,8 +503,11 @@ type Message struct {
 	Prefix           *bool           `json:"prefix,omitempty"`
 	ReasoningContent *string         `json:"reasoning_content,omitempty"`
 	Reasoning        *string         `json:"reasoning,omitempty"`
+	ReasoningText    *string         `json:"reasoning_text,omitempty"`
+	ReasoningDetails json.RawMessage `json:"reasoning_details,omitempty"`
 	ToolCalls        json.RawMessage `json:"tool_calls,omitempty"`
 	ToolCallId       string          `json:"tool_call_id,omitempty"`
+	CacheControl     json.RawMessage `json:"cache_control,omitempty"`
 	// Tools carries Kimi K3 dynamic tool loading declarations on a system message.
 	// Same shape as the top-level tools array; passthrough-only for OpenAI-compatible upstreams.
 	Tools json.RawMessage `json:"tools,omitempty"`
@@ -660,13 +665,38 @@ const (
 )
 
 func (m *Message) GetReasoningContent() string {
-	if m.ReasoningContent == nil && m.Reasoning == nil {
-		return ""
+	for _, text := range []*string{m.ReasoningContent, m.Reasoning, m.ReasoningText} {
+		if text != nil && *text != "" {
+			return *text
+		}
 	}
-	if m.ReasoningContent != nil {
-		return *m.ReasoningContent
+	return ""
+}
+
+// NormalizeReasoningContentField uses the target provider's wire field while
+// keeping explicit empty values and opaque reasoning_details.
+func (m *Message) NormalizeReasoningContentField(field string) {
+	var text *string
+	for _, candidate := range []*string{m.ReasoningContent, m.Reasoning, m.ReasoningText} {
+		if candidate != nil {
+			text = candidate
+			if *text != "" {
+				break
+			}
+		}
 	}
-	return *m.Reasoning
+	if text == nil {
+		return
+	}
+	m.ReasoningContent, m.Reasoning, m.ReasoningText = nil, nil, nil
+	switch field {
+	case ReasoningFieldReasoning:
+		m.Reasoning = text
+	case ReasoningFieldText:
+		m.ReasoningText = text
+	default:
+		m.ReasoningContent = text
+	}
 }
 
 func (m *Message) GetPrefix() bool {
@@ -797,17 +827,11 @@ func (m *Message) ParseContent() []MediaContent {
 			continue
 		}
 
+		contentIndex := len(contentList)
 		switch contentType {
 		case ContentTypeText:
 			if text, ok := contentItem["text"].(string); ok {
-				part := MediaContent{
-					Type: ContentTypeText,
-					Text: text,
-				}
-				if cacheControl, ok := contentItem["cache_control"]; ok && cacheControl != nil {
-					part.CacheControl, _ = kitutil.Marshal(cacheControl)
-				}
-				contentList = append(contentList, part)
+				contentList = append(contentList, MediaContent{Type: ContentTypeText, Text: text})
 			}
 
 		case ContentTypeImageURL:
@@ -881,6 +905,9 @@ func (m *Message) ParseContent() []MediaContent {
 					},
 				})
 			}
+		}
+		if cacheControl := contentItem["cache_control"]; cacheControl != nil && len(contentList) > contentIndex {
+			contentList[contentIndex].CacheControl, _ = kitutil.Marshal(cacheControl)
 		}
 	}
 

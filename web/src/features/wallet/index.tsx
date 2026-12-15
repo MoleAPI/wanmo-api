@@ -27,6 +27,10 @@ import { getSelf } from '@/lib/api'
 import { AffiliateRewardsCard } from './components/affiliate-rewards-card'
 import { BillingHistoryDialog } from './components/dialogs/billing-history-dialog'
 import { CreemConfirmDialog } from './components/dialogs/creem-confirm-dialog'
+import {
+  LanTuPaymentDialog,
+} from './components/dialogs/lantu-payment-dialog'
+import { useLanTuPayment } from './hooks/use-lantu-payment'
 import { PaymentConfirmDialog } from './components/dialogs/payment-confirm-dialog'
 import { TransferDialog } from './components/dialogs/transfer-dialog'
 import { RechargeFormCard } from './components/recharge-form-card'
@@ -133,6 +137,8 @@ export function Wallet(props: WalletProps) {
     }
   }, [])
 
+  const lantu = useLanTuPayment()
+
   useEffect(() => {
     fetchUser()
   }, [fetchUser])
@@ -185,13 +191,17 @@ export function Wallet(props: WalletProps) {
 
     try {
       // Validate minimum topup
-      const minTopup = getMinTopupAmount(topupInfo)
+      const minTopup =
+        method.type === PAYMENT_TYPES.LANTU
+          ? (topupInfo?.lantu_min_topup ?? 1)
+          : getMinTopupAmount(topupInfo)
       if (topupAmount < minTopup) {
         return
       }
 
       // Calculate payment amount and show confirmation dialog
-      await calculatePaymentAmount(topupAmount, method.type)
+      const quoted = await calculatePaymentAmount(topupAmount, method.type)
+      if (method.type === PAYMENT_TYPES.LANTU && quoted <= 0) return
       setConfirmDialogOpen(true)
     } finally {
       setPaymentLoading(null)
@@ -202,20 +212,25 @@ export function Wallet(props: WalletProps) {
   const handlePaymentConfirm = async () => {
     if (!selectedPaymentMethod) return
 
-    const success = isNowPaymentsPayment(selectedPaymentMethod.type)
-      ? await processNowPaymentsPayment(topupAmount)
-      : isDeloPayPayment(selectedPaymentMethod.type)
-      ? await processDeloPayPayment(topupAmount)
-      : await dispatchSelectedPayment(
-          selectedPaymentMethod,
-          topupAmount,
-          selectedWaffoMethodIndex,
-          {
-            regular: processPayment,
-            waffo: processWaffoPayment,
-            waffoPancake: processWaffoPancakePayment,
-          }
-        )
+    let success: boolean
+    if (selectedPaymentMethod.type === PAYMENT_TYPES.LANTU) {
+      success = await lantu.start(topupAmount)
+    } else if (isNowPaymentsPayment(selectedPaymentMethod.type)) {
+      success = await processNowPaymentsPayment(topupAmount)
+    } else if (isDeloPayPayment(selectedPaymentMethod.type)) {
+      success = await processDeloPayPayment(topupAmount)
+    } else {
+      success = await dispatchSelectedPayment(
+        selectedPaymentMethod,
+        topupAmount,
+        selectedWaffoMethodIndex,
+        {
+          regular: processPayment,
+          waffo: processWaffoPayment,
+          waffoPancake: processWaffoPancakePayment,
+        }
+      )
+    }
 
     if (success) {
       setConfirmDialogOpen(false)
@@ -377,10 +392,17 @@ export function Wallet(props: WalletProps) {
           waffoProcessing ||
           pancakeProcessing ||
           nowPaymentsProcessing ||
-          deloPayProcessing
+          deloPayProcessing ||
+          lantu.processing
         }
         discountRate={getDiscountRate()}
         usdExchangeRate={effectiveUsdExchangeRate}
+      />
+
+      <LanTuPaymentDialog
+        checkout={lantu.checkout}
+        onClose={lantu.close}
+        onPaid={fetchUser}
       />
 
       <TransferDialog

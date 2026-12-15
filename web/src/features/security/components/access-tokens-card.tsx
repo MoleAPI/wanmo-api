@@ -44,6 +44,7 @@ import {
   SheetTitle,
 } from '@/components/ui/sheet'
 import { SecureVerificationDialog } from '@/features/auth/secure-verification'
+import { AccessTokenRotationDialog } from '@/features/profile/components/access-token-rotation-dialog'
 import { AuditLogViewer } from '@/features/usage-logs/audit/components/audit-log-viewer'
 import { toIntlLocale } from '@/i18n/languages'
 
@@ -73,6 +74,8 @@ export function AccessTokensCard() {
     AccessToken | 'legacy' | null
   >(null)
   const [editTarget, setEditTarget] = useState<AccessToken | null>(null)
+  const [rotationTarget, setRotationTarget] = useState<AccessToken | null>(null)
+  const [replacementFor, setReplacementFor] = useState<AccessToken | null>(null)
   // undefined shows every access record; a token ref opens the viewer on it.
   const [records, setRecords] = useState<{ tokenRef?: string } | null>(null)
   const catalog = access.catalog.data
@@ -97,6 +100,26 @@ export function AccessTokensCard() {
     setRevokeTarget(null)
     if (target === 'legacy') await access.revokeLegacy()
     else await access.revoke(target.id)
+  }
+
+  const confirmRotation = async () => {
+    const target = rotationTarget
+    if (!target || access.pending || !catalog || atLimit) return
+    setRotationTarget(null)
+    if (
+      await access.create({
+        name: target.name,
+        scopes: target.scopes,
+        expires_at: target.expires_at,
+      })
+    ) {
+      setReplacementFor(target)
+    }
+  }
+
+  const closeToken = () => {
+    access.clearCreatedToken()
+    setReplacementFor(null)
   }
 
   let content: ReactNode
@@ -189,6 +212,12 @@ export function AccessTokensCard() {
                   now={now}
                   disabled={access.pending}
                   canEdit={!!catalog}
+                  canRotate={
+                    !!catalog &&
+                    !atLimit &&
+                    (token.expires_at === 0 || token.expires_at * 1000 > now)
+                  }
+                  onRotate={setRotationTarget}
                   onEdit={setEditTarget}
                   onShowRecords={(target) =>
                     setRecords({ tokenRef: target.token_ref })
@@ -262,9 +291,22 @@ export function AccessTokensCard() {
       {access.createdToken && (
         <AccessTokenDialog
           token={access.createdToken}
-          onClose={access.clearCreatedToken}
+          onClose={closeToken}
+          onRevokeOld={
+            replacementFor
+              ? () => {
+                  closeToken()
+                  setRevokeTarget(replacementFor)
+                }
+              : undefined
+          }
         />
       )}
+      <AccessTokenRotationDialog
+        target={rotationTarget}
+        onClose={() => setRotationTarget(null)}
+        onConfirm={() => void confirmRotation()}
+      />
       <SecureVerificationDialog {...access.verificationDialogProps} />
       <ConfirmDialog
         open={revokeTarget !== null}
@@ -272,9 +314,20 @@ export function AccessTokensCard() {
           if (!open && !access.pending) setRevokeTarget(null)
         }}
         title={t('Revoke')}
-        desc={t(
-          'Revoke this access token? Scripts using it stop working immediately.'
-        )}
+        desc={
+          <div className='space-y-2'>
+            {revokeTarget && revokeTarget !== 'legacy' && (
+              <p className='break-all'>
+                {revokeTarget.name} · nap_…{revokeTarget.token_hint}
+              </p>
+            )}
+            <p>
+              {t(
+                'Revoke this access token? Scripts using it stop working immediately.'
+              )}
+            </p>
+          </div>
+        }
         confirmText={t('Revoke')}
         destructive
         isLoading={access.pending}

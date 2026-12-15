@@ -9,3 +9,5 @@ var NowPaymentsMinTopUp = 1
 var NowPaymentsFeePaidByUser = false
 var NowPaymentsIsFixedRate = false
 var NowPaymentsSubscriptionEnabled = false
+
+var NowPaymentsCurrency = "USD"

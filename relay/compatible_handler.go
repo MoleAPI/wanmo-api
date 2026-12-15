@@ -12,6 +12,7 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/relay/channel"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relay/helper"
@@ -23,6 +24,7 @@ import (
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/samber/lo"
+	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 
 	"github.com/gin-gonic/gin"
@@ -230,6 +232,7 @@ func TextHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types
 			applySystemPromptIfNeeded(c, info, req)
 		}
 
+		relaycommon.NormalizeChatReasoningHistory(convertedRequest, info.ChannelSetting)
 		jsonData, err := common.Marshal(convertedRequest)
 		if err != nil {
 			return types.NewError(err, types.ErrorCodeJsonMarshalFailed, types.ErrOptionWithSkipRetry())
@@ -293,6 +296,8 @@ func TextHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types
 		requestBody = body
 	}
 
+	var usage any
+	var newApiErr *types.NewAPIError
 	var httpResp *http.Response
 	resp, err := adaptor.DoRequest(c, info, requestBody)
 	if err != nil {
@@ -303,31 +308,130 @@ func TextHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types
 
 	if resp != nil {
 		httpResp = resp.(*http.Response)
-		info.IsStream = info.IsStream || strings.HasPrefix(httpResp.Header.Get("Content-Type"), "text/event-stream")
-		if httpResp.StatusCode != http.StatusOK {
-			newApiErr := service.RelayErrorHandler(c.Request.Context(), httpResp, false)
-			// reset status code 重置状态码
-			service.ResetStatusCode(newApiErr, statusCodeMappingStr)
-			return newApiErr
-		}
 	}
-
-	usage, newApiErr := adaptor.DoResponse(c, httpResp, info)
+	if httpResp != nil && httpResp.StatusCode != http.StatusOK {
+		upstreamErr := service.RelayErrorHandler(c.Request.Context(), httpResp, false)
+		var retried bool
+		usage, newApiErr, retried = retryChatCompatibility(c, info, adaptor, requestBody, upstreamErr)
+		if !retried {
+			newApiErr = upstreamErr
+		}
+	} else {
+		if httpResp != nil {
+			info.IsStream = info.IsStream || isResponsesEventStreamContentType(httpResp.Header.Get("Content-Type"))
+		}
+		usage, newApiErr = adaptor.DoResponse(c, httpResp, info)
+	}
 	if newApiErr != nil {
 		// reset status code 重置状态码
 		service.ResetStatusCode(newApiErr, statusCodeMappingStr)
 		return newApiErr
 	}
 
-	var containAudioTokens = usage.(*dto.Usage).CompletionTokenDetails.AudioTokens > 0 || usage.(*dto.Usage).PromptTokensDetails.AudioTokens > 0
+	chatUsage, ok := usage.(*dto.Usage)
+	if !ok || chatUsage == nil {
+		return types.NewErrorWithStatusCode(errors.New("missing chat usage"), types.ErrorCodeBadResponse, http.StatusBadGateway)
+	}
+	var containAudioTokens = chatUsage.CompletionTokenDetails.AudioTokens > 0 || chatUsage.PromptTokensDetails.AudioTokens > 0
 	var containsAudioRatios = ratio_setting.ContainsAudioRatio(info.OriginModelName) || ratio_setting.ContainsAudioCompletionRatio(info.OriginModelName)
 
 	if containAudioTokens && containsAudioRatios {
-		service.PostAudioConsumeQuota(c, info, usage.(*dto.Usage), nil)
+		service.PostAudioConsumeQuota(c, info, chatUsage, nil)
 	} else {
-		service.PostTextConsumeQuota(c, info, usage.(*dto.Usage), nil)
+		service.PostTextConsumeQuota(c, info, chatUsage, nil)
 	}
 	return nil
+}
+
+// retryChatCompatibility replays only known pre-generation rejections once.
+func retryChatCompatibility(c *gin.Context, info *relaycommon.RelayInfo, adaptor channel.Adaptor, body io.Reader, upstreamErr *types.NewAPIError) (any, *types.NewAPIError, bool) {
+	if upstreamErr.StatusCode != http.StatusBadRequest || c.Writer.Written() || c.Request.Context().Err() != nil ||
+		info.RelayMode != relayconstant.RelayModeChatCompletions || info.RelayFormat != types.RelayFormatOpenAI ||
+		info.ChannelSetting.PassThroughBodyEnabled || model_setting.GetGlobalSettings().PassThroughRequestEnabled {
+		return nil, nil, false
+	}
+	switch info.ChannelType {
+	case constant.ChannelTypeOpenAI, constant.ChannelTypeAzure, constant.ChannelTypeNewAPI, constant.ChannelTypeSub2API:
+	default:
+		return nil, nil, false
+	}
+	message := upstreamErr.Error()
+	offSpelling := strings.Contains(message, `Invalid option: expected one of "off"|"low"|"medium"|"high"|"xhigh"|"max"`)
+	responsesTools := strings.Contains(message, "Function tools with reasoning_effort are not supported for ") &&
+		strings.Contains(message, "in /v1/chat/completions.") && strings.Contains(message, "use /v1/responses")
+	replayable, ok := body.(common.ReplayableBody)
+	if !ok || (!offSpelling && !responsesTools) {
+		return nil, nil, false
+	}
+	reader, err := replayable.NewReader()
+	if err != nil {
+		return nil, nil, false
+	}
+	defer reader.Close()
+	data, err := io.ReadAll(reader)
+	if err != nil {
+		return nil, nil, false
+	}
+	if offSpelling && gjson.GetBytes(data, "reasoning_effort").String() == "none" {
+		data, err = sjson.SetBytes(data, "reasoning_effort", "off")
+		if err != nil {
+			return nil, nil, false
+		}
+		if apiErr := requestplugin.Egress(c, info, data); apiErr != nil {
+			return nil, apiErr, true
+		}
+		retryBody, closer, err := relaycommon.NewOutboundJSONBody(data)
+		if err != nil {
+			return nil, types.NewError(err, types.ErrorCodeConvertRequestFailed), true
+		}
+		defer closer.Close()
+		response, err := adaptor.DoRequest(c, info, retryBody)
+		if err != nil {
+			return nil, types.NewOpenAIError(err, types.ErrorCodeDoRequestFailed, http.StatusBadGateway), true
+		}
+		resp, ok := response.(*http.Response)
+		if !ok || resp == nil {
+			return nil, types.NewErrorWithStatusCode(errors.New("invalid compatibility retry response"), types.ErrorCodeBadResponse, http.StatusBadGateway), true
+		}
+		if resp.StatusCode != http.StatusOK {
+			return nil, service.RelayErrorHandler(c.Request.Context(), resp, false), true
+		}
+		info.IsStream = info.IsStream || isResponsesEventStreamContentType(resp.Header.Get("Content-Type"))
+		usage, apiErr := adaptor.DoResponse(c, resp, info)
+		return usage, apiErr, true
+	}
+	if !responsesTools {
+		return nil, nil, false
+	}
+	var request dto.GeneralOpenAIRequest
+	if err := common.Unmarshal(data, &request); err != nil || request.ReasoningEffort == "none" {
+		return nil, nil, false
+	}
+	// Responses cannot replay Claude signatures or portable Chat reasoning text.
+	// Keep the original chat retry path when that history would be lost.
+	for _, history := range request.Messages {
+		if history.GetReasoningContent() != "" || len(history.ReasoningDetails) > 0 {
+			return nil, nil, false
+		}
+	}
+	functionTools := len(gjson.GetBytes(data, "functions").Array()) > 0
+	for _, tool := range request.Tools {
+		functionTools = functionTools || tool.Type == "function" || tool.Type == ""
+	}
+	if !functionTools {
+		return nil, nil, false
+	}
+	result, err := service.ConvertRequest(c, info, types.RelayFormatOpenAIResponses, &request)
+	if err != nil {
+		return nil, nil, false
+	}
+	responses, ok := result.Value.(*dto.OpenAIResponsesRequest)
+	if !ok {
+		return nil, nil, false
+	}
+	// The replay carries the overrides from the first attempt.
+	usage, apiErr := relayResponsesRequest(c, info, adaptor, responses, true, "")
+	return usage, apiErr, true
 }
 
 // isForceStreamEligibleOpenAI decides whether a non-streaming OpenAI-format

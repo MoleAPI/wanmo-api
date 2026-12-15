@@ -1166,7 +1166,7 @@ func TestTaskAdaptorPreservesSoraVideoResponseFields(t *testing.T) {
 					"provider_payload":{"task_id":"upstream-task-id","items":[{"enabled":false,"count":0,"value":null}]},
 					"seconds":8,"resolution":"720p","aspect_ratio":"16:9",
 					"reference_images":["https://cdn.example/reference.png"],
-					"error":{"code":"provider_error","message":"provider rejected request","detail":{"retryable":false}}
+					"error":{"code":"provider_error","message":"provider rejected request at https://provider.internal/?key=sk-private","detail":{"retryable":false}}
 				}`),
 			}
 			rendered, err := adaptor.ConvertToOpenAIVideo(task)
@@ -1199,8 +1199,16 @@ func TestTaskAdaptorPreservesSoraVideoResponseFields(t *testing.T) {
 			assert.Equal(t, "720p", fields["resolution"])
 			assert.Equal(t, "16:9", fields["aspect_ratio"])
 			assert.Equal(t, []any{"https://cdn.example/reference.png"}, fields["reference_images"])
+			if tc.status == model.TaskStatusFailure {
+				assert.Equal(t, map[string]any{
+					"code": "task_failed", "message": "The task failed. Please check the request and try again.",
+				}, fields["error"])
+				assert.NotContains(t, string(rendered), "provider.internal")
+				assert.NotContains(t, string(rendered), "sk-private")
+				return
+			}
 			assert.Equal(t, map[string]any{
-				"code": "provider_error", "message": "provider rejected request",
+				"code": "provider_error", "message": "provider rejected request at https://provider.internal/?key=sk-private",
 				"detail": map[string]any{"retryable": false},
 			}, fields["error"])
 		})
@@ -1228,7 +1236,7 @@ func TestTaskAdaptorRejectsNonObjectOpenAIVideoRendererOutput(t *testing.T) {
 	}
 }
 
-func TestTaskAdaptorPreservesOpenAIVideoFailureSlotsAndOwnsLifecycle(t *testing.T) {
+func TestTaskAdaptorSanitizesOpenAIVideoFailureAndOwnsLifecycle(t *testing.T) {
 	source := strings.Replace(mockPlugin, `render: function(ctx, task) { return {id: task.task_id, status: "completed"}; }`, `render: function() { return {id:"provider", object:"provider", model:"provider-model", status:"completed", progress:100, created_at:99, completed_at:20, error:{code:"provider_error",message:"provider rejected request"}}; }`, 1)
 	plugin, err := pluginruntime.NewRegistry().Register(source, pluginruntime.Options{})
 	require.NoError(t, err)
@@ -1245,7 +1253,7 @@ func TestTaskAdaptorPreservesOpenAIVideoFailureSlotsAndOwnsLifecycle(t *testing.
 	rendered, err := adaptor.ConvertToOpenAIVideo(task)
 
 	require.NoError(t, err)
-	assert.JSONEq(t, `{"id":"task_public","object":"video","model":"origin-model","status":"failed","progress":0,"created_at":10,"error":{"message":"provider rejected request","code":"provider_error"}}`, string(rendered))
+	assert.JSONEq(t, `{"id":"task_public","object":"video","model":"origin-model","status":"failed","progress":0,"created_at":10,"error":{"message":"The task failed. Please check the request and try again.","code":"task_failed"}}`, string(rendered))
 }
 
 func TestTaskAdaptorBoundsNativeUsageBeforeQuotaCalculation(t *testing.T) {

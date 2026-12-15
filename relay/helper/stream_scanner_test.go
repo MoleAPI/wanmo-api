@@ -27,6 +27,26 @@ type headerCommitWriter struct {
 	once          sync.Once
 }
 
+func TestSanitizeUpstreamStreamError(t *testing.T) {
+	for _, tc := range []struct{ event, raw, want string }{
+		{"", `{"type":"error","error":{"message":"sk-private https://provider.internal"}}`, `"type":"error"`},
+		{"response.failed", `{"type":"response.failed","response":{"error":{"message":"sk-private provider.internal"}}}`, `"status":"failed"`},
+		{"", `{"choices":[{"delta":{"content":"provider.internal"}}]}`, `"content":"provider.internal"`},
+	} {
+		t.Run(tc.raw, func(t *testing.T) {
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			data := publicStreamError(c, tc.event, []byte(tc.raw))
+			assert.Contains(t, string(data), tc.want)
+			if strings.Contains(tc.raw, "sk-private") {
+				assert.NotContains(t, string(data), "sk-private")
+				assert.NotContains(t, string(data), "provider.internal")
+			} else {
+				assert.Equal(t, tc.raw, string(data))
+			}
+		})
+	}
+}
+
 func (w *headerCommitWriter) WriteHeader(code int) {
 	// Let the scanner start while the first keepalive snapshots the headers.
 	w.once.Do(func() { close(w.headerStarted) })

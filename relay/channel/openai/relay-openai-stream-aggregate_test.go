@@ -68,9 +68,9 @@ data: [DONE]
 // Reasoning must stay in its own field: folding it into content ships raw
 // chain-of-thought to every client that reads only `content`.
 func TestAggregateKeepsReasoningSeparateFromContent(t *testing.T) {
-	sse := `data: {"id":"chatcmpl-2","choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":"thinking "}}]}
+	sse := `data: {"id":"chatcmpl-2","choices":[{"index":0,"delta":{"role":"assistant","reasoning_text":"thinking "}}]}
 
-data: {"choices":[{"index":0,"delta":{"reasoning_content":"hard"}}]}
+data: {"choices":[{"index":0,"delta":{"reasoning_content":"hard","reasoning_details":[{"type":"thinking","thinking":"thinking hard","signature":"signed"}]}}]}
 
 data: {"choices":[{"index":0,"delta":{"content":"answer"}}]}
 
@@ -83,6 +83,7 @@ data: [DONE]
 	assert.Equal(t, "answer", out.Choices[0].Message.StringContent())
 	require.NotNil(t, out.Choices[0].Message.ReasoningContent)
 	assert.Equal(t, "thinking hard", *out.Choices[0].Message.ReasoningContent)
+	assert.JSONEq(t, `[{"type":"thinking","thinking":"thinking hard","signature":"signed"}]`, string(out.Choices[0].Message.ReasoningDetails))
 }
 
 // Arguments arrive split at arbitrary points, including mid-JSON-token, so the

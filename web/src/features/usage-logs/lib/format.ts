@@ -160,9 +160,27 @@ export function hasToolSurcharge(other: LogOtherData | null): boolean {
   )
 }
 
-/**
- * Parse the 'other' field from JSON string to object
- */
+export function getAdminUpstreamError(
+  other: LogOtherData | null
+): string | undefined {
+  const error =
+    other?.admin_info?.upstream_message ?? other?.admin_info?.upstream_error
+  return typeof error === 'string' ? error.trim() || undefined : undefined
+}
+
+export function getImageTokenBreakdown(other: LogOtherData): {
+  input: number
+  output: number
+} {
+  const input = other.image_input_tokens ?? other.image_output ?? 0
+  const output = other.image_output_tokens ?? 0
+  return {
+    input: Number.isFinite(input) && input > 0 ? input : 0,
+    output: Number.isFinite(output) && output > 0 ? output : 0,
+  }
+}
+
+/** Parse the JSON log metadata. */
 export function parseLogOther(other: string): LogOtherData | null {
   if (!other) return null
   try {
@@ -536,7 +554,8 @@ const AUDIT_TEMPLATES: Record<string, string> = {
   'user.reset_passkey': 'Reset the user passkey',
   'user.oauth_unbind': 'Removed an OAuth binding for the user',
   'read.user_list': 'Listed user accounts (page {{page}}, {{count}} returned)',
-  'read.user_search': 'Searched user accounts for {{keyword}} ({{count}} matched)',
+  'read.user_search':
+    'Searched user accounts for {{keyword}} ({{count}} matched)',
   'read.log_search': "Searched all users' request logs ({{count}} returned)",
   // System settings
   'option.update': 'Updated system setting {{key}}',

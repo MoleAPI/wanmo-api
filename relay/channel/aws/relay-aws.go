@@ -1,6 +1,7 @@
 package aws
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -178,12 +179,14 @@ func doAwsClientRequest(c *gin.Context, info *relaycommon.RelayInfo, a *Adaptor,
 
 // buildAwsRequestBody prepares the payload for AWS requests, applying passthrough rules when enabled.
 func buildAwsRequestBody(c *gin.Context, info *relaycommon.RelayInfo, awsClaudeReq any) ([]byte, error) {
+	var body []byte
+	var err error
 	if model_setting.GetGlobalSettings().PassThroughRequestEnabled || info.ChannelSetting.PassThroughBodyEnabled {
-		storage, err := common.GetBodyStorage(c)
-		if err != nil {
-			return nil, errors.Wrap(err, "get request body for pass-through fail")
+		storage, storageErr := common.GetBodyStorage(c)
+		if storageErr != nil {
+			return nil, errors.Wrap(storageErr, "get request body for pass-through fail")
 		}
-		body, err := storage.Bytes()
+		body, err = storage.Bytes()
 		if err != nil {
 			return nil, errors.Wrap(err, "get request body bytes fail")
 		}
@@ -198,9 +201,19 @@ func buildAwsRequestBody(c *gin.Context, info *relaycommon.RelayInfo, awsClaudeR
 				return nil, errors.Wrap(err, "pass-through unmarshal request body fail")
 			}
 		}
-		return data.Bytes(), nil
+		body = data.Bytes()
+	} else {
+		body, err = common.Marshal(awsClaudeReq)
+		if err != nil {
+			return nil, err
+		}
 	}
-	return common.Marshal(awsClaudeReq)
+	filtered, closer, err := relaycommon.FilterModelSamplingBody(bytes.NewReader(body), info)
+	if err != nil {
+		return nil, err
+	}
+	defer closer.Close()
+	return io.ReadAll(filtered)
 }
 
 func getAwsRegionPrefix(awsRegionId string) string {

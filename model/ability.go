@@ -11,6 +11,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/notify"
+	"github.com/QuantumNous/new-api/pkg/channelprobe"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 
 	"github.com/samber/lo"
@@ -30,13 +31,15 @@ type Ability struct {
 
 type AbilityWithChannel struct {
 	Ability
-	ChannelType int `json:"channel_type"`
+	ChannelType    int     `json:"channel_type"`
+	ChannelStatus  int     `json:"-"`
+	ChannelSetting *string `json:"-"`
 }
 
 func GetAllEnableAbilityWithChannels() ([]AbilityWithChannel, error) {
 	var abilities []AbilityWithChannel
 	err := DB.Table("abilities").
-		Select("abilities.*, channels.type as channel_type").
+		Select("abilities.*, channels.type as channel_type, channels.status as channel_status, channels.setting as channel_setting").
 		Joins("left join channels on abilities.channel_id = channels.id").
 		Where("abilities.enabled = ?", true).
 		Scan(&abilities).Error
@@ -48,7 +51,7 @@ func GetAllEnableAbilityWithChannels() ([]AbilityWithChannel, error) {
 func GetAllAbilityWithChannels() ([]AbilityWithChannel, error) {
 	var abilities []AbilityWithChannel
 	err := DB.Table("abilities").
-		Select("abilities.*, channels.type as channel_type").
+		Select("abilities.*, channels.type as channel_type, channels.status as channel_status, channels.setting as channel_setting").
 		Joins("left join channels on abilities.channel_id = channels.id").
 		Scan(&abilities).Error
 	return abilities, err
@@ -346,6 +349,7 @@ func identityFilterRequiresKey(filters []dto.ChannelFilter) bool {
 func (channel *Channel) AddAbilities(tx *gorm.DB) error {
 	models_ := strings.Split(channel.Models, ",")
 	groups_ := strings.Split(channel.Group, ",")
+	probeState := channelprobe.StateFromOtherInfo(channel.OtherInfo)
 	abilitySet := make(map[string]struct{})
 	abilities := make([]Ability, 0, len(models_))
 	for _, model := range models_ {
@@ -359,7 +363,7 @@ func (channel *Channel) AddAbilities(tx *gorm.DB) error {
 				Group:     group,
 				Model:     model,
 				ChannelId: channel.Id,
-				Enabled:   channel.Status == common.ChannelStatusEnabled,
+				Enabled:   channel.Status == common.ChannelStatusEnabled && !probeState.IsBlocked(model),
 				Priority:  channel.Priority,
 				Weight:    uint(channel.GetWeight()),
 				Tag:       channel.Tag,
@@ -405,6 +409,16 @@ func (channel *Channel) UpdateAbilities(tx *gorm.DB) error {
 			}
 		}()
 	}
+	// The stored probe state decides which models stay routed: the channel
+	// passed in may come from an edit form that carries no other_info.
+	var stored Channel
+	if err := tx.Select("other_info").First(&stored, channel.Id).Error; err != nil {
+		if isNewTx {
+			tx.Rollback()
+		}
+		return err
+	}
+	probeState := channelprobe.StateFromOtherInfo(stored.OtherInfo)
 
 	// First delete all abilities of this channel
 	err := tx.Where("channel_id = ?", channel.Id).Delete(&Ability{}).Error
@@ -431,7 +445,7 @@ func (channel *Channel) UpdateAbilities(tx *gorm.DB) error {
 				Group:     group,
 				Model:     model,
 				ChannelId: channel.Id,
-				Enabled:   channel.Status == common.ChannelStatusEnabled,
+				Enabled:   channel.Status == common.ChannelStatusEnabled && !probeState.IsBlocked(model),
 				Priority:  channel.Priority,
 				Weight:    uint(channel.GetWeight()),
 				Tag:       channel.Tag,
@@ -460,20 +474,75 @@ func (channel *Channel) UpdateAbilities(tx *gorm.DB) error {
 	return nil
 }
 
+// UpdateAbilityStatus disables every ability of the channel, or enables the
+// abilities of the models its probe state does not block.
 func UpdateAbilityStatus(channelId int, status bool) error {
-	err := DB.Model(&Ability{}).Where("channel_id = ?", channelId).Select("enabled").Update("enabled", status).Error
+	var err error
+	if status {
+		var channel Channel
+		err = DB.Select("id", "status", "other_info").First(&channel, channelId).Error
+		if err == nil {
+			err = DB.Transaction(func(tx *gorm.DB) error {
+				return syncChannelAbilityStatus(tx, &channel, channelprobe.StateFromOtherInfo(channel.OtherInfo))
+			})
+		}
+	} else {
+		err = DB.Model(&Ability{}).Where("channel_id = ?", channelId).Select("enabled").Update("enabled", false).Error
+	}
 	if err == nil {
 		notify.MarkDirty("ability_status")
 	}
 	return err
 }
 
+// UpdateAbilityStatusByTag is UpdateAbilityStatus for every channel of a tag.
 func UpdateAbilityStatusByTag(tag string, status bool) error {
-	err := DB.Model(&Ability{}).Where("tag = ?", tag).Select("enabled").Update("enabled", status).Error
+	var err error
+	if status {
+		var channels []*Channel
+		err = DB.Select("id", "status", "other_info").Where("tag = ?", tag).Find(&channels).Error
+		if err == nil {
+			err = DB.Transaction(func(tx *gorm.DB) error {
+				for _, channel := range channels {
+					if err := syncChannelAbilityStatus(tx, channel, channelprobe.StateFromOtherInfo(channel.OtherInfo)); err != nil {
+						return err
+					}
+				}
+				return nil
+			})
+		}
+	} else {
+		err = DB.Model(&Ability{}).Where("tag = ?", tag).Select("enabled").Update("enabled", false).Error
+	}
 	if err == nil {
 		notify.MarkDirty("ability_status_tag")
 	}
 	return err
+}
+
+// syncChannelAbilityStatus sets each ability of the channel to whether it may
+// route: the channel is enabled and its probe state does not block the model.
+// Run it inside a transaction; it writes the enabled models before the
+// blocked ones.
+func syncChannelAbilityStatus(tx *gorm.DB, channel *Channel, state channelprobe.State) error {
+	abilities := tx.Model(&Ability{}).Where("channel_id = ?", channel.Id).Select("enabled")
+	if channel.Status != common.ChannelStatusEnabled {
+		return abilities.Update("enabled", false).Error
+	}
+	if err := abilities.Update("enabled", true).Error; err != nil {
+		return err
+	}
+	blocked := make([]string, 0)
+	for modelName := range state.Models {
+		if state.IsBlocked(modelName) {
+			blocked = append(blocked, modelName)
+		}
+	}
+	if len(blocked) == 0 {
+		return nil
+	}
+	return tx.Model(&Ability{}).Where("channel_id = ? AND model IN ?", channel.Id, blocked).
+		Select("enabled").Update("enabled", false).Error
 }
 
 func UpdateAbilityByTag(tag string, newTag *string, priority *int64, weight *uint) error {

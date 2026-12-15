@@ -201,6 +201,10 @@ export function getMinTopupAmount(topupInfo: TopupInfo | null): number {
     return DEFAULT_MIN_TOPUP
   }
 
+  if (topupInfo.enable_lantu_topup && !topupInfo.enable_online_topup) {
+    return topupInfo.lantu_min_topup || DEFAULT_MIN_TOPUP
+  }
+
   if (topupInfo.enable_online_topup) {
     return topupInfo.min_topup
   }

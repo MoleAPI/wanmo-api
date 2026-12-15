@@ -2029,7 +2029,7 @@ func TestImageProtocolOverridesPreservePluginJSONOrder(t *testing.T) {
 // An asynchronous vendor task is polled inside the request until it is
 // terminal; a failure and the protocol timeout become OpenAI error envelopes
 // while the durable task stays with the background poller.
-func TestServeTaskPluginImageProtocolWaitsForAsynchronousTask(t *testing.T) {
+func TestServeTaskPluginImageProtocolWaitsForAsynchronousTaskAndSanitizesFailure(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
 		terminal    model.TaskStatus
@@ -2038,7 +2038,7 @@ func TestServeTaskPluginImageProtocolWaitsForAsynchronousTask(t *testing.T) {
 		wantMessage string
 	}{
 		{"success", model.TaskStatusSuccess, http.StatusOK, "", ""},
-		{"failure", model.TaskStatusFailure, http.StatusBadRequest, "image_generation_failed", "DataInspectionFailed"},
+		{"failure", model.TaskStatusFailure, http.StatusBadRequest, "image_generation_failed", "blocked by the provider's safety policy"},
 		{"timeout", "", http.StatusGatewayTimeout, "task_timeout", "still running"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -2082,23 +2082,23 @@ func TestServeTaskPluginImageProtocolWaitsForAsynchronousTask(t *testing.T) {
 	}
 }
 
-// Submission failures use the OpenAI error envelope and surface a DashScope
-// {code, message} failure body as a readable vendor message.
-func TestServeTaskPluginImageProtocolSubmissionErrorUsesOpenAIEnvelope(t *testing.T) {
+// Submission failures keep the OpenAI envelope and use a gateway-owned message.
+func TestServeTaskPluginImageProtocolSanitizesSubmissionError(t *testing.T) {
 	pinned := imageProtocolTestEndpoint(t)
 	c, recorder := newImageProtocolTestContext("")
 	deps := pluginProtocolTestDeps()
 	deps.submit = func(*gin.Context, *relaycommon.RelayInfo) (*taskSubmissionOutcome, *dto.TaskError) {
-		return nil, service.TaskErrorWrapper(errors.New(`{"code":"InvalidParameter","message":"n must be 1","request_id":"r"}`), "fail_to_fetch_task", http.StatusBadRequest)
+		return nil, service.TaskErrorWrapper(errors.New(`{"code":"InvalidParameter","message":"n must be 1 at https://provider.internal/?key=sk-private","request_id":"r"}`), "fail_to_fetch_task", http.StatusBadRequest)
 	}
 	serveTaskPluginImageProtocol(c, pinned, deps)
 	require.Equal(t, http.StatusBadRequest, recorder.Code)
 	var response map[string]any
 	require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &response))
 	errorBody := response["error"].(map[string]any)
-	assert.Equal(t, "InvalidParameter", errorBody["code"])
+	assert.Equal(t, "invalid_parameter_value", errorBody["code"])
 	assert.Equal(t, "invalid_request_error", errorBody["type"])
-	assert.Contains(t, errorBody["message"], "n must be 1")
+	assert.Contains(t, errorBody["message"], "only supports n=1")
+	assert.NotContains(t, errorBody["message"], "provider.internal")
 	assert.NotContains(t, errorBody["message"], "request_id")
 }
 

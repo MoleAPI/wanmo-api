@@ -64,10 +64,11 @@ func extractOpenAIChatRequest(request any) (any, Set, error) {
 				Kind:      KindFunction,
 				Execution: ExecutionClient,
 				Function: &Function{
-					Name:        tool.Function.Name,
-					Description: tool.Function.Description,
-					Parameters:  tool.Function.Parameters,
-					Strict:      tool.Function.Strict,
+					Name:         tool.Function.Name,
+					Description:  tool.Function.Description,
+					Parameters:   tool.Function.Parameters,
+					Strict:       tool.Function.Strict,
+					CacheControl: tool.CacheControl,
 				},
 			})
 			continue
@@ -510,10 +511,11 @@ func decodeClaudeDefinition(raw json.RawMessage) (Definition, error) {
 			Name:      strings.TrimSpace(kitutil.Interface2String(tool["name"])),
 			Raw:       cloneRaw(raw),
 			Function: &Function{
-				Name:        strings.TrimSpace(kitutil.Interface2String(tool["name"])),
-				Description: kitutil.Interface2String(tool["description"]),
-				Parameters:  kitutil.ObjectMember(raw, "input_schema"),
-				Strict:      boolPointer(tool, "strict"),
+				Name:         strings.TrimSpace(kitutil.Interface2String(tool["name"])),
+				Description:  kitutil.Interface2String(tool["description"]),
+				Parameters:   kitutil.ObjectMember(raw, "input_schema"),
+				CacheControl: kitutil.ObjectMember(raw, "cache_control"),
+				Strict:       boolPointer(tool, "strict"),
 			},
 		}, nil
 	}

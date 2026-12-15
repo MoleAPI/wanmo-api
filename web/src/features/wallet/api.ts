@@ -17,11 +17,16 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { api } from '@/lib/api'
+import {
+  createServerError,
+  requireServerSuccess,
+} from '@/lib/server-error-message'
 
 import type {
   RedemptionRequest,
   PaymentRequest,
   AmountRequest,
+  LanTuCheckout,
   AffiliateTransferRequest,
   ApiResponse,
   TopupInfoResponse,
@@ -32,6 +37,8 @@ import type {
   AffiliateCodeResponse,
   AffiliateTransferResponse,
   BillingHistoryResponse,
+  TopUpInvoice,
+  TopUpInvoiceDetails,
   CompleteOrderRequest,
   CreemPaymentRequest,
   CreemPaymentResponse,
@@ -91,6 +98,34 @@ export async function calculateAmount(
 /**
  * Calculate payment amount for Stripe payment
  */
+export async function calculateLanTuAmount(
+  request: AmountRequest
+): Promise<AmountResponse> {
+  const res = await api.post('/api/user/lantu/amount', request, {
+    skipBusinessError: true,
+  } as Record<string, unknown>)
+  return res.data
+}
+
+export async function requestLanTuPayment(
+  amount: number,
+  client: 'native' | 'h5'
+): Promise<ApiResponse<LanTuCheckout>> {
+  const res = await api.post('/api/user/lantu/pay', { amount, client }, {
+    skipBusinessError: true,
+  } as Record<string, unknown>)
+  return res.data
+}
+
+export async function getLanTuOrderStatus(
+  tradeNo: string
+): Promise<ApiResponse<{ status: string }>> {
+  const res = await api.get('/api/user/lantu/status', {
+    params: { trade_no: tradeNo },
+  })
+  return res.data
+}
+
 export async function calculateStripeAmount(
   request: AmountRequest
 ): Promise<AmountResponse> {
@@ -123,7 +158,8 @@ export async function requestPayment(
   } as Record<string, unknown>)
   return {
     ...res.data,
-    url: res.data.url || (res as unknown as { url?: string }).url,
+    data: res.data.data?.params ?? res.data.data,
+    url: res.data.data?.url ?? res.data.url,
   }
 }
 
@@ -325,4 +361,62 @@ export async function completeOrder(
 ): Promise<ApiResponse> {
   const res = await api.post('/api/user/topup/complete', request)
   return res.data
+}
+
+export async function getTopUpInvoice(id: number): Promise<TopUpInvoice> {
+  const response = await api.get<ApiResponse<TopUpInvoice>>(
+    `/api/user/topup/${id}/invoice`,
+    {
+      params: { format: 'json' },
+    }
+  )
+  const payload = requireServerSuccess(response.data)
+  if (!payload.data) throw createServerError(payload, 'Receipt not found')
+  return payload.data
+}
+
+export async function updateTopUpInvoice(
+  id: number,
+  details: TopUpInvoiceDetails
+): Promise<void> {
+  const response = await api.put(`/api/user/topup/${id}/invoice`, details)
+  requireServerSuccess(response.data)
+}
+
+export async function downloadTopUpInvoice(
+  id: number,
+  invoiceNo: string
+): Promise<void> {
+  const response = await api.get(`/api/user/topup/${id}/invoice`, {
+    params: { download: 1 },
+    responseType: 'blob',
+  })
+  const contentType = response.headers['content-type']
+  if (
+    typeof contentType !== 'string' ||
+    !contentType.includes('application/pdf')
+  ) {
+    let payload: unknown = response.data
+    if (response.data instanceof Blob) {
+      try {
+        payload = JSON.parse(await response.data.text())
+      } catch {
+        // Keep the original response as the error source.
+      }
+    }
+    throw createServerError(payload, 'Unable to download receipt')
+  }
+  const disposition = response.headers['content-disposition']
+  const match =
+    typeof disposition === 'string'
+      ? disposition.match(/filename="?([^";]+)"?/i)
+      : null
+  const url = URL.createObjectURL(response.data)
+  const link = document.createElement('a')
+  link.href = url
+  link.download = match?.[1] || `receipt-${invoiceNo}.pdf`
+  document.body.append(link)
+  link.click()
+  link.remove()
+  setTimeout(() => URL.revokeObjectURL(url), 0)
 }

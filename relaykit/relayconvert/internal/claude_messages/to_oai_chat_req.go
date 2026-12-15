@@ -3,6 +3,7 @@ package claudemessages
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/QuantumNous/new-api/relaykit/dto"
@@ -28,8 +29,9 @@ type openRouterRequestReasoning struct {
 
 func ClaudeMessagesRequestToOpenAIChat(ctx context.Context, claudeRequest dto.ClaudeRequest, info convmeta.Meta) (*dto.GeneralOpenAIRequest, error) {
 	openAIRequest := dto.GeneralOpenAIRequest{
-		Model:       claudeRequest.Model,
-		Temperature: claudeRequest.Temperature,
+		Model:        claudeRequest.Model,
+		Temperature:  claudeRequest.Temperature,
+		CacheControl: claudeRequest.CacheControl,
 	}
 	if claudeRequest.MaxTokens != nil {
 		openAIRequest.MaxTokens = kitutil.GetPointer(*claudeRequest.MaxTokens)
@@ -105,7 +107,8 @@ func ClaudeMessagesRequestToOpenAIChat(ctx context.Context, claudeRequest dto.Cl
 	openAITools := make([]dto.ToolCallRequest, 0)
 	for _, claudeTool := range tools {
 		openAITool := dto.ToolCallRequest{
-			Type: "function",
+			Type:         "function",
+			CacheControl: claudeTool.CacheControl,
 			Function: dto.FunctionRequest{
 				Name:        claudeTool.Name,
 				Description: claudeTool.Description,
@@ -131,7 +134,9 @@ func ClaudeMessagesRequestToOpenAIChat(ctx context.Context, claudeRequest dto.Cl
 					Role: "system",
 				}
 				isOpenRouterClaude := isOpenRouter && strings.HasPrefix(convmeta.UpstreamModelName(info), "anthropic/claude")
-				if isOpenRouterClaude {
+				if isOpenRouterClaude || slices.ContainsFunc(systems, func(block dto.ClaudeMediaMessage) bool {
+					return len(block.CacheControl) > 0
+				}) {
 					systemMediaMessages := make([]dto.MediaContent, 0, len(systems))
 					for _, system := range systems {
 						message := dto.MediaContent{
@@ -174,6 +179,7 @@ func ClaudeMessagesRequestToOpenAIChat(ctx context.Context, claudeRequest dto.Cl
 				return nil, err
 			}
 			var toolCalls []dto.ToolCallRequest
+			var thinkingBlocks []dto.ClaudeMediaMessage
 			mediaMessages := make([]dto.MediaContent, 0, len(content))
 
 			for blockIndex, mediaMsg := range content {
@@ -204,13 +210,14 @@ func ClaudeMessagesRequestToOpenAIChat(ctx context.Context, claudeRequest dto.Cl
 						continue
 					}
 					mediaMessages = append(mediaMessages, dto.MediaContent{
-						Type:     "image_url",
-						ImageUrl: &dto.MessageImageUrl{Url: url},
+						Type:         "image_url",
+						CacheControl: mediaMsg.CacheControl,
+						ImageUrl:     &dto.MessageImageUrl{Url: url},
 					})
 				case "document":
 					if mediaMsg.Source != nil && mediaMsg.Source.Type == "text" {
 						// A plain-text document keeps its content as a Chat text part.
-						mediaMessages = append(mediaMessages, dto.MediaContent{Type: "text", Text: kitutil.Interface2String(mediaMsg.Source.Data)})
+						mediaMessages = append(mediaMessages, dto.MediaContent{Type: "text", Text: kitutil.Interface2String(mediaMsg.Source.Data), CacheControl: mediaMsg.CacheControl})
 						continue
 					}
 					if mediaMsg.Source == nil || mediaMsg.Source.Type != "base64" || mediaMsg.Source.MediaType != "application/pdf" {
@@ -227,16 +234,24 @@ func ClaudeMessagesRequestToOpenAIChat(ctx context.Context, claudeRequest dto.Cl
 						continue
 					}
 					mediaMessages = append(mediaMessages, dto.MediaContent{
-						Type: dto.ContentTypeFile,
+						Type:         dto.ContentTypeFile,
+						CacheControl: mediaMsg.CacheControl,
 						File: &dto.MessageFile{
 							FileName: "document.pdf",
 							FileData: "data:application/pdf;base64," + kitutil.Interface2String(mediaMsg.Source.Data),
 						},
 					})
+				case "thinking", "redacted_thinking":
+					thinkingBlocks = append(thinkingBlocks, mediaMsg)
+					if mediaMsg.Type == "thinking" && mediaMsg.Thinking != nil {
+						text := openAIMessage.GetReasoningContent() + *mediaMsg.Thinking
+						openAIMessage.ReasoningContent = &text
+					}
 				case "tool_use":
 					toolCall := dto.ToolCallRequest{
-						ID:   mediaMsg.Id,
-						Type: "function",
+						ID:           mediaMsg.Id,
+						CacheControl: mediaMsg.CacheControl,
+						Type:         "function",
 						Function: dto.FunctionRequest{
 							Name:      mediaMsg.Name,
 							Arguments: requestToJSONString(mediaMsg.Input),
@@ -249,9 +264,10 @@ func ClaudeMessagesRequestToOpenAIChat(ctx context.Context, claudeRequest dto.Cl
 						unnamedToolResults = append(unnamedToolResults, unnamedToolResult{index: len(openAIMessages), id: mediaMsg.ToolUseId})
 					}
 					oaiToolMessage := dto.Message{
-						Role:       "tool",
-						Name:       &toolName,
-						ToolCallId: mediaMsg.ToolUseId,
+						Role:         "tool",
+						Name:         &toolName,
+						ToolCallId:   mediaMsg.ToolUseId,
+						CacheControl: mediaMsg.CacheControl,
 					}
 					if mediaMsg.IsStringContent() {
 						oaiToolMessage.SetStringContent(mediaMsg.GetStringContent())
@@ -267,6 +283,12 @@ func ClaudeMessagesRequestToOpenAIChat(ctx context.Context, claudeRequest dto.Cl
 				}
 			}
 
+			if len(thinkingBlocks) > 0 {
+				openAIMessage.ReasoningDetails, err = kitutil.Marshal(thinkingBlocks)
+				if err != nil {
+					return nil, err
+				}
+			}
 			if len(toolCalls) > 0 {
 				openAIMessage.SetToolCalls(toolCalls)
 			}
@@ -274,7 +296,7 @@ func ClaudeMessagesRequestToOpenAIChat(ctx context.Context, claudeRequest dto.Cl
 				openAIMessage.SetMediaContent(mediaMessages)
 			}
 		}
-		if len(openAIMessage.ParseContent()) > 0 || len(openAIMessage.ToolCalls) > 0 {
+		if len(openAIMessage.ParseContent()) > 0 || len(openAIMessage.ToolCalls) > 0 || len(openAIMessage.ReasoningDetails) > 0 {
 			openAIMessages = append(openAIMessages, openAIMessage)
 		}
 	}

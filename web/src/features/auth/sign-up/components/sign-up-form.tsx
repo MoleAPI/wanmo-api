@@ -45,6 +45,7 @@ import { Label } from '@/components/ui/label'
 import { register, wechatLoginByCode } from '@/features/auth/api'
 import { LegalConsent } from '@/features/auth/components/legal-consent'
 import { OAuthProviders } from '@/features/auth/components/oauth-providers'
+import { TurnstileStatus } from '@/features/auth/components/turnstile-status'
 import { registerFormSchema } from '@/features/auth/constants'
 import { useAuthRedirect } from '@/features/auth/hooks/use-auth-redirect'
 import { useEmailVerification } from '@/features/auth/hooks/use-email-verification'
@@ -79,6 +80,7 @@ export function SignUpForm({
     turnstileSiteKey,
     turnstileToken,
     setTurnstileToken,
+    clearTurnstileToken,
     validateTurnstile,
   } = useTurnstile()
   const { redirectToLogin, handleLoginResult } = useAuthRedirect()
@@ -381,7 +383,9 @@ export function SignUpForm({
               key={turnstileWidgetKey}
               siteKey={turnstileSiteKey}
               onVerify={setTurnstileToken}
+              onExpire={clearTurnstileToken}
             />
+            <TurnstileStatus verified={Boolean(turnstileToken)} />
           </div>
         )}
 

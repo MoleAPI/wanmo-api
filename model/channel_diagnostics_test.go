@@ -140,6 +140,28 @@ func TestUpsertChannelProbeFailure(t *testing.T) {
 	require.NoError(t, DB.Where("channel_id = ?", 42).Find(&rows).Error)
 	require.Len(t, rows, 2)
 
+	// A model row with the same signature is about one model, not the channel:
+	// the channel upsert never ticks it, and the scope filter tells them apart,
+	// reading rows written before the column as channel rows.
+	RecordModelDiagnostic(&Channel{Id: 42, Name: "c42", Status: dis}, "model-a", ModelTriggerAutoPause, "paused", 402, "")
+	upsertChannelProbeFailure(mkRow(402, "status_code=402, quota spent"))
+	var modelRow ChannelDiagnostic
+	require.NoError(t, DB.Where("channel_id = ? AND scope = ?", 42, ChannelDiagnosticScopeModel).First(&modelRow).Error)
+	assert.Equal(t, 1, modelRow.OccurrenceCount)
+	assert.True(t, modelRow.ProbeOnly)
+	channelRows, total, err := GetChannelDiagnostics(ChannelDiagnosticFilter{ChannelId: 42, Scope: ChannelDiagnosticScopeChannel}, 0, 10)
+	require.NoError(t, err)
+	assert.Equal(t, int64(2), total)
+	for _, row := range channelRows {
+		assert.Empty(t, row.Scope)
+		if row.StatusCode == 402 {
+			assert.Equal(t, 3, row.OccurrenceCount)
+		}
+	}
+	_, total, err = GetChannelDiagnostics(ChannelDiagnosticFilter{ChannelId: 42, Scope: ChannelDiagnosticScopeModel}, 0, 10)
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), total)
+
 	// ChannelDiagnosticStats ignores self-transition (probe-failure) rows entirely.
 	stats, err := ChannelDiagnosticStats(0, "transitions", 0)
 	require.NoError(t, err)

@@ -5,6 +5,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -38,16 +39,10 @@ func OpenaiTTSHandler(c *gin.Context, resp *http.Response, info *relaycommon.Rel
 
 	if info.IsStream {
 		_ = helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
-			if service.SundaySearch(data, "usage") {
-				var simpleResponse dto.SimpleResponse
-				if err := common.Unmarshal([]byte(data), &simpleResponse); err != nil {
-					logger.LogError(c, err.Error())
-					sr.Error(err)
-				} else if simpleResponse.Usage.TotalTokens != 0 {
-					usage.PromptTokens = simpleResponse.Usage.InputTokens
-					usage.CompletionTokens = simpleResponse.OutputTokens
-					usage.TotalTokens = simpleResponse.TotalTokens
-				}
+			if reported := parseTranscriptionUsage([]byte(data)); reported != nil {
+				usage = reported
+				usage.CompletionTokenDetails.TextTokens = 0
+				usage.CompletionTokenDetails.AudioTokens = usage.CompletionTokens
 			}
 			if err := helper.StringData(c, data); err != nil {
 				sr.Error(err)
@@ -73,7 +68,7 @@ func OpenaiTTSHandler(c *gin.Context, resp *http.Response, info *relaycommon.Rel
 		// 计算音频时长并更新 usage
 		audioFormat := "mp3" // 默认格式
 		if audioReq, ok := info.Request.(*dto.AudioRequest); ok && audioReq.ResponseFormat != "" {
-			audioFormat = audioReq.ResponseFormat
+			audioFormat = strings.ToLower(audioReq.ResponseFormat)
 		}
 
 		var duration float64
@@ -98,17 +93,20 @@ func OpenaiTTSHandler(c *gin.Context, resp *http.Response, info *relaycommon.Rel
 			logger.LogWarn(c, common.LogText("failed to get audio duration: %v", durationErr))
 			// 如果无法获取时长，则设置保底的 CompletionTokens，根据body大小计算
 			sizeInKB := float64(len(bodyBytes)) / 1000.0
-			estimatedTokens := int(math.Ceil(sizeInKB)) // 粗略估算每KB约等于1 token
+			estimatedTokens := common.QuotaRound(math.Ceil(sizeInKB)) // 粗略估算每KB约等于1 token
 			usage.CompletionTokens = estimatedTokens
 			usage.CompletionTokenDetails.AudioTokens = estimatedTokens
 		} else if duration > 0 {
 			// 计算 token: ceil(duration) / 60.0 * 1000，即每分钟 1000 tokens。
 			// duration 解析自上游返回的音频元数据，饱和转换防止 int 回绕。
-			completionTokens := common.QuotaRound(math.Ceil(duration) / 60.0 * 1000)
+			completionTokens, clamp := common.QuotaRoundChecked(math.Ceil(duration) / 60.0 * 1000)
+			if clamp != nil && info.QuotaClamp == nil {
+				info.QuotaClamp = clamp
+			}
 			usage.CompletionTokens = completionTokens
 			usage.CompletionTokenDetails.AudioTokens = completionTokens
 		}
-		usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
+		usage.TotalTokens = common.QuotaRound(float64(usage.PromptTokens) + float64(usage.CompletionTokens))
 	}
 
 	return usage
@@ -117,32 +115,74 @@ func OpenaiTTSHandler(c *gin.Context, resp *http.Response, info *relaycommon.Rel
 func OpenaiSTTHandler(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo, responseFormat string) (*types.NewAPIError, *dto.Usage) {
 	defer service.CloseResponseBodyGracefully(resp)
 
+	estimated := max(info.GetEstimatePromptTokens(), 0)
+	usage := &dto.Usage{
+		PromptTokens: estimated, TotalTokens: estimated,
+		PromptTokensDetails: dto.InputTokenDetails{AudioTokens: estimated},
+	}
+	common.SetContextKey(c, constant.ContextKeyLocalCountTokens, true)
+	if strings.HasPrefix(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") {
+		info.IsStream = true
+		if apiErr := helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
+			if reported := parseTranscriptionUsage([]byte(data)); reported != nil {
+				usage = reported
+				common.SetContextKey(c, constant.ContextKeyLocalCountTokens, false)
+			}
+			if err := helper.StringData(c, data); err != nil {
+				sr.Stop(err)
+			}
+		}); apiErr != nil {
+			return apiErr, nil
+		}
+		return nil, usage
+	}
+
 	responseBody, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return types.NewOpenAIError(err, types.ErrorCodeReadResponseBodyFailed, http.StatusInternalServerError), nil
 	}
-	// 写入新的 response body
 	service.IOCopyBytesGracefully(c, resp, responseBody)
 
-	var responseData struct {
-		Usage *dto.Usage `json:"usage"`
+	if reported := parseTranscriptionUsage(responseBody); reported != nil {
+		common.SetContextKey(c, constant.ContextKeyLocalCountTokens, false)
+		return nil, reported
 	}
-	if err := common.Unmarshal(responseBody, &responseData); err == nil && responseData.Usage != nil {
-		if responseData.Usage.TotalTokens > 0 {
-			usage := responseData.Usage
-			if usage.PromptTokens == 0 {
-				usage.PromptTokens = usage.InputTokens
-			}
-			if usage.CompletionTokens == 0 {
-				usage.CompletionTokens = usage.OutputTokens
-			}
-			return nil, usage
-		}
+	return nil, usage
+}
+
+// parseTranscriptionUsage accepts OpenAI's singular input_token_details and
+// the plural spelling used by compatible providers.
+func parseTranscriptionUsage(responseBody []byte) *dto.Usage {
+	var response struct {
+		Usage *struct {
+			dto.Usage
+			Type              string                 `json:"type"`
+			InputTokenDetails *dto.InputTokenDetails `json:"input_token_details"`
+		} `json:"usage"`
+	}
+	if common.Unmarshal(responseBody, &response) != nil || response.Usage == nil || response.Usage.Type == "duration" {
+		return nil
 	}
 
-	usage := &dto.Usage{}
-	usage.PromptTokens = info.GetEstimatePromptTokens()
-	usage.CompletionTokens = 0
-	usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
-	return nil, usage
+	usage := &response.Usage.Usage
+	if details := response.Usage.InputTokenDetails; details != nil {
+		usage.PromptTokensDetails = *details
+	} else if usage.InputTokensDetails != nil {
+		usage.PromptTokensDetails = *usage.InputTokensDetails
+	}
+	validZero := response.Usage.Type == "tokens" &&
+		min(usage.PromptTokens, usage.InputTokens, usage.CompletionTokens, usage.OutputTokens, usage.TotalTokens) >= 0
+	usage.PromptTokens = common.QuotaRound(float64(max(usage.PromptTokens, usage.InputTokens, 0)))
+	usage.CompletionTokens = common.QuotaRound(float64(max(usage.CompletionTokens, usage.OutputTokens, 0)))
+	if usage.PromptTokens == 0 && usage.CompletionTokens == 0 {
+		usage.PromptTokens = common.QuotaRound(float64(max(usage.TotalTokens, 0)))
+		if usage.PromptTokens == 0 && !validZero {
+			return nil
+		}
+	}
+	usage.PromptTokensDetails.AudioTokens = min(max(usage.PromptTokensDetails.AudioTokens, 0), usage.PromptTokens)
+	usage.PromptTokensDetails.TextTokens = usage.PromptTokens - usage.PromptTokensDetails.AudioTokens
+	usage.CompletionTokenDetails.TextTokens = usage.CompletionTokens
+	usage.TotalTokens = common.QuotaRound(max(float64(usage.TotalTokens), float64(usage.PromptTokens)+float64(usage.CompletionTokens)))
+	return usage
 }

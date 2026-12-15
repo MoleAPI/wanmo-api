@@ -456,11 +456,10 @@ func WaffoPancakeWebhook(c *gin.Context) {
 	}
 
 	signature := c.GetHeader("X-Waffo-Signature")
-	logger.LogInfo(c.Request.Context(), fmt.Sprintf("Waffo Pancake webhook received request path=%q client_ip=%s signature=%q body=%q", c.Request.RequestURI, c.ClientIP(), signature, string(bodyBytes)))
 
 	event, err := service.VerifyConfiguredWaffoPancakeWebhook(string(bodyBytes), signature)
 	if err != nil {
-		logger.LogWarn(c.Request.Context(), fmt.Sprintf("Waffo Pancake webhook signature verification failed path=%q client_ip=%s signature=%q body=%q error=%q", c.Request.RequestURI, c.ClientIP(), signature, string(bodyBytes), err.Error()))
+		logger.LogWarn(c.Request.Context(), fmt.Sprintf("Waffo Pancake webhook verification failed client_ip=%s", c.ClientIP()))
 		c.String(http.StatusUnauthorized, "invalid signature")
 		return
 	}
@@ -502,6 +501,11 @@ func WaffoPancakeWebhook(c *gin.Context) {
 			c.String(http.StatusInternalServerError, "retry")
 			return
 		}
+		if err := model.RecordWaffoPancakeInvoiceURL(tradeNo, event.Data.InvoiceURL, true); err != nil {
+			logger.LogError(c.Request.Context(), fmt.Sprintf("Waffo Pancake could not save subscription invoice trade_no=%s", tradeNo))
+			c.String(http.StatusInternalServerError, "retry")
+			return
+		}
 		logger.LogInfo(c.Request.Context(), fmt.Sprintf("Waffo Pancake subscription completed trade_no=%s event_id=%s order_id=%s client_ip=%s", tradeNo, event.ID, event.Data.OrderID, c.ClientIP()))
 		c.String(http.StatusOK, "OK")
 		return
@@ -525,6 +529,11 @@ func WaffoPancakeWebhook(c *gin.Context) {
 
 	if err := model.RechargeWaffoPancake(tradeNo); err != nil {
 		logger.LogError(c.Request.Context(), fmt.Sprintf("Waffo Pancake top-up processing failed trade_no=%s event_id=%s order_id=%s client_ip=%s error=%q", tradeNo, event.ID, event.Data.OrderID, c.ClientIP(), err.Error()))
+		c.String(http.StatusInternalServerError, "retry")
+		return
+	}
+	if err := model.RecordWaffoPancakeInvoiceURL(tradeNo, event.Data.InvoiceURL, false); err != nil {
+		logger.LogError(c.Request.Context(), fmt.Sprintf("Waffo Pancake could not save top-up invoice trade_no=%s", tradeNo))
 		c.String(http.StatusInternalServerError, "retry")
 		return
 	}

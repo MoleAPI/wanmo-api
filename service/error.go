@@ -136,29 +136,25 @@ func RelayErrorHandler(ctx context.Context, resp *http.Response, showBodyWhenFai
 			logger.LogError(ctx, fmt.Sprintf("bad response status code %d, body: %s", resp.StatusCode, responseBodyPreview))
 			// Body did not fit GeneralErrorResponse (e.g. Google returns a
 			// [{"error":{"message":...}}] array on its OpenAI-compat endpoint). Pull
-			// the real upstream message out of the raw body so the client/log sees the
+			// the real upstream message out of the raw body so the operator sees the
 			// actual cause instead of a bare "bad response status code".
 			if msg := extractUpstreamErrorMessage(responseBody); msg != "" {
 				newApiErr = types.NewOpenAIError(errors.New(msg), types.ErrorCodeBadResponseStatusCode, resp.StatusCode)
 			} else if text := plainTextErrorBody(responseBody); text != "" {
 				newApiErr = types.NewOpenAIError(errors.New(text), types.ErrorCodeBadResponseStatusCode, resp.StatusCode)
 			} else {
-				newApiErr.Err = fmt.Errorf("bad response status code %d", resp.StatusCode)
+				newApiErr.Err = buildErrWithBody("")
 			}
 		}
 		return
 	}
 
-	if common.GetJsonType(errResponse.Error) == "object" {
-		// General format error (OpenAI, Anthropic, Gemini, etc.)
-		oaiError := errResponse.TryToOpenAIError()
-		if oaiError != nil {
-			newApiErr = types.WithOpenAIError(*oaiError, resp.StatusCode)
-			if showBodyWhenFail {
-				newApiErr.Err = buildErrWithBody(newApiErr.Error())
-			}
-			return
+	if oaiError := errResponse.TryToOpenAIError(); oaiError != nil {
+		newApiErr = types.WithOpenAIError(*oaiError, resp.StatusCode)
+		if showBodyWhenFail {
+			newApiErr.Err = buildErrWithBody(newApiErr.Error())
 		}
+		return
 	}
 	message := errResponse.ToMessage()
 	if message == "" {
@@ -167,10 +163,115 @@ func RelayErrorHandler(ctx context.Context, resp *http.Response, showBodyWhenFai
 		logger.LogError(ctx, common.LogText("bad response status code %d with empty error message, body: %s", resp.StatusCode, responseBodyPreview))
 	}
 	newApiErr = types.NewOpenAIError(errors.New(message), types.ErrorCodeBadResponseStatusCode, resp.StatusCode)
-	if showBodyWhenFail {
+	if showBodyWhenFail || message == "" {
 		newApiErr.Err = buildErrWithBody(newApiErr.Error())
 	}
 	return
+}
+
+// SetPublicUpstreamError preserves the raw error for retry decisions and admin logs.
+func SetPublicUpstreamError(err *types.NewAPIError) bool {
+	if err == nil || (RelayErrorSource(err) == "local" && err.GetErrorCode() != types.ErrorCodeGetChannelFailed) {
+		return false
+	}
+	raw := err.Error() + " " + string(err.GetErrorCode())
+	switch relayErr := err.RelayError.(type) {
+	case types.OpenAIError:
+		raw += " " + relayErr.Type
+	case types.ClaudeError:
+		raw += " " + relayErr.Type
+	}
+	status, public := PublicUpstreamError(err.StatusCode, raw)
+	if err.GetErrorCode() == types.ErrorCodeViolationFeeGrokCSAM {
+		status, public = PublicUpstreamError(http.StatusUnavailableForLegalReasons, "")
+		public.Code = string(types.ErrorCodeViolationFeeGrokCSAM)
+	} else if ClassifyUpstreamError(err).Window > 0 && err.StatusCode < http.StatusInternalServerError {
+		status, public = PublicUpstreamError(http.StatusTooManyRequests, "")
+	}
+	if message, ok := UpstreamUserMessage(err); ok {
+		public.Message = message
+	}
+	err.SetPublicError(status, public)
+	return true
+}
+
+// PublicUpstreamError selects a gateway-owned message. Provider text, codes, and
+// parameter values are inputs to classification only.
+func PublicUpstreamError(status int, raw string) (int, types.OpenAIError) {
+	lower := strings.ToLower(raw)
+	for _, marker := range []string{
+		"invalid_api_key", "authentication_error", "authfailure.", "invalid api key",
+		"api key not valid", "invalid token", "billing_error", "insufficient_quota",
+		"insufficient balance", "credit balance", "arrearage", "account_overdue", "余额不足", "欠费",
+	} {
+		if strings.Contains(lower, marker) {
+			status = http.StatusServiceUnavailable
+			break
+		}
+	}
+	switch status {
+	case http.StatusBadRequest, http.StatusForbidden, http.StatusUnprocessableEntity:
+		if strings.Contains(lower, "content policy") || strings.Contains(lower, "content_filter") ||
+			strings.Contains(lower, "datainspectionfailed") || strings.Contains(lower, "taskpromptpolicyviolation") ||
+			strings.Contains(lower, "涉敏") {
+			status = http.StatusUnavailableForLegalReasons
+		}
+	}
+
+	public := types.OpenAIError{Type: "invalid_request_error", Code: "invalid_request"}
+	switch status {
+	case http.StatusBadRequest, http.StatusUnprocessableEntity:
+		switch {
+		case strings.Contains(lower, "context length"), strings.Contains(lower, "context_length_exceeded"):
+			public.Code, public.Param = "context_length_exceeded", "messages"
+			public.Message = "The request exceeds the model's context length. Reduce the input or maximum output tokens."
+		case strings.Contains(lower, "model_not_found"), strings.Contains(lower, "modelnotfound"), strings.Contains(lower, "模型不存在"):
+			public.Code, public.Param = "model_not_found", "model"
+			public.Message = "The requested model is unavailable or is not supported by this endpoint."
+			status = http.StatusNotFound
+		case strings.Contains(lower, "enable_thinking") && strings.Contains(lower, "non-streaming"):
+			public.Code, public.Param = "invalid_parameter_value", "enable_thinking"
+			public.Message = "Set enable_thinking=false for a non-streaming request, or set stream=true."
+		case strings.Contains(lower, "n must be 1"), strings.Contains(lower, "only supports n=1"):
+			public.Code, public.Param = "invalid_parameter_value", "n"
+			public.Message = "This model only supports n=1."
+		default:
+			public.Message = "The upstream service rejected the request. Check the request parameters and model compatibility."
+		}
+	case http.StatusNotFound, http.StatusGone:
+		status = http.StatusNotFound
+		public.Code, public.Message = "resource_not_found", "The requested model or resource is unavailable."
+	case http.StatusMethodNotAllowed:
+		status = http.StatusBadRequest
+		public.Code, public.Message = "unsupported_operation", "The requested operation is not supported by this model."
+	case http.StatusRequestTimeout, http.StatusGatewayTimeout, 524:
+		status = http.StatusGatewayTimeout
+		public.Type, public.Code = "server_error", "upstream_timeout"
+		public.Message = "The upstream service timed out. Please try again later."
+	case http.StatusConflict:
+		public.Code, public.Message = "upstream_conflict", "The upstream service reported a conflict. Please try again."
+	case http.StatusRequestEntityTooLarge:
+		public.Code, public.Message = "request_too_large", "The request is too large for the upstream service."
+	case http.StatusTooManyRequests:
+		public.Type, public.Code = "rate_limit_error", "rate_limit_exceeded"
+		public.Message = "The upstream service is busy. Please try again later."
+	case http.StatusUnavailableForLegalReasons:
+		status = http.StatusUnprocessableEntity
+		public.Code, public.Message = "content_policy_violation", "The request was blocked by the provider's safety policy. Revise the content and try again."
+	default:
+		status = http.StatusServiceUnavailable
+		public.Type, public.Code = "server_error", "upstream_unavailable"
+		public.Message = "The upstream service is temporarily unavailable. Please try again later."
+	}
+	return status, public
+}
+
+func PublicTaskFailureMessage(raw string) string {
+	_, public := PublicUpstreamError(http.StatusBadRequest, raw)
+	if public.Code == "invalid_request" {
+		return "The task failed. Please check the request and try again."
+	}
+	return public.Message
 }
 
 func ResetStatusCode(newApiErr *types.NewAPIError, statusCodeMappingStr string) {

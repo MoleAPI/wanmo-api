@@ -68,9 +68,8 @@ const OPERATIONS_SECTIONS = [
           'monitor_setting.snapshot_model_status_enabled':
             settings['monitor_setting.snapshot_model_status_enabled'] ?? true,
           'monitor_setting.snapshot_model_status_retention_days':
-            settings[
-              'monitor_setting.snapshot_model_status_retention_days'
-            ] ?? 30,
+            settings['monitor_setting.snapshot_model_status_retention_days'] ??
+            30,
           'monitor_setting.disable_on_empty_response':
             settings['monitor_setting.disable_on_empty_response'] ?? true,
           'monitor_setting.empty_response_rate_threshold':
@@ -123,6 +122,11 @@ const OPERATIONS_SECTIONS = [
           ResendApiKey: settings.ResendApiKey,
           ResendKeyConfigured: settings.ResendKeyConfigured,
           ResendFrom: settings.ResendFrom,
+          GentleMailApiKey: settings.GentleMailApiKey,
+          GentleMailKeyConfigured: settings.GentleMailKeyConfigured,
+          GentleMailBaseURL: settings.GentleMailBaseURL,
+          GentleMailFrom: settings.GentleMailFrom,
+          GentleMailWebhookSecret: settings.GentleMailWebhookSecret,
           SMTPServer: settings.SMTPServer,
           SMTPPort: settings.SMTPPort,
           SMTPAccount: settings.SMTPAccount,

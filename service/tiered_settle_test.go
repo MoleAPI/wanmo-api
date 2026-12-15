@@ -1176,3 +1176,34 @@ func TestSamePriceCacheReadsRemainInInput(t *testing.T) {
 		})
 	}
 }
+
+func TestTieredSettleAudioBoundaries(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		usage     dto.Usage
+		group     float64
+		want      int
+		saturated bool
+	}{
+		{name: "zero", group: 1},
+		{name: "negative reported categories are zero", group: 1, want: 5, usage: dto.Usage{
+			PromptTokens: 10, CompletionTokens: -5, PromptTokensDetails: dto.InputTokenDetails{AudioTokens: -20, CachedTokens: -8},
+			CompletionTokenDetails: dto.OutputTokenDetails{AudioTokens: -2, ImageTokens: -4},
+		}},
+		{name: "negative conversion retains reservation", group: -1, want: 12, usage: dto.Usage{PromptTokens: 100}},
+		{name: "overflow saturates and is audited", group: 100, want: common.MaxQuota, saturated: true, usage: dto.Usage{
+			PromptTokens: common.MaxQuota, PromptTokensDetails: dto.InputTokenDetails{AudioTokens: common.MaxQuota},
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const expression = `tier("audio", p + c + ai * 4 + ao * 6 + cr + img_o)`
+			snap := &billingexpr.BillingSnapshot{BillingMode: "tiered_expr", ExprString: expression, ExprHash: billingexpr.ExprHashString(expression), GroupRatio: tc.group, QuotaPerUnit: 500000, EstimatedQuotaAfterGroup: 12}
+			info := &relaycommon.RelayInfo{TieredBillingSnapshot: snap}
+			params := BuildTieredTokenParams(&tc.usage, false, billingexpr.UsedVars(expression))
+			ok, quota, _ := TryTieredSettle(info, params)
+			require.True(t, ok)
+			assert.Equal(t, tc.want, quota)
+			assert.Equal(t, tc.saturated, info.QuotaClamp != nil)
+		})
+	}
+}

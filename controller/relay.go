@@ -789,6 +789,15 @@ func fastTokenCountMetaForPricing(request dto.Request) *types.TokenCountMeta {
 }
 
 func getChannel(c *gin.Context, info *relaycommon.RelayInfo, retryParam *service.RetryParam, skipChannels ...map[int]bool) (*model.Channel, *types.NewAPIError) {
+	// A cooled lane is a last resort; a cooled host must not consume more retries.
+	var cooled *model.Channel
+	cooledGroup := ""
+	skipCooled := map[int]bool{}
+	for _, tried := range skipChannels {
+		for id := range tried {
+			skipCooled[id] = true
+		}
+	}
 	if info.ChannelMeta == nil {
 		autoBan := c.GetBool("auto_ban")
 		autoBanInt := 1
@@ -804,7 +813,7 @@ func getChannel(c *gin.Context, info *relaycommon.RelayInfo, retryParam *service
 		// The distributor picks before the prompt is measured, so the first attempt
 		// can land on a lane its own 413 already proved too small, and a paid model
 		// has no retry budget to recover with. Fall through to the selection below,
-		// which passes over capped lanes. A pinned channel was asked for by name.
+		// which passes over capped or cooled lanes. A pinned channel was asked for by name.
 		// A long prompt also leaves an unproven first pick: the hunt below finds a
 		// lane that has served this size, and comes back to an unproven one if none has.
 		if _, pinned, _ := service.GetChannelConstraints(c).ResolvedPin(); pinned {
@@ -813,10 +822,30 @@ func getChannel(c *gin.Context, info *relaycommon.RelayInfo, retryParam *service
 		}
 		fit := service.LanePromptFit(picked.Id, info.GetEstimatePromptTokens())
 		host := service.UpstreamHostOf(c.GetString(string(constant.ContextKeyChannelBaseUrl)))
-		hostStalling := service.HostCooled(host) || service.HostStallingFor(c.GetInt("id"), host)
-		if !hostStalling && (fit == service.LaneFitProven || (fit == service.LaneFitUnknown && info.GetEstimatePromptTokens() < service.LongPromptFloor)) {
+		hostCooled := service.HostCooled(host)
+		laneUnavailable := service.LaneCooled(picked.Id) || hostCooled || service.HostStallingFor(c.GetInt("id"), host)
+		if !laneUnavailable && (fit == service.LaneFitProven || (fit == service.LaneFitUnknown && info.GetEstimatePromptTokens() < service.LongPromptFloor)) {
 			service.RequestPolicy(c).BeginAttempt(picked, info.UsingGroup)
 			return picked, nil
+		}
+		if picked.Id > 0 && (laneUnavailable || fit == service.LaneFitRejected) {
+			skipCooled[picked.Id] = true
+			if !hostCooled && fit != service.LaneFitRejected {
+				if cached, cacheErr := model.CacheGetChannel(picked.Id); cacheErr == nil && cached != nil {
+					cooled = cached
+				} else {
+					cooled = picked
+				}
+				cooledGroup = common.GetContextKeyString(c, constant.ContextKeyAutoGroup)
+				if cooledGroup == "" {
+					cooledGroup = info.UsingGroup
+				}
+			}
+			if retryParam.TokenGroup == "auto" || service.IsCompositeTokenGroup(retryParam.TokenGroup) {
+				common.SetContextKey(c, constant.ContextKeyAutoGroupIndex, 0)
+				common.SetContextKey(c, constant.ContextKeyAutoGroupRetryIndex, 0)
+				retryParam.SetRetry(0)
+			}
 		}
 	}
 	// Most lanes stall on a long prompt, so it goes to one that has completed this
@@ -833,21 +862,16 @@ func getChannel(c *gin.Context, info *relaycommon.RelayInfo, retryParam *service
 	stalled := longPrompt && info.LongPromptStalls > 0
 	explore := longPrompt && !stalled && rand.Intn(10) == 0
 	sawProven := false
-	maxHops := 8
-	if longPrompt {
-		maxHops = 32
-	}
+	maxHops := 32
 	var unproven *model.Channel
 	unprovenGroup := ""
-	channel, selectGroup, err := service.CacheGetRandomSatisfiedChannel(retryParam, skipChannels...)
-	// A cooled lane is a last resort; a cooled host must not consume more retries.
-	var cooled *model.Channel
-	cooledGroup := selectGroup
-	skipCooled := map[int]bool{}
-	for _, tried := range skipChannels {
-		for id := range tried {
-			skipCooled[id] = true
-		}
+	var channel *model.Channel
+	var selectGroup string
+	var err error
+	if len(skipCooled) > 0 {
+		channel, selectGroup, err = service.CacheGetRandomSatisfiedChannel(retryParam, skipCooled)
+	} else {
+		channel, selectGroup, err = service.CacheGetRandomSatisfiedChannel(retryParam)
 	}
 	// A saturated lane (its own concurrency or rate cap) is skipped the same way,
 	// but never used as the fallback: the cap is what keeps the upstream from

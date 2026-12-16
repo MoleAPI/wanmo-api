@@ -40,7 +40,7 @@ func (view publicPricingView) offers(m model.Pricing) (*dto.PublicPriceOffer, []
 	}
 	best := make(map[ratio_setting.GroupTier]dto.PublicPriceOffer, 4)
 	wildcard, servesAll := m.PublicPriceRoutes["all"]
-	for group, ratio := range view.ratios {
+	evaluateGroup := func(group string, ratio float64, route model.PublicPriceRoute, servesGroup bool) {
 		entry, explicit := view.tiers[group]
 		if !explicit {
 			entry.Public = true
@@ -56,18 +56,17 @@ func (view publicPricingView) offers(m model.Pricing) (*dto.PublicPriceOffer, []
 			}
 		}
 		if group == "all" || group == "auto" || !entry.Public {
-			continue
+			return
 		}
 		switch entry.Tier {
 		case ratio_setting.TierDefault, ratio_setting.TierDiscount, ratio_setting.TierRelay, ratio_setting.TierTemp:
 		default:
-			continue
+			return
 		}
 		_, usable := view.usable[group]
-		route, servesGroup := m.PublicPriceRoutes[group]
 		if !usable || ratio <= 0 || math.IsNaN(ratio) || math.IsInf(ratio, 0) ||
 			(!servesGroup && !servesAll) || (servesGroup && !route.FlatRate) || (servesAll && !wildcard.FlatRate) {
-			continue
+			return
 		}
 		training := route.TrainingPolicy
 		if !servesGroup {
@@ -81,14 +80,14 @@ func (view publicPricingView) offers(m model.Pricing) (*dto.PublicPriceOffer, []
 			rates.Input = scaledPublicRate(base.Input, ratio)
 			rates.Output = scaledPublicRate(base.Output, ratio)
 			if rates.Input == nil || rates.Output == nil {
-				continue
+				return
 			}
 			rates.CacheRead = scaledPublicRate(base.CacheRead, ratio)
 			rates.CacheWrite = scaledPublicRate(base.CacheWrite, ratio)
 		} else {
 			rates.Fixed = scaledPublicRate(base.Fixed, ratio)
 			if rates.Fixed == nil {
-				continue
+				return
 			}
 		}
 		offer, seen := best[entry.Tier]
@@ -99,6 +98,18 @@ func (view publicPricingView) offers(m model.Pricing) (*dto.PublicPriceOffer, []
 		} else if ratio == offer.Ratio {
 			offer.TrainingPolicy = model.MergePublicTrainingPolicies(offer.TrainingPolicy, training)
 			best[entry.Tier] = offer
+		}
+	}
+	if servesAll {
+		for group, ratio := range view.ratios {
+			route, servesGroup := m.PublicPriceRoutes[group]
+			evaluateGroup(group, ratio, route, servesGroup)
+		}
+	} else {
+		for group, route := range m.PublicPriceRoutes {
+			if ratio, ok := view.ratios[group]; ok {
+				evaluateGroup(group, ratio, route, true)
+			}
 		}
 	}
 

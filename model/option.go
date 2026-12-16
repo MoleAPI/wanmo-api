@@ -3,6 +3,7 @@ package model
 import (
 	"errors"
 	"maps"
+	"math"
 	"strconv"
 	"strings"
 	"sync"
@@ -1075,7 +1076,7 @@ func updateOptionMap(key string, value string) (err error) {
 			common.MaxTotalRelayAttempts = n
 		}
 	case "AutoGroupFailoverMaxRatio":
-		if f, convErr := strconv.ParseFloat(value, 64); convErr == nil && f >= 0 {
+		if f, convErr := strconv.ParseFloat(value, 64); convErr == nil && !math.IsNaN(f) && !math.IsInf(f, 0) && f >= 0 {
 			common.AutoGroupFailoverMaxRatio = f
 		}
 	case "DataExportInterval":

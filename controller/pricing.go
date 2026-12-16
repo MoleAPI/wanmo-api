@@ -81,9 +81,9 @@ func GetPricing(c fuego.ContextNoBody) (dto.PricingData, error) {
 		group := applyUserGroupRatio(c, groupRatio)
 		usableGroup := service.GetUserUsableGroups(group)
 		pricing = filterPricingByUsableGroups(pricing, usableGroup)
-		for group := range ratio_setting.GetGroupRatioCopy() {
-			if _, ok := usableGroup[group]; !ok {
-				delete(groupRatio, group)
+		for g := range groupRatio {
+			if _, ok := usableGroup[g]; !ok {
+				delete(groupRatio, g)
 			}
 		}
 

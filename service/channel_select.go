@@ -13,7 +13,6 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/relaykit/types"
-	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/gin-gonic/gin"
 )
 
@@ -164,11 +163,11 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam, skipIDs ...map[int]bool) 
 				skipIDs...,
 			)
 			if channel != nil && param.TokenGroup == "auto" && common.AutoGroupFailoverMaxRatio > 0 {
-				ratio := ratio_setting.GetGroupRatio(autoGroup)
+				ratio := GetUserGroupRatio(userGroup, autoGroup)
 				anchor, anchored := common.GetContextKey(param.Ctx, constant.ContextKeyAutoGroupAnchorRatio)
 				if !anchored {
 					common.SetContextKey(param.Ctx, constant.ContextKeyAutoGroupAnchorRatio, ratio)
-				} else if a, ok := anchor.(float64); ok && a > 0 && ratio > a*common.AutoGroupFailoverMaxRatio {
+				} else if a, ok := anchor.(float64); ok && a >= 0 && ratio > a*common.AutoGroupFailoverMaxRatio {
 					common.SetContextKey(param.Ctx, constant.ContextKeyAutoGroupPriceCapped, true)
 					channel = nil
 				}
@@ -359,6 +358,11 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 						if model.IsChannelEnabledForGroupModel(g, modelName, preferred.Id) {
 							selectGroup = g
 							common.SetContextKey(c, constant.ContextKeyAutoGroup, g)
+							if common.AutoGroupFailoverMaxRatio > 0 {
+								if _, anchored := common.GetContextKey(c, constant.ContextKeyAutoGroupAnchorRatio); !anchored {
+									common.SetContextKey(c, constant.ContextKeyAutoGroupAnchorRatio, GetUserGroupRatio(userGroup, g))
+								}
+							}
 							channel = preferred
 							affinityUsable = true
 							MarkChannelAffinityUsed(c, g, preferred.Id)

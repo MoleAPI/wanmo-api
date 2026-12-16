@@ -248,6 +248,11 @@ func Distribute() func(c *gin.Context) {
 							for _, g := range autoGroups {
 								if model.IsChannelEnabledForGroupModel(g, modelRequest.Model, preferred.Id) {
 									common.SetContextKey(c, constant.ContextKeyAutoGroup, g)
+									if usingGroup == "auto" && common.AutoGroupFailoverMaxRatio > 0 {
+										if _, anchored := common.GetContextKey(c, constant.ContextKeyAutoGroupAnchorRatio); !anchored {
+											common.SetContextKey(c, constant.ContextKeyAutoGroupAnchorRatio, service.GetUserGroupRatio(userGroup, g))
+										}
+									}
 									channel = preferred
 									affinityUsable = true
 									service.MarkChannelAffinityUsed(c, g, preferred.Id)

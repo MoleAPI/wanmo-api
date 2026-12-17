@@ -688,7 +688,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		newAPIError = service.NormalizeViolationFeeError(newAPIError)
 		relayInfo.LastError = newAPIError
 		// The rest of a shared-filter shard series would refuse the same prompt.
-		if types.IsUpstreamModerationError(newAPIError) {
+		if types.IsUpstreamModerationError(newAPIError) || service.ClassifyUpstreamError(newAPIError).SeriesWide {
 			for _, id := range model.SharedFilterSiblingIDs(channel.Id) {
 				triedChannels[id] = true
 			}
@@ -1278,6 +1278,21 @@ func processChannelError(c *gin.Context, channelError types.ChannelError, err *t
 			logger.LogInfo(c, fmt.Sprintf("channel-guard: provider %s cooled for %s: %s", host, d, common.LocalLogPreview(err.Error())))
 		}
 	}
+	// A lane failure of any class, repeated with no success in between, is a lane
+	// answering everyone the same failure. It is pulled on that run alone (still
+	// subject to the last-upstream guard), whatever its class otherwise decides, so
+	// neither a new wording nor a class that only fails over keeps a dead lane live.
+	deadStreak := false
+	if service.CountsTowardDeadLane(err) {
+		if n := service.RecordDeadLaneFailure(channelError.ChannelId); n >= service.DeadLaneStreakFloor {
+			if _, oks := service.ChannelFailureWindow(channelError.ChannelId); oks == 0 && service.NoSuccessWithin(channelError.ChannelId, service.DeadLaneQuietPeriod) {
+				deadStreak = true
+				shouldDisable = true
+				logger.LogInfo(c, fmt.Sprintf("channel-guard: %d lane failures on channel #%d (%s) with no success, disabling status=%d known=%t: %s",
+					n, channelError.ChannelId, channelError.ChannelName, err.StatusCode, class.Known, common.LocalLogPreview(err.Error())))
+			}
+		}
+	}
 	// PROD-ONLY (fork): spare non-recoverable media/native-image channels from disable on
 	// user-caused request errors (the channel-test cron has no probe path for them, so a
 	// false-disable is permanent). Genuine channel faults are channel:* coded and NOT skipped.
@@ -1297,7 +1312,7 @@ func processChannelError(c *gin.Context, channelError types.ChannelError, err *t
 	// to be a sustained share of the channel's recent traffic before pulling it, so a
 	// capacity blip on a busy lane fails over instead of removing it for everyone.
 	// Credential faults are exempt: those cannot recover on their own.
-	rateGated := shouldDisable && !class.DisableNow && !service.IsCredentialFault(err)
+	rateGated := shouldDisable && !class.DisableNow && !service.IsCredentialFault(err) && !deadStreak
 	if rateGated && !service.RecordChannelFailure(channelError.ChannelId, softFailure) {
 		fails, oks := service.ChannelFailureWindow(channelError.ChannelId)
 		// A lane failing half its requests at a few an hour never fills the fast
@@ -1319,7 +1334,7 @@ func processChannelError(c *gin.Context, channelError types.ChannelError, err *t
 	// A relapse on probation is pulled even here: one tiny probe re-enabled it, and
 	// that probe's success kept the dead check below from ever firing (one kimi-k3 lane
 	// cycled 190 probes an hour while real requests failed on 2026-09-24).
-	if shouldDisable && rateGated && !service.InChannelProbation(channelError.ChannelId) && !service.HasEnabledSiblingUpstream(modelName, channelError.ChannelId, c.GetString(string(constant.ContextKeyChannelBaseUrl))) {
+	if shouldDisable && (rateGated || deadStreak) && !service.InChannelProbation(channelError.ChannelId) && !service.HasEnabledSiblingUpstream(modelName, channelError.ChannelId, c.GetString(string(constant.ContextKeyChannelBaseUrl))) {
 		if dfails, doks, dead := service.SoleLaneDead(channelError.ChannelId); dead {
 			logger.LogInfo(c, fmt.Sprintf("channel-guard: last upstream serving %s but dead: fail=%d ok=%d, disabling channel #%d (%s) status=%d code=%s",
 				c.GetString("original_model"), dfails, doks, channelError.ChannelId, channelError.ChannelName, err.StatusCode, err.GetErrorCode()))

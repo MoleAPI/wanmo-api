@@ -51,6 +51,9 @@ type ChannelSettings struct {
 	// answered 190k requests a week with 429 for want of this.
 	MaxConcurrency       int                  `json:"max_concurrency,omitempty"`
 	MaxRPS               float64              `json:"max_rps,omitempty"`
+	AllowedClients       []string             `json:"allowed_clients,omitempty"`
+	RequireStream        bool                 `json:"require_stream,omitempty"`
+	MaxUserConcurrency   int                  `json:"max_user_concurrency,omitempty"`
 	SystemPrompt         string               `json:"system_prompt,omitempty"`
 	SystemPromptOverride bool                 `json:"system_prompt_override,omitempty"`
 	Capabilities         *ChannelCapabilities `json:"capabilities,omitempty"`
@@ -793,4 +796,64 @@ func validateAdvancedCustomRouteAuth(index int, auth *AdvancedCustomRouteAuth) e
 	default:
 		return fmt.Errorf("advanced_custom.advanced_routes[%d].auth.type is invalid: %s", index, auth.Type)
 	}
+}
+
+const (
+	ClientPresetClaudeCode = "claude_code"
+	ClientPresetCodexCLI   = "codex_cli"
+	ClientPresetCodexIDE   = "codex_ide"
+	ClientPresetCodex      = "codex"
+	ClientPresetGeminiCLI  = "gemini_cli"
+)
+
+// IsAllowedClientPreset reports whether id is a recognized closed-set client preset.
+func IsAllowedClientPreset(id string) bool {
+	switch id {
+	case ClientPresetClaudeCode,
+		ClientPresetCodexCLI,
+		ClientPresetCodexIDE,
+		ClientPresetCodex,
+		ClientPresetGeminiCLI:
+		return true
+	default:
+		return false
+	}
+}
+
+// NormalizeAllowedClients trims, lowercases, deduplicates, and validates client preset IDs.
+func NormalizeAllowedClients(clients []string) ([]string, error) {
+	if len(clients) == 0 {
+		return nil, nil
+	}
+	seen := make(map[string]struct{}, len(clients))
+	normalized := make([]string, 0, len(clients))
+	for _, raw := range clients {
+		id := strings.ToLower(strings.TrimSpace(raw))
+		if !IsAllowedClientPreset(id) {
+			return nil, fmt.Errorf("invalid allowed_clients entry: %q", raw)
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		normalized = append(normalized, id)
+	}
+	return normalized, nil
+}
+
+// ValidateClientRestriction checks allowed_clients and max_user_concurrency,
+// normalizing allowed_clients in place when valid.
+func (s *ChannelSettings) ValidateClientRestriction() error {
+	if s == nil {
+		return nil
+	}
+	if s.MaxUserConcurrency < 0 {
+		return fmt.Errorf("invalid max_user_concurrency: %d (must be >= 0)", s.MaxUserConcurrency)
+	}
+	normalized, err := NormalizeAllowedClients(s.AllowedClients)
+	if err != nil {
+		return err
+	}
+	s.AllowedClients = normalized
+	return nil
 }

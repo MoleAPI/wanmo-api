@@ -1324,6 +1324,13 @@ func (channel *Channel) ValidateSettings() error {
 	if err := channelParams.DataPolicy.Validate(); err != nil {
 		return err
 	}
+	origAllowedClients := slices.Clone(channelParams.AllowedClients)
+	if err := channelParams.ValidateClientRestriction(); err != nil {
+		return err
+	}
+	if channel.Setting != nil && *channel.Setting != "" && !slices.Equal(origAllowedClients, channelParams.AllowedClients) {
+		channel.SetSetting(*channelParams)
+	}
 	channelOtherSettings := &dto.ChannelOtherSettings{}
 	if channel.OtherSettings != "" {
 		err := common.UnmarshalJsonStr(channel.OtherSettings, channelOtherSettings)

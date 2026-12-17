@@ -58,6 +58,10 @@ func Distribute() func(c *gin.Context) {
 		}
 		// detect request capabilities for capability-aware routing
 		detectRequestCapabilities(c, modelRequest)
+		constraints.AddFilter(taskdto.ChannelFilter{
+			Kind:          taskdto.FilterClientProfile,
+			ClientProfile: ExtractClientProfile(c, modelRequest),
+		})
 
 		// The token's model allow-list applies before any channel pin: a pinned
 		// channel used to skip it, so an admin-owned token with a model list
@@ -96,6 +100,10 @@ func Distribute() func(c *gin.Context) {
 				return
 			}
 			if ok, kind := model.ChannelSatisfiesFilters(channel, modelRequest.Model, constraints.Filters); !ok {
+				if kind == taskdto.FilterClientProfile {
+					abortWithOpenAiMessage(c, http.StatusForbidden, taskdto.ClientNotAllowedMessage, types.ErrorCodeClientNotAllowed)
+					return
+				}
 				if kind == taskdto.FilterTaskPluginIdentity {
 					logTaskPluginChannelDecision(c, channel, modelRequest.Model, "channel_rejected", "identity_mismatch")
 				}
@@ -213,6 +221,10 @@ func Distribute() func(c *gin.Context) {
 					}
 
 					if err != nil || channel == nil {
+						if filteredBy, _ := common.GetContextKeyType[taskdto.ChannelFilterKind](c, constant.ContextKeyChannelFilteredBy); filteredBy == taskdto.FilterClientProfile {
+							abortWithOpenAiMessage(c, http.StatusForbidden, taskdto.ClientNotAllowedMessage, types.ErrorCodeClientNotAllowed)
+							return
+						}
 						if msg, capped := service.TokenPriceCapMessage(c, modelRequest.Model); capped {
 							abortWithOpenAiMessage(c, http.StatusPaymentRequired, msg, types.ErrorCodeGetChannelFailed)
 							return
@@ -268,6 +280,10 @@ func Distribute() func(c *gin.Context) {
 		}
 		if channel != nil {
 			if ok, kind := model.ChannelSatisfiesFilters(channel, modelRequest.Model, constraints.Filters); !ok {
+				if kind == taskdto.FilterClientProfile {
+					abortWithOpenAiMessage(c, http.StatusForbidden, taskdto.ClientNotAllowedMessage, types.ErrorCodeClientNotAllowed)
+					return
+				}
 				if kind == taskdto.FilterTaskPluginIdentity {
 					logTaskPluginChannelDecision(c, channel, modelRequest.Model, "channel_rejected", "identity_mismatch")
 				}
@@ -581,7 +597,7 @@ func getModelFromJSONBody(c *gin.Context) (*ModelRequest, error) {
 	if keys.count > 1 {
 		return nil, errors.New("model must be provided once")
 	}
-	values, err := common.ReadBodyJSONFields(storage, "model", "group")
+	values, err := common.ReadBodyJSONFields(storage, "model", "group", "stream")
 	if err != nil {
 		return nil, err
 	}
@@ -593,6 +609,11 @@ func getModelFromJSONBody(c *gin.Context) (*ModelRequest, error) {
 	if err != nil {
 		return nil, err
 	}
+	var stream *bool
+	if values[2].Type == ojson.True || values[2].Type == ojson.False {
+		v := values[2].Bool()
+		stream = &v
+	}
 
 	if _, seekErr := storage.Seek(0, io.SeekStart); seekErr != nil {
 		return nil, seekErr
@@ -600,8 +621,9 @@ func getModelFromJSONBody(c *gin.Context) (*ModelRequest, error) {
 	c.Request.Body = io.NopCloser(storage)
 
 	return &ModelRequest{
-		Model: model,
-		Group: group,
+		Model:  model,
+		Group:  group,
+		Stream: stream,
 	}, nil
 }
 
@@ -841,6 +863,7 @@ func getModelRequest(c *gin.Context) (*ModelRequest, bool, error) {
 		}
 		modelRequest.Model = req.Model
 		modelRequest.Group = req.Group
+		modelRequest.Stream = req.Stream
 		common.SetContextKey(c, constant.ContextKeyTokenGroup, modelRequest.Group)
 	}
 

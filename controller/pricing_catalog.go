@@ -714,10 +714,11 @@ func buildPricingCatalog(c fuego.ContextNoBody) (dto.PricingCatalogData, error) 
 	})
 
 	data := dto.PricingCatalogData{
-		Models:         out,
-		Vendors:        toPricingVendors(model.GetVendors()),
-		FirstFreeModel: newestFreeChatModel(out),
-		Counts:         catalogCounts(out),
+		Models:                  out,
+		Vendors:                 toPricingVendors(model.GetVendors()),
+		FirstFreeModel:          newestFreeChatModel(out),
+		Counts:                  catalogCounts(out),
+		GroupClientRestrictions: visibleGroupClientRestrictions(usable),
 	}
 	// Only the browse/detail surface prints endpoint routes; the picker would be
 	// paying 716 bytes for something it never reads.
@@ -860,12 +861,13 @@ func GetPricingModelGroups(c fuego.ContextNoBody) (dto.PricingModelGroupsData, e
 		groups, providers = model.OfflineModelGroups(pricing.ModelName)
 	}
 	return dto.PricingModelGroupsData{
-		EnableGroups:   groups,
-		GroupRatio:     groupRatio,
-		AutoChain:      chain,
-		GroupTiers:     ratio_setting.PublicGroupTiers(slices.Collect(maps.Keys(groupRatio))),
-		GroupProviders: providers,
-		OwnPurpose:     ownPurposeSummary(model.ConsentScopeForGroups(pricing.ModelName, groups)),
+		EnableGroups:            groups,
+		GroupRatio:              groupRatio,
+		AutoChain:               chain,
+		GroupTiers:              ratio_setting.PublicGroupTiers(slices.Collect(maps.Keys(groupRatio))),
+		GroupProviders:          providers,
+		GroupClientRestrictions: visibleGroupClientRestrictions(groupRatio),
+		OwnPurpose:              ownPurposeSummary(model.ConsentScopeForGroups(pricing.ModelName, groups)),
 	}, nil
 }
 
@@ -913,12 +915,13 @@ func buildPricingCatalogModel(c fuego.ContextNoBody, pricing model.Pricing) dto.
 	row.Metadata = &md
 
 	return dto.PricingCatalogDetail{
-		PricingCatalogModel: row,
-		EnableGroups:        groups,
-		GroupRatio:          groupRatio,
-		AutoChain:           chain,
-		GroupTiers:          ratio_setting.PublicGroupTiers(slices.Collect(maps.Keys(groupRatio))),
-		GroupProviders:      providers,
+		PricingCatalogModel:     row,
+		EnableGroups:            groups,
+		GroupRatio:              groupRatio,
+		AutoChain:               chain,
+		GroupTiers:              ratio_setting.PublicGroupTiers(slices.Collect(maps.Keys(groupRatio))),
+		GroupProviders:          providers,
+		GroupClientRestrictions: visibleGroupClientRestrictions(groupRatio),
 		ModelRatio:          pricing.ModelRatio,
 		CompletionRatio:     pricing.CompletionRatio,
 		CacheRatio:          pricing.CacheRatio,

@@ -90,15 +90,16 @@ func GetPricing(c fuego.ContextNoBody) (dto.PricingData, error) {
 		showOriginalPrice := operation_setting.ShowOriginalPriceEnabled
 
 		return dto.PricingData{
-			Success:           true,
-			Data:              toPricingModels(pricing, groupRatio, newPublicPricingView(groupRatio, usableGroup)),
-			Vendors:           toPricingVendors(model.GetVendors()),
-			GroupRatio:        groupRatio,
-			UsableGroup:       usableGroup,
-			SupportedEndpoint: toEndpointInfoMap(model.GetSupportedEndpointMap()),
-			AutoGroups:        service.GetUserAutoGroup(group),
-			ShowOriginalPrice: showOriginalPrice,
-			ModelOrder:        dto.ModelSquareOrder(service.BuildModelSquareOrder(pricing)),
+			Success:                 true,
+			Data:                    toPricingModels(pricing, groupRatio, newPublicPricingView(groupRatio, usableGroup)),
+			Vendors:                 toPricingVendors(model.GetVendors()),
+			GroupRatio:              groupRatio,
+			UsableGroup:             usableGroup,
+			SupportedEndpoint:       toEndpointInfoMap(model.GetSupportedEndpointMap()),
+			AutoGroups:              service.GetUserAutoGroup(group),
+			ShowOriginalPrice:       showOriginalPrice,
+			ModelOrder:              dto.ModelSquareOrder(service.BuildModelSquareOrder(pricing)),
+			GroupClientRestrictions: visibleGroupClientRestrictions(usableGroup),
 		}, nil
 	})
 }
@@ -254,4 +255,28 @@ func ResetModelRatio(c fuego.ContextNoBody) (dto.MessageResponse, error) {
 		return dto.FailMsg(err.Error())
 	}
 	return dto.Msg("Model ratio reset successful")
+}
+
+func visibleGroupClientRestrictions[V any](visibleGroups map[string]V) map[string]dto.GroupClientRestriction {
+	if len(visibleGroups) == 0 {
+		return nil
+	}
+	all := model.GetGroupClientRestrictions()
+	if len(all) == 0 {
+		return nil
+	}
+	var out map[string]dto.GroupClientRestriction
+	for group, restriction := range all {
+		if _, ok := visibleGroups[group]; !ok {
+			continue
+		}
+		if out == nil {
+			out = make(map[string]dto.GroupClientRestriction)
+		}
+		out[group] = dto.GroupClientRestriction{
+			AllowedClients: restriction.AllowedClients,
+			RequireStream:  restriction.RequireStream,
+		}
+	}
+	return out
 }

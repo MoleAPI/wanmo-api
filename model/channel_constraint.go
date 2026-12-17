@@ -2,10 +2,12 @@ package model
 
 import (
 	"slices"
+	"strings"
 
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
+	relaydto "github.com/QuantumNous/new-api/relaykit/dto"
 )
 
 var filterEvalOrder = []dto.ChannelFilterKind{
@@ -14,6 +16,7 @@ var filterEvalOrder = []dto.ChannelFilterKind{
 	dto.FilterTaskPluginIdentity,
 	dto.FilterResponsesWebSocket,
 	dto.FilterOwnPurposeObjection,
+	dto.FilterClientProfile,
 }
 
 // ChannelSatisfiesFilters reports whether ch passes every filter.
@@ -146,9 +149,37 @@ func channelMatchesFilter(ch *Channel, modelName string, filter dto.ChannelFilte
 		}
 	case dto.FilterOwnPurposeObjection:
 		return !ChannelUsesInputsForOwnPurposes(ch)
+	case dto.FilterClientProfile:
+		return channelSatisfiesClientProfile(ch, filter.ClientProfile)
 	default:
 		return true
 	}
+}
+
+func channelSatisfiesClientProfile(ch *Channel, profile *dto.ClientProfile) bool {
+	setting := ch.GetSetting()
+	if len(setting.AllowedClients) == 0 && !setting.RequireStream {
+		return true
+	}
+	if profile == nil {
+		return false
+	}
+	if setting.RequireStream && !profile.StreamExempt && !profile.IsStream {
+		return false
+	}
+	if len(setting.AllowedClients) > 0 {
+		for _, raw := range setting.AllowedClients {
+			id := strings.ToLower(strings.TrimSpace(raw))
+			if !relaydto.IsAllowedClientPreset(id) {
+				continue
+			}
+			if slices.Contains(profile.MatchedClients, id) {
+				return true
+			}
+		}
+		return false
+	}
+	return true
 }
 
 // providerChannelServes reports a task plugin channel whose plugin relays

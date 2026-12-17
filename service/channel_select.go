@@ -179,6 +179,7 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam, skipIDs ...map[int]bool) 
 	userGroup := common.GetContextKeyString(param.Ctx, constant.ContextKeyUserGroup)
 	filters := GetChannelConstraints(param.Ctx).Filters
 	affinityRetryOffset := param.Ctx.GetInt(ginKeyChannelAffinityRetryOffset)
+	common.SetContextKey(param.Ctx, constant.ContextKeyChannelFilteredBy, dto.ChannelFilterKind(""))
 
 	// A composite pinned group ("vip,discount") behaves like a scoped auto:
 	// iterate only the pinned groups, cheapest ratio first.
@@ -199,6 +200,8 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam, skipIDs ...map[int]bool) 
 			}
 		}
 
+		sawClientFiltered := false
+		sawEligibleCandidate := false
 		for i := startGroupIndex; i < len(autoGroups); i++ {
 			autoGroup := autoGroups[i]
 			// Calculate priorityRetry for current group
@@ -211,13 +214,21 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam, skipIDs ...map[int]bool) 
 			priorityRetry := max(groupRetry-affinityRetryOffset, 0)
 			logger.LogDebug(param.Ctx, "Auto selecting group: %s, priorityRetry: %d", autoGroup, priorityRetry)
 
-			channel, _ = model.GetRandomSatisfiedChannel(
+			var emptiedBy dto.ChannelFilterKind
+			var hadEligible bool
+			channel, emptiedBy, hadEligible, _ = model.GetRandomSatisfiedChannelWithReason(
 				autoGroup,
 				param.ModelName,
 				priorityRetry,
 				filters,
 				skipIDs...,
 			)
+			if emptiedBy == dto.FilterClientProfile {
+				sawClientFiltered = true
+			}
+			if hadEligible {
+				sawEligibleCandidate = true
+			}
 			if channel != nil && LaneExceedsTokenPriceCap(param.Ctx, autoGroup, param.ModelName) {
 				channel = nil
 			}
@@ -270,8 +281,12 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam, skipIDs ...map[int]bool) 
 			}
 			break
 		}
+		if channel == nil && sawClientFiltered && !sawEligibleCandidate {
+			common.SetContextKey(param.Ctx, constant.ContextKeyChannelFilteredBy, dto.FilterClientProfile)
+		}
 	} else {
-		channel, err = model.GetRandomSatisfiedChannel(
+		var emptiedBy dto.ChannelFilterKind
+		channel, emptiedBy, _, err = model.GetRandomSatisfiedChannelWithReason(
 			param.TokenGroup,
 			param.ModelName,
 			max(param.GetRetry()-affinityRetryOffset, 0),
@@ -280,6 +295,9 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam, skipIDs ...map[int]bool) 
 		)
 		if err != nil {
 			return nil, param.TokenGroup, err
+		}
+		if channel == nil && emptiedBy == dto.FilterClientProfile {
+			common.SetContextKey(param.Ctx, constant.ContextKeyChannelFilteredBy, dto.FilterClientProfile)
 		}
 		if channel != nil && LaneExceedsTokenPriceCap(param.Ctx, param.TokenGroup, param.ModelName) {
 			channel = nil
@@ -396,6 +414,12 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 			return nil, "", pinnedChannelUnavailable(pin, http.StatusForbidden, i18n.MsgDistributorChannelDisabled)
 		}
 		if ok, kind := model.ChannelSatisfiesFilters(channel, modelName, constraints.Filters); !ok {
+			if kind == dto.FilterClientProfile {
+				return nil, "", &ChannelSelectError{
+					StatusCode: http.StatusForbidden, Code: types.ErrorCodeClientNotAllowed, Message: dto.ClientNotAllowedMessage,
+					FilterKind: kind, Channel: channel,
+				}
+			}
 			return nil, "", &ChannelSelectError{
 				StatusCode: http.StatusBadRequest, Code: types.ErrorCode(kind), MessageID: i18n.MsgDistributorNoAvailableChannel,
 				Params:     map[string]any{"Group": common.GetContextKeyString(c, constant.ContextKeyUsingGroup), "Model": modelName},
@@ -464,6 +488,12 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 			}
 		}
 		if channel == nil {
+			if filteredBy, _ := common.GetContextKeyType[dto.ChannelFilterKind](c, constant.ContextKeyChannelFilteredBy); filteredBy == dto.FilterClientProfile {
+				return nil, selectGroup, &ChannelSelectError{
+					StatusCode: http.StatusForbidden, Code: types.ErrorCodeClientNotAllowed, Message: dto.ClientNotAllowedMessage,
+					FilterKind: dto.FilterClientProfile,
+				}
+			}
 			return nil, selectGroup, &ChannelSelectError{
 				StatusCode: http.StatusServiceUnavailable, Code: types.ErrorCodeModelNotFound, MessageID: i18n.MsgDistributorNoAvailableChannel,
 				Params: map[string]any{"Group": usingGroup, "Model": modelName}, NoAvailableChannel: true,
@@ -471,6 +501,12 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 		}
 	}
 	if ok, kind := model.ChannelSatisfiesFilters(channel, modelName, constraints.Filters); !ok {
+		if kind == dto.FilterClientProfile {
+			return nil, selectGroup, &ChannelSelectError{
+				StatusCode: http.StatusForbidden, Code: types.ErrorCodeClientNotAllowed, Message: dto.ClientNotAllowedMessage,
+				FilterKind: kind, Channel: channel,
+			}
+		}
 		return nil, selectGroup, &ChannelSelectError{
 			StatusCode: http.StatusServiceUnavailable, Code: types.ErrorCodeModelNotFound, MessageID: i18n.MsgDistributorNoAvailableChannel,
 			Params:     map[string]any{"Group": common.GetContextKeyString(c, constant.ContextKeyUsingGroup), "Model": modelName},

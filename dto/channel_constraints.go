@@ -40,7 +40,16 @@ const (
 	FilterResponsesWebSocket ChannelFilterKind = "responses_websocket"
 	// The caller objected (Art. 21 GDPR) to providers that train on or retain inputs.
 	FilterOwnPurposeObjection ChannelFilterKind = "own_purpose_objected"
+	FilterClientProfile       ChannelFilterKind = "client_profile"
 )
+
+const ClientNotAllowedMessage = "Selected lane requires a supported official client with streaming enabled."
+
+type ClientProfile struct {
+	MatchedClients []string
+	IsStream       bool
+	StreamExempt   bool
+}
 
 type ChannelFilter struct {
 	Kind                   ChannelFilterKind
@@ -51,6 +60,7 @@ type ChannelFilter struct {
 	// TaskPluginRelayOnly excludes endpoint candidates after an ordinary relay
 	// channel wins selection, so retries keep using the same protocol handler.
 	TaskPluginRelayOnly bool
+	ClientProfile       *ClientProfile
 }
 
 type ChannelConstraints struct {

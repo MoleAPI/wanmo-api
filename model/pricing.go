@@ -83,6 +83,11 @@ type Pricing struct {
 	PublicPerImage    bool                        `json:"-"`
 }
 
+type GroupClientRestriction struct {
+	AllowedClients []string `json:"allowed_clients,omitempty"`
+	RequireStream  bool     `json:"require_stream,omitempty"`
+}
+
 type PricingVendor struct {
 	ID          int    `json:"id"`
 	Name        string `json:"name"`
@@ -103,10 +108,11 @@ var (
 	lastGetPricingWithOfflineTime time.Time
 	updatePricingWithOfflineLock  sync.Mutex
 
-	// 缓存映射：模型名 -> 启用分组 / 计费类型
-	modelEnableGroups     = make(map[string][]string)
-	modelQuotaTypeMap     = make(map[string]int)
-	modelEnableGroupsLock = sync.RWMutex{}
+	// 缓存映射：模型名 -> 启用分组 / 计费类型 / 分组客户端限制
+	modelEnableGroups       = make(map[string][]string)
+	modelQuotaTypeMap       = make(map[string]int)
+	groupClientRestrictions = make(map[string]GroupClientRestriction)
+	modelEnableGroupsLock   = sync.RWMutex{}
 )
 
 var (
@@ -415,6 +421,15 @@ func buildPricing(enableAbilities []AbilityWithChannel, hasEnabled map[string]bo
 		}
 	}
 
+	type groupRestrictionAcc struct {
+		seenChannels     map[int]struct{}
+		allHaveClients   bool
+		allRequireStream bool
+		allowedSet       map[string]struct{}
+	}
+	groupRestrictionsAcc := make(map[string]*groupRestrictionAcc)
+	channelSettingsCache := make(map[int]dto.ChannelSettings)
+
 	modelGroupsMap := make(map[string]*types.Set[string])
 	publicPriceRoutes := make(map[string]map[string]PublicPriceRoute)
 	channelPricingRoutes := make(map[int]PublicPriceRoute)
@@ -449,6 +464,41 @@ func buildPricing(enableAbilities []AbilityWithChannel, hasEnabled map[string]bo
 		}
 		if ability.ChannelStatus != common.ChannelStatusEnabled {
 			continue
+		}
+		if publishGlobals {
+			acc := groupRestrictionsAcc[ability.Group]
+			if acc == nil {
+				acc = &groupRestrictionAcc{
+					seenChannels:     make(map[int]struct{}),
+					allHaveClients:   true,
+					allRequireStream: true,
+					allowedSet:       make(map[string]struct{}),
+				}
+				groupRestrictionsAcc[ability.Group] = acc
+			}
+			if _, seen := acc.seenChannels[ability.ChannelId]; !seen {
+				acc.seenChannels[ability.ChannelId] = struct{}{}
+				cs, parsed := channelSettingsCache[ability.ChannelId]
+				if !parsed {
+					if ability.ChannelSetting != nil && strings.TrimSpace(*ability.ChannelSetting) != "" {
+						_ = common.UnmarshalJsonStr(*ability.ChannelSetting, &cs)
+					}
+					channelSettingsCache[ability.ChannelId] = cs
+				}
+				if len(cs.AllowedClients) == 0 {
+					acc.allHaveClients = false
+				} else {
+					for _, raw := range cs.AllowedClients {
+						id := strings.ToLower(strings.TrimSpace(raw))
+						if dto.IsAllowedClientPreset(id) {
+							acc.allowedSet[id] = struct{}{}
+						}
+					}
+				}
+				if !cs.RequireStream {
+					acc.allRequireStream = false
+				}
+			}
 		}
 		route, checked := channelPricingRoutes[ability.ChannelId]
 		if !checked {
@@ -677,6 +727,26 @@ func buildPricing(enableAbilities []AbilityWithChannel, hasEnabled map[string]bo
 
 	// 刷新缓存映射，供高并发快速查询
 	if publishGlobals {
+		newGroupClientRestrictions := make(map[string]GroupClientRestriction)
+		for group, acc := range groupRestrictionsAcc {
+			if len(acc.seenChannels) == 0 {
+				continue
+			}
+			var clients []string
+			if acc.allHaveClients && len(acc.allowedSet) > 0 {
+				clients = make([]string, 0, len(acc.allowedSet))
+				for id := range acc.allowedSet {
+					clients = append(clients, id)
+				}
+				slices.Sort(clients)
+			}
+			if len(clients) > 0 || acc.allRequireStream {
+				newGroupClientRestrictions[group] = GroupClientRestriction{
+					AllowedClients: clients,
+					RequireStream:  acc.allRequireStream,
+				}
+			}
+		}
 		modelEnableGroupsLock.Lock()
 		modelEnableGroups = make(map[string][]string)
 		modelQuotaTypeMap = make(map[string]int)
@@ -684,6 +754,7 @@ func buildPricing(enableAbilities []AbilityWithChannel, hasEnabled map[string]bo
 			modelEnableGroups[p.ModelName] = p.EnableGroup
 			modelQuotaTypeMap[p.ModelName] = p.QuotaType
 		}
+		groupClientRestrictions = newGroupClientRestrictions
 		modelEnableGroupsLock.Unlock()
 	}
 
@@ -821,4 +892,23 @@ func publicPriceChannelRoute(channelType int, raw *string) PublicPriceRoute {
 		route.TrainingPolicy = "may_train"
 	}
 	return route
+}
+
+// GetGroupClientRestrictions returns a copy of aggregated client restrictions
+// for groups where every enabled channel enforces client or streaming limits.
+func GetGroupClientRestrictions() map[string]GroupClientRestriction {
+	_ = GetPricing()
+	modelEnableGroupsLock.RLock()
+	defer modelEnableGroupsLock.RUnlock()
+	if len(groupClientRestrictions) == 0 {
+		return nil
+	}
+	out := make(map[string]GroupClientRestriction, len(groupClientRestrictions))
+	for group, r := range groupClientRestrictions {
+		out[group] = GroupClientRestriction{
+			AllowedClients: slices.Clone(r.AllowedClients),
+			RequireStream:  r.RequireStream,
+		}
+	}
+	return out
 }

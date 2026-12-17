@@ -601,6 +601,10 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			}
 			break
 		}
+		userID := c.GetInt("id")
+		releaseLane := func() {
+			service.ReleaseLaneForUser(channel, userID)
+		}
 
 		// getChannel may switch auto-group to a paid group on retry (free channel
 		// failed first). If the request was admitted free (no billing session) but
@@ -610,6 +614,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		if relayInfo.Billing == nil {
 			repriced, priceErr := helper.ModelPriceHelper(c, relayInfo, tokens, meta)
 			if priceErr != nil {
+				releaseLane()
 				newAPIError = types.NewError(priceErr, types.ErrorCodeModelPriceError, types.ErrOptionWithStatusCode(http.StatusBadRequest))
 				break
 			}
@@ -617,6 +622,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 				common.SetContextKey(c, constant.ContextKeyFreeFailoverReprice, true)
 				newAPIError = service.PreConsumeBilling(c, repriced.QuotaToPreConsume, relayInfo)
 				if newAPIError != nil {
+					releaseLane()
 					break
 				}
 			}
@@ -624,12 +630,14 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 
 		service.AppendUsedChannel(c, channel.Id)
 		if billingErr := service.PrepareTieredBillingForSelectedGroup(c, relayInfo); billingErr != nil {
+			releaseLane()
 			newAPIError = billingErr
 			break
 		}
 		triedChannels[channel.Id] = true
 		bodyStorage, bodyErr := common.GetBodyStorage(c)
 		if bodyErr != nil {
+			releaseLane()
 			// Ensure consistent 413 for oversized bodies even when error occurs later (e.g., retry path)
 			if common.IsRequestBodyTooLargeError(bodyErr) || errors.Is(bodyErr, common.ErrRequestBodyTooLarge) {
 				newAPIError = types.NewErrorWithStatusCode(bodyErr, types.ErrorCodeReadRequestBodyFailed, http.StatusRequestEntityTooLarge, types.ErrOptionWithSkipRetry())
@@ -657,7 +665,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		}
 		finishReply()
 
-		service.ReleaseLane(channel)
+		releaseLane()
 
 		if newAPIError == nil {
 			service.MarkRequestPolicySuccess(c, relayInfo.StreamStatus)
@@ -789,6 +797,7 @@ func fastTokenCountMetaForPricing(request dto.Request) *types.TokenCountMeta {
 }
 
 func getChannel(c *gin.Context, info *relaycommon.RelayInfo, retryParam *service.RetryParam, skipChannels ...map[int]bool) (*model.Channel, *types.NewAPIError) {
+	userID := c.GetInt("id")
 	// A cooled lane is a last resort; a cooled host must not consume more retries.
 	var cooled *model.Channel
 	cooledGroup := ""
@@ -810,6 +819,11 @@ func getChannel(c *gin.Context, info *relaycommon.RelayInfo, retryParam *service
 			Name:    c.GetString("channel_name"),
 			AutoBan: &autoBanInt,
 		}
+		if picked.Id > 0 {
+			if cached, cacheErr := model.CacheGetChannel(picked.Id); cacheErr == nil && cached != nil {
+				picked = cached
+			}
+		}
 		// The distributor picks before the prompt is measured, so the first attempt
 		// can land on a lane its own 413 already proved too small, and a paid model
 		// has no retry budget to recover with. Fall through to the selection below,
@@ -817,25 +831,28 @@ func getChannel(c *gin.Context, info *relaycommon.RelayInfo, retryParam *service
 		// A long prompt also leaves an unproven first pick: the hunt below finds a
 		// lane that has served this size, and comes back to an unproven one if none has.
 		if _, pinned, _ := service.GetChannelConstraints(c).ResolvedPin(); pinned {
+			if !service.TryAcquireLaneForUser(picked, userID) {
+				return nil, types.NewErrorWithStatusCode(fmt.Errorf("All providers for model %q are busy right now (they hit their rate limit). This is not a spelling error. Please try again in a little while, or switch to another model.", info.OriginModelName), types.ErrorCodeGetChannelFailed, http.StatusServiceUnavailable, types.ErrOptionWithSkipRetry())
+			}
 			service.RequestPolicy(c).BeginAttempt(picked, info.UsingGroup)
 			return picked, nil
 		}
 		fit := service.LanePromptFit(picked.Id, info.GetEstimatePromptTokens())
 		host := service.UpstreamHostOf(c.GetString(string(constant.ContextKeyChannelBaseUrl)))
 		hostCooled := service.HostCooled(host)
-		laneUnavailable := service.LaneCooled(picked.Id) || hostCooled || service.HostStallingFor(c.GetInt("id"), host)
+		laneUnavailable := service.LaneCooled(picked.Id) || hostCooled || service.HostStallingFor(userID, host)
+		laneSaturated := false
 		if !laneUnavailable && (fit == service.LaneFitProven || (fit == service.LaneFitUnknown && info.GetEstimatePromptTokens() < service.LongPromptFloor)) {
-			service.RequestPolicy(c).BeginAttempt(picked, info.UsingGroup)
-			return picked, nil
+			if service.TryAcquireLaneForUser(picked, userID) {
+				service.RequestPolicy(c).BeginAttempt(picked, info.UsingGroup)
+				return picked, nil
+			}
+			laneSaturated = true
 		}
-		if picked.Id > 0 && (laneUnavailable || fit == service.LaneFitRejected) {
+		if picked.Id > 0 && (laneUnavailable || laneSaturated || fit == service.LaneFitRejected) {
 			skipCooled[picked.Id] = true
-			if !hostCooled && fit != service.LaneFitRejected {
-				if cached, cacheErr := model.CacheGetChannel(picked.Id); cacheErr == nil && cached != nil {
-					cooled = cached
-				} else {
-					cooled = picked
-				}
+			if !laneSaturated && !hostCooled && fit != service.LaneFitRejected {
+				cooled = picked
 				cooledGroup = common.GetContextKeyString(c, constant.ContextKeyAutoGroup)
 				if cooledGroup == "" {
 					cooledGroup = info.UsingGroup
@@ -889,7 +906,7 @@ func getChannel(c *gin.Context, info *relaycommon.RelayInfo, retryParam *service
 			if unproven == nil {
 				unproven, unprovenGroup = channel, selectGroup
 			}
-		} else if service.TryAcquireLane(channel) {
+		} else if service.TryAcquireLaneForUser(channel, userID) {
 			acquired, acquiredProven = true, fit == service.LaneFitProven
 			break
 		}
@@ -898,17 +915,17 @@ func getChannel(c *gin.Context, info *relaycommon.RelayInfo, retryParam *service
 	}
 	if stalled && sawProven && (!acquired || info.LongPromptStalls >= 2) {
 		if acquired {
-			service.ReleaseLane(channel)
+			service.ReleaseLaneForUser(channel, userID)
 		}
 		return nil, types.NewError(fmt.Errorf("no lane proven at %d prompt tokens answered for model %s after %d stall(s)", promptTokens, info.OriginModelName, info.LongPromptStalls), types.ErrorCodeGetChannelFailed, types.ErrOptionWithSkipRetry())
 	}
-	if !acquired && unproven != nil && service.TryAcquireLane(unproven) {
+	if !acquired && unproven != nil && service.TryAcquireLaneForUser(unproven, userID) {
 		channel, selectGroup, err, acquired = unproven, unprovenGroup, nil, true
 	}
 	if longPrompt && acquired {
 		logger.LogInfo(c, fmt.Sprintf("long-prompt: %d tokens to lane #%d (%s), proven=%t, proven lane seen=%t, stalls so far=%d", promptTokens, channel.Id, channel.Name, acquiredProven, sawProven, info.LongPromptStalls))
 	}
-	if !acquired && cooled != nil && service.TryAcquireLane(cooled) {
+	if !acquired && cooled != nil && service.TryAcquireLaneForUser(cooled, userID) {
 		channel, selectGroup, err, acquired = cooled, cooledGroup, nil, true
 	}
 	// The hunt leaves the auto group of its LAST draw in the context, and billing
@@ -926,7 +943,7 @@ func getChannel(c *gin.Context, info *relaycommon.RelayInfo, retryParam *service
 	capacityFault := info.LastError == nil || info.LastError.StatusCode == http.StatusTooManyRequests || info.LastError.StatusCode >= http.StatusInternalServerError
 	if !acquired && !firstByteTimeout && capacityFault && len(skipChannels) > 0 && len(skipChannels[0]) > 0 {
 		channel, selectGroup, err = service.CacheGetRandomSatisfiedChannel(retryParam)
-		if err == nil && channel != nil && (service.HostCooled(service.UpstreamHostOf(channel.GetBaseURL())) || !service.TryAcquireLane(channel)) {
+		if err == nil && channel != nil && (service.HostCooled(service.UpstreamHostOf(channel.GetBaseURL())) || !service.TryAcquireLaneForUser(channel, userID)) {
 			channel = nil
 		}
 		acquired = err == nil && channel != nil
@@ -941,6 +958,9 @@ func getChannel(c *gin.Context, info *relaycommon.RelayInfo, retryParam *service
 		return nil, types.NewError(fmt.Errorf("failed to get an available channel for model %s in group %s (retry): %s", info.OriginModelName, selectGroup, err.Error()), types.ErrorCodeGetChannelFailed, types.ErrOptionWithSkipRetry())
 	}
 	if channel == nil {
+		if filteredBy, _ := common.GetContextKeyType[taskdto.ChannelFilterKind](c, constant.ContextKeyChannelFilteredBy); filteredBy == taskdto.FilterClientProfile {
+			return nil, types.NewErrorWithStatusCode(errors.New(taskdto.ClientNotAllowedMessage), types.ErrorCodeClientNotAllowed, http.StatusForbidden, types.ErrOptionWithSkipRetry())
+		}
 		if msg, capped := service.TokenPriceCapMessage(c, info.OriginModelName); capped {
 			return nil, types.NewErrorWithStatusCode(errors.New(msg), types.ErrorCodeGetChannelFailed, http.StatusPaymentRequired, types.ErrOptionWithSkipRetry())
 		}
@@ -976,7 +996,7 @@ func getChannel(c *gin.Context, info *relaycommon.RelayInfo, retryParam *service
 	service.RequestPolicy(c).BeginAttempt(channel, selectGroup)
 	newAPIError := middleware.SetupContextForSelectedChannel(c, channel, info.OriginModelName)
 	if newAPIError != nil {
-		service.ReleaseLane(channel)
+		service.ReleaseLaneForUser(channel, userID)
 		return nil, newAPIError
 	}
 	return channel, nil

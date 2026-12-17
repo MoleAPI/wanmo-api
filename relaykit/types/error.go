@@ -73,6 +73,7 @@ const (
 	ErrorCodeReadRequestBodyFailed ErrorCode = "read_request_body_failed"
 	ErrorCodeConvertRequestFailed  ErrorCode = "convert_request_failed"
 	ErrorCodeAccessDenied          ErrorCode = "access_denied"
+	ErrorCodeClientNotAllowed      ErrorCode = "client_not_allowed"
 
 	// request error
 	ErrorCodeBadRequestBody ErrorCode = "bad_request_body"

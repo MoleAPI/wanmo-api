@@ -149,6 +149,8 @@ type PricingCatalogDetail struct {
 	GroupTiers map[string]string `json:"group_tiers,omitempty"`
 	// Data-protection profile per group, only for groups with a recorded policy.
 	GroupProviders map[string]GroupDataPolicy `json:"group_providers" validate:"required"`
+	// Client access restrictions per group, only for groups where every enabled channel is restricted.
+	GroupClientRestrictions map[string]GroupClientRestriction `json:"group_client_restrictions,omitempty"`
 	// Raw ratios behind the display prices, for the pricing breakdown.
 	ModelRatio       float64  `json:"model_ratio"`
 	CompletionRatio  float64  `json:"completion_ratio"`
@@ -193,6 +195,8 @@ type PricingCatalogData struct {
 	// model's callable routes. 11 keys, so it rides the list rather than needing
 	// a request of its own.
 	SupportedEndpoint map[string]EndpointInfo `json:"supported_endpoint,omitempty"`
+	// Client access restrictions per visible group, only for restricted groups.
+	GroupClientRestrictions map[string]GroupClientRestriction `json:"group_client_restrictions,omitempty"`
 }
 
 type PricingCatalogCounts struct {
@@ -242,6 +246,8 @@ type PricingModelGroupsData struct {
 	GroupTiers map[string]string `json:"group_tiers,omitempty"`
 	// Data-protection profile per group, only for groups with a recorded policy.
 	GroupProviders map[string]GroupDataPolicy `json:"group_providers" validate:"required"`
+	// Client access restrictions per group, only for restricted groups.
+	GroupClientRestrictions map[string]GroupClientRestriction `json:"group_client_restrictions,omitempty"`
 	// Absent when no provider of the model trains on or retains inputs and no
 	// consent is needed.
 	OwnPurpose *OwnPurposeSummary `json:"own_purpose,omitempty"`
@@ -270,16 +276,24 @@ type EndpointInfo struct {
 	Method string `json:"method"`
 }
 
+// GroupClientRestriction describes the aggregated client and streaming
+// requirements of a billing group whose enabled channels are all restricted.
+type GroupClientRestriction struct {
+	AllowedClients []string `json:"allowed_clients,omitempty"`
+	RequireStream  bool     `json:"require_stream,omitempty"`
+}
+
 type PricingData struct {
-	Success           bool                    `json:"success"`
-	Data              []PricingModel          `json:"data" validate:"required"`
-	Vendors           []PricingVendor         `json:"vendors" validate:"required"`
-	GroupRatio        map[string]float64      `json:"group_ratio"`
-	UsableGroup       map[string]string       `json:"usable_group"`
-	SupportedEndpoint map[string]EndpointInfo `json:"supported_endpoint"`
-	AutoGroups        []string                `json:"auto_groups" validate:"required"`
-	ShowOriginalPrice bool                    `json:"show_original_price"`
-	ModelOrder        ModelSquareOrder        `json:"model_order"`
+	Success                 bool                              `json:"success"`
+	Data                    []PricingModel                    `json:"data" validate:"required"`
+	Vendors                 []PricingVendor                   `json:"vendors" validate:"required"`
+	GroupRatio              map[string]float64                `json:"group_ratio"`
+	UsableGroup             map[string]string                 `json:"usable_group"`
+	SupportedEndpoint       map[string]EndpointInfo           `json:"supported_endpoint"`
+	AutoGroups              []string                          `json:"auto_groups" validate:"required"`
+	ShowOriginalPrice       bool                              `json:"show_original_price"`
+	ModelOrder              ModelSquareOrder                  `json:"model_order"`
+	GroupClientRestrictions map[string]GroupClientRestriction `json:"group_client_restrictions,omitempty"`
 }
 
 // ModelSquareOrder is the model square's recommended order and its orders by

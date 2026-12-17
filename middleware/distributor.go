@@ -109,106 +109,14 @@ func Distribute() func(c *gin.Context) {
 					abortWithOpenAiMessage(c, http.StatusBadRequest, i18n.T(c, i18n.MsgDistributorModelNameRequired))
 					return
 				}
-				usingGroup := common.GetContextKeyString(c, constant.ContextKeyUsingGroup)
-				// Per-model group override from the token's mapping: resolves to a
-				// comma-separated scoped-auto group the channel-select engine already
-				// handles. Unmapped models keep the base (usually auto) behavior; an
-				// explicit X-Group header below still wins.
-				if mappingJSON := common.GetContextKeyString(c, constant.ContextKeyTokenGroupMapping); mappingJSON != "" {
-					mapping := service.ParseTokenGroupMapping(mappingJSON)
-					accountGroup := common.GetContextKeyString(c, constant.ContextKeyUserGroup)
-					// Resolved at most once per request and shared by both lookups:
-					// expanding a price band is a sequential scan over abilities (the
-					// primary key leads with group, so a model filter cannot use it),
-					// and only an entry that actually sets a band ever calls this.
-					var candidates []string
-					var candidatesLoaded bool
-					candidatesFor := func(modelName string) func() []string {
-						return func() []string {
-							if candidatesLoaded {
-								return candidates
-							}
-							candidatesLoaded = true
-							groups, err := model.GroupsServingModel(modelName)
-							if err != nil {
-								common.SysError("failed to load groups serving model " + modelName + ": " + err.Error())
-								return nil
-							}
-							candidates = groups
-							return candidates
-						}
+				usingGroup, refused := resolveRequestGroup(c, modelRequest.Model)
+				if refused != nil {
+					if refused.code != "" {
+						abortWithOpenAiMessage(c, refused.status, refused.message, refused.code)
+					} else {
+						abortWithOpenAiMessage(c, refused.status, refused.message)
 					}
-					matchName := ratio_setting.FormatMatchingModelName(modelRequest.Model)
-					mappedGroup, mappedOrdered := service.ResolveTokenPinForModel(mapping, accountGroup, modelRequest.Model, "", candidatesFor(modelRequest.Model))
-					if mappedGroup == "" {
-						mappedGroup, mappedOrdered = service.ResolveTokenPinForModel(mapping, accountGroup, matchName, "", candidatesFor(matchName))
-					}
-					// A catalog-hidden preview name is the same model the key pinned under its
-					// public name: SillyTavern still sends gemini-3.1-pro-preview while the pin
-					// picker only offers gemini-3.1-pro, so the pin silently fell through.
-					publicName := ""
-					if model_setting.IsCatalogHiddenModel(modelRequest.Model) {
-						publicName = strings.Replace(modelRequest.Model, "-preview", "", 1)
-					}
-					if mappedGroup == "" && publicName != "" {
-						mappedGroup, mappedOrdered = service.ResolveTokenPinForModel(mapping, accountGroup, publicName, "", candidatesFor(modelRequest.Model))
-					}
-					// The pin must follow the name routing serves: x@temperature:1, x-thinking
-					// and a case or separator variant are all served as x, so they get x's pin.
-					servedName := ratio_setting.RoutingMatchModelName(modelRequest.Model)
-					if variant, ok := model.ResolveModelNameVariant(servedName); ok {
-						servedName = variant
-					}
-					if servedName == modelRequest.Model || servedName == matchName {
-						servedName = ""
-					}
-					if mappedGroup == "" && servedName != "" {
-						mappedGroup, mappedOrdered = service.ResolveTokenPinForModel(mapping, accountGroup, servedName, "", candidatesFor(servedName))
-					}
-					if mappedGroup != "" {
-						usingGroup = mappedGroup
-						common.SetContextKey(c, constant.ContextKeyUsingGroup, mappedGroup)
-						common.SetContextKey(c, constant.ContextKeyTokenGroup, mappedGroup)
-						common.SetContextKey(c, constant.ContextKeyTokenGroupMappingApplied, true)
-						common.SetContextKey(c, constant.ContextKeyTokenGroupOrdered, mappedOrdered)
-					} else if service.TokenPinsModel(mapping, modelRequest.Model) ||
-						service.TokenPinsModel(mapping, matchName) ||
-						(publicName != "" && service.TokenPinsModel(mapping, publicName)) ||
-						(servedName != "" && service.TokenPinsModel(mapping, servedName)) {
-						// Nothing the pin allows is enabled right now. Falling through here
-						// dropped the pin and billed the caller on the open chain, so a price
-						// ceiling stopped existing exactly when every lane under it went down.
-						abortWithOpenAiMessage(c, http.StatusServiceUnavailable,
-							fmt.Sprintf("No provider for \"%s\" is available within the limits pinned on this API key right now. The model is served by other providers outside those limits. Widen or clear the pin in your key settings, or wait for the pinned providers to come back.", modelRequest.Model),
-							types.ErrorCodeGetChannelFailed)
-						return
-					}
-				}
-				// per-request group override via header (any relay path).
-				// Authorize against the user's ACCOUNT group (ContextKeyUserGroup),
-				// not usingGroup: the latter is the token-effective group (often
-				// "auto" or a token-pinned group), so the user's special-group
-				// grants would be missed.
-				if headerGroup := c.GetHeader("X-Group"); headerGroup != "" {
-					userGroup := common.GetContextKeyString(c, constant.ContextKeyUserGroup)
-					if headerGroup != usingGroup &&
-						headerGroup != "auto" &&
-						!service.GroupInUserUsableGroups(userGroup, headerGroup) {
-						abortWithOpenAiMessage(c, http.StatusForbidden, "No permission to access this group")
-						return
-					}
-					usingGroup = headerGroup
-					common.SetContextKey(c, constant.ContextKeyUsingGroup, usingGroup)
-					// The channel-select retry pool (RetryParam.TokenGroup) reads
-					// ContextKeyTokenGroup, not usingGroup. Without this, a header
-					// pin selected the first channel correctly but a forced retry
-					// (e.g. a per-upstream moderation 400 that fails over) fell back
-					// to the token's auto group and served an out-of-pin channel
-					// (pinned to one relay, rejected, retried onto another). Mirror
-					// the per-model GroupMapping pin: scope BOTH keys to the header.
-					common.SetContextKey(c, constant.ContextKeyTokenGroup, usingGroup)
-					common.SetContextKey(c, constant.ContextKeyTokenGroupMappingApplied, true)
-					common.SetContextKey(c, constant.ContextKeyTokenGroupOrdered, false)
+					return
 				}
 				// check path is /pg/chat/completions
 				if strings.HasPrefix(c.Request.URL.Path, "/pg/chat/completions") {
@@ -246,7 +154,7 @@ func Distribute() func(c *gin.Context) {
 							userGroup := common.GetContextKeyString(c, constant.ContextKeyUserGroup)
 							autoGroups := service.GetTokenAutoGroups(c, userGroup, usingGroup)
 							for _, g := range autoGroups {
-								if model.IsChannelEnabledForGroupModel(g, modelRequest.Model, preferred.Id) {
+								if model.IsChannelEnabledForGroupModel(g, modelRequest.Model, preferred.Id) && !service.LaneExceedsTokenPriceCap(c, g, modelRequest.Model) {
 									common.SetContextKey(c, constant.ContextKeyAutoGroup, g)
 									if usingGroup == "auto" && common.AutoGroupFailoverMaxRatio > 0 {
 										if _, anchored := common.GetContextKey(c, constant.ContextKeyAutoGroupAnchorRatio); !anchored {
@@ -259,7 +167,7 @@ func Distribute() func(c *gin.Context) {
 									break
 								}
 							}
-						} else if model.IsChannelEnabledForGroupModel(usingGroup, modelRequest.Model, preferred.Id) {
+						} else if model.IsChannelEnabledForGroupModel(usingGroup, modelRequest.Model, preferred.Id) && !service.LaneExceedsTokenPriceCap(c, usingGroup, modelRequest.Model) {
 							channel = preferred
 							affinityUsable = true
 							service.MarkChannelAffinityUsed(c, usingGroup, preferred.Id)
@@ -305,6 +213,10 @@ func Distribute() func(c *gin.Context) {
 					}
 
 					if err != nil || channel == nil {
+						if msg, capped := service.TokenPriceCapMessage(c, modelRequest.Model); capped {
+							abortWithOpenAiMessage(c, http.StatusPaymentRequired, msg, types.ErrorCodeGetChannelFailed)
+							return
+						}
 						// A pinned token whose groups are all down gets a targeted error
 						// when the model is still served elsewhere - the OVERRIDE is the
 						// lockout, not the platform. Pins come as a per-model GroupMapping
@@ -317,6 +229,10 @@ func Distribute() func(c *gin.Context) {
 						if tokenPinned &&
 							model.HasEnabledChannelForModelOutsideGroups(modelRequest.Model, service.ParseTokenGroups(usingGroup)) {
 							abortWithOpenAiMessage(c, http.StatusServiceUnavailable, fmt.Sprintf("This API key is pinned to a billing group that currently has no available provider for %q - the model itself is online and served by other groups. This is a problem with the key, not the model: open your token settings and set its group to \"auto\" (or delete the pin), then retry.", modelRequest.Model), types.ErrorCodeGetChannelFailed)
+							return
+						}
+						if blocked := service.RequestBlockedGroups(c); len(blocked) > 0 && model.ModelHasAnyChannel(modelRequest.Model) {
+							abortWithOpenAiMessage(c, http.StatusServiceUnavailable, fmt.Sprintf("No provider for %q is available right now outside the groups this API key blocks for it (%s). Unblock a group in your key settings, or try again in a little while.", modelRequest.Model, strings.Join(blocked, ", ")), types.ErrorCodeGetChannelFailed)
 							return
 						}
 						// A name that differs from a served model only in separators
@@ -366,6 +282,126 @@ func Distribute() func(c *gin.Context) {
 			service.RecordChannelAffinity(c, channel.Id)
 		}
 	}
+}
+
+const headerGroupForbiddenMessage = "No permission to access this group"
+
+type groupRefusal struct {
+	status  int
+	message string
+	code    types.ErrorCode
+}
+
+// resolveRequestGroup applies the key's per model group pin and the X-Group header for modelName.
+func resolveRequestGroup(c *gin.Context, modelName string) (string, *groupRefusal) {
+	usingGroup := common.GetContextKeyString(c, constant.ContextKeyUsingGroup)
+	var blocked []string
+	// Per-model group override from the token's mapping: resolves to a
+	// comma-separated scoped-auto group the channel-select engine already
+	// handles. Unmapped models keep the base (usually auto) behavior; an
+	// explicit X-Group header below still wins.
+	if mappingJSON := common.GetContextKeyString(c, constant.ContextKeyTokenGroupMapping); mappingJSON != "" {
+		mapping := service.ParseTokenGroupMapping(mappingJSON)
+		accountGroup := common.GetContextKeyString(c, constant.ContextKeyUserGroup)
+		// Resolved at most once per request and shared by both lookups:
+		// expanding a price band is a sequential scan over abilities (the
+		// primary key leads with group, so a model filter cannot use it),
+		// and only an entry that actually sets a band ever calls this.
+		var candidates []string
+		var candidatesLoaded bool
+		candidatesFor := func(modelName string) func() []string {
+			return func() []string {
+				if candidatesLoaded {
+					return candidates
+				}
+				candidatesLoaded = true
+				groups, err := model.GroupsServingModel(modelName)
+				if err != nil {
+					common.SysError("failed to load groups serving model " + modelName + ": " + err.Error())
+					return nil
+				}
+				candidates = groups
+				return candidates
+			}
+		}
+		matchName := ratio_setting.FormatMatchingModelName(modelName)
+		mappedGroup, mappedOrdered := service.ResolveTokenPinForModel(mapping, accountGroup, modelName, "", candidatesFor(modelName))
+		if mappedGroup == "" {
+			mappedGroup, mappedOrdered = service.ResolveTokenPinForModel(mapping, accountGroup, matchName, "", candidatesFor(matchName))
+		}
+		// A catalog-hidden preview name is the same model the key pinned under its
+		// public name: SillyTavern still sends gemini-3.1-pro-preview while the pin
+		// picker only offers gemini-3.1-pro, so the pin silently fell through.
+		publicName := ""
+		if model_setting.IsCatalogHiddenModel(modelName) {
+			publicName = strings.Replace(modelName, "-preview", "", 1)
+		}
+		if mappedGroup == "" && publicName != "" {
+			mappedGroup, mappedOrdered = service.ResolveTokenPinForModel(mapping, accountGroup, publicName, "", candidatesFor(modelName))
+		}
+		// The pin must follow the name routing serves: x@temperature:1, x-thinking
+		// and a case or separator variant are all served as x, so they get x's pin.
+		servedName := ratio_setting.RoutingMatchModelName(modelName)
+		if variant, ok := model.ResolveModelNameVariant(servedName); ok {
+			servedName = variant
+		}
+		if servedName == modelName || servedName == matchName {
+			servedName = ""
+		}
+		if mappedGroup == "" && servedName != "" {
+			mappedGroup, mappedOrdered = service.ResolveTokenPinForModel(mapping, accountGroup, servedName, "", candidatesFor(servedName))
+		}
+		blocked = service.TokenBlockedGroupsForModel(mapping, modelName, matchName, publicName, servedName)
+		if mappedGroup != "" {
+			usingGroup = mappedGroup
+			common.SetContextKey(c, constant.ContextKeyUsingGroup, mappedGroup)
+			common.SetContextKey(c, constant.ContextKeyTokenGroup, mappedGroup)
+			common.SetContextKey(c, constant.ContextKeyTokenGroupMappingApplied, true)
+			common.SetContextKey(c, constant.ContextKeyTokenGroupOrdered, mappedOrdered)
+		} else if service.TokenPinsModel(mapping, modelName) ||
+			service.TokenPinsModel(mapping, matchName) ||
+			(publicName != "" && service.TokenPinsModel(mapping, publicName)) ||
+			(servedName != "" && service.TokenPinsModel(mapping, servedName)) {
+			// Nothing the pin allows is enabled right now. Falling through here
+			// dropped the pin and billed the caller on the open chain, so a price
+			// ceiling stopped existing exactly when every lane under it went down.
+			return usingGroup, &groupRefusal{http.StatusServiceUnavailable,
+				fmt.Sprintf("No provider for \"%s\" is available within the limits pinned on this API key right now. The model is served by other providers outside those limits. Widen or clear the pin in your key settings, or wait for the pinned providers to come back.", modelName),
+				types.ErrorCodeGetChannelFailed}
+		}
+	}
+	// per-request group override via header (any relay path).
+	// Authorize against the user's ACCOUNT group (ContextKeyUserGroup),
+	// not usingGroup: the latter is the token-effective group (often
+	// "auto" or a token-pinned group), so the user's special-group
+	// grants would be missed.
+	if headerGroup := c.GetHeader("X-Group"); headerGroup != "" {
+		userGroup := common.GetContextKeyString(c, constant.ContextKeyUserGroup)
+		if headerGroup != usingGroup &&
+			headerGroup != "auto" &&
+			!service.GroupInUserUsableGroups(userGroup, headerGroup) {
+			return usingGroup, &groupRefusal{status: http.StatusForbidden, message: headerGroupForbiddenMessage}
+		}
+		usingGroup = headerGroup
+		common.SetContextKey(c, constant.ContextKeyUsingGroup, usingGroup)
+		// The channel-select retry pool (RetryParam.TokenGroup) reads
+		// ContextKeyTokenGroup, not usingGroup. Without this, a header
+		// pin selected the first channel correctly but a forced retry
+		// (e.g. a per-upstream moderation 400 that fails over) fell back
+		// to the token's auto group and served an out-of-pin channel
+		// (pinned to one relay, rejected, retried onto another). Mirror
+		// the per-model GroupMapping pin: scope BOTH keys to the header.
+		common.SetContextKey(c, constant.ContextKeyTokenGroup, usingGroup)
+		common.SetContextKey(c, constant.ContextKeyTokenGroupMappingApplied, true)
+		common.SetContextKey(c, constant.ContextKeyTokenGroupOrdered, false)
+	}
+	// Set on every call, free-auto resolves several models on one request.
+	common.SetContextKey(c, constant.ContextKeyTokenBlockedGroups, blocked)
+	if !service.IsCompositeTokenGroup(usingGroup) && slices.Contains(blocked, usingGroup) {
+		return usingGroup, &groupRefusal{status: http.StatusForbidden,
+			message: fmt.Sprintf("This API key blocks the group \"%s\" for \"%s\". Unblock it in your key settings or route the request to another group.", usingGroup, modelName)}
+	}
+	return usingGroup, nil
 }
 
 // noAvailableChannelMessage explains a 503 for a task-plugin-claimed model.

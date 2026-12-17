@@ -20,7 +20,7 @@ func BuildTaskPluginView(task *model.Task) (dto.TaskView, error) {
 		Platform:   string(task.Platform),
 		Status:     string(task.Status),
 		Progress:   task.Progress,
-		FailReason: task.FailReason,
+		FailReason: task.PublicFailReason(),
 		CreatedAt:  createdAt,
 		UpdatedAt:  task.UpdatedAt,
 		FinishedAt: task.FinishTime,
@@ -29,7 +29,7 @@ func BuildTaskPluginView(task *model.Task) (dto.TaskView, error) {
 		view.FailReason = PublicTaskFailureMessage(task.FailReason)
 	}
 	if len(task.Data) > 0 {
-		if err := common.Unmarshal(task.Data, &view.Data); err != nil {
+		if err := common.Unmarshal(task.PublicData(), &view.Data); err != nil {
 			if task.Status == model.TaskStatusFailure {
 				view.Data = nil
 				return view, nil

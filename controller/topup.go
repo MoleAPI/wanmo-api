@@ -2,6 +2,7 @@ package controller
 
 import (
 	"errors"
+	"maps"
 	"fmt"
 	"math"
 	"net/http"
@@ -463,9 +464,19 @@ func checkTopUpQuota(userId int, amount int64) error {
 	return model.ValidateTopUpQuotaCapacity(userId, creditedQuota)
 }
 
+func paymentError(c *gin.Context, err error) {
+	err = common.PublicError(err)
+	body := gin.H{"message": "error", "data": err.Error()}
+	var message *common.Message
+	if errors.As(err, &message) {
+		maps.Copy(body, message.Fields())
+	}
+	c.JSON(http.StatusOK, body)
+}
+
 func rejectInvalidTopUpQuota(c *gin.Context, userId int, amount int64) bool {
 	if err := checkTopUpQuota(userId, amount); err != nil {
-		c.JSON(http.StatusOK, gin.H{"message": "error", "data": err.Error()})
+		paymentError(c, err)
 		return true
 	}
 	return false

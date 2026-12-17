@@ -1204,7 +1204,7 @@ func TestChannel(c fuego.ContextWithParams[dto.TestChannelParams]) (dto.TestChan
 	}
 	result := testChannel(requestCtx, channel, testUserID, testModel, endpointType, isStream)
 	if result.localErr != nil {
-		resp := dto.TestChannelResponse{Success: false, Message: result.localErr.Error(), Time: 0.0}
+		resp := dto.TestChannelResponse{Success: false, Message: common.PublicError(result.localErr).Error(), Time: 0.0}
 		if result.newAPIError != nil {
 			resp.ErrorCode = result.newAPIError.GetErrorCode()
 		}
@@ -1214,7 +1214,7 @@ func TestChannel(c fuego.ContextWithParams[dto.TestChannelParams]) (dto.TestChan
 	milliseconds := tok.Sub(tik).Milliseconds()
 	consumedTime := float64(milliseconds) / 1000.0
 	if result.newAPIError != nil {
-		return dto.TestChannelResponse{Success: false, Message: result.newAPIError.Error(), Time: consumedTime, ErrorCode: result.newAPIError.GetErrorCode()}, nil
+		return dto.TestChannelResponse{Success: false, Message: common.PublicError(result.newAPIError).Error(), Time: consumedTime, ErrorCode: result.newAPIError.GetErrorCode()}, nil
 	}
 	go channel.UpdateResponseTime(milliseconds)
 	// An operator testing a channel expects a passing test to bring it back. Only

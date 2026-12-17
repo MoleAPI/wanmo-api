@@ -3,6 +3,8 @@ package controller
 import (
 	"errors"
 	"fmt"
+	"math"
+	"slices"
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
@@ -22,13 +24,14 @@ import (
 )
 
 // sanitizeTokenGroupMapping checks a token's per-model group mapping: valid
-// bounded JSON with sane price bands. A pinned group this account can no
-// longer use is dropped rather than refused: lanes rotate every sync, so a
-// stale pin is the normal state of an old token, and refusing the save locked
-// the owner out of the very edit that would remove it. An entry left with no
-// groups, no band and no auto flag is dropped with it, which sends that model
-// back to the token's base group.
-func sanitizeTokenGroupMapping(userId int, mappingJSON string) (string, error) {
+// bounded JSON with sane price bands. A newly added group this account cannot
+// use is dropped rather than refused. A group the token already pinned for that
+// model stays even while unusable: lanes go dormant and come back, saving the
+// key must not erase the owner's choice, and request time skips it meanwhile
+// (ResolveTokenPinForModel). A group both pinned and blocked stays blocked only.
+// An entry left with no groups, no band, no auto flag and no block is dropped,
+// which sends that model back to the token's base group.
+func sanitizeTokenGroupMapping(userId int, mappingJSON string, previousJSON string) (string, error) {
 	mappingJSON = strings.TrimSpace(mappingJSON)
 	if mappingJSON == "" || mappingJSON == "{}" {
 		return "", nil
@@ -45,6 +48,7 @@ func sanitizeTokenGroupMapping(userId int, mappingJSON string) (string, error) {
 		return "", err
 	}
 	usable := service.GetUserUsableGroups(userGroup)
+	previous := service.ParseTokenGroupMapping(previousJSON)
 	for m, entry := range mapping {
 		if strings.TrimSpace(m) == "" {
 			return "", errors.New("group_mapping contains an empty model name")
@@ -65,25 +69,36 @@ func sanitizeTokenGroupMapping(userId int, mappingJSON string) (string, error) {
 		default:
 			return "", fmt.Errorf("model %q has an unknown failover order %q", m, entry.Order)
 		}
+		blocked := make([]string, 0, len(entry.Exclude))
+		for _, g := range entry.Exclude {
+			g = strings.TrimSpace(g)
+			if g == "" || g == "auto" || slices.Contains(blocked, g) {
+				continue
+			}
+			_, ok := usable[g]
+			if (!ok || !ratio_setting.ContainsGroupRatio(g)) && !slices.Contains(previous[m].Exclude, g) {
+				continue
+			}
+			blocked = append(blocked, g)
+		}
+		entry.Exclude = blocked
 		kept := make([]string, 0, len(entry.Groups))
 		for _, g := range entry.Groups {
 			g = strings.TrimSpace(g)
-			if g == "" {
+			if g == "" || slices.Contains(blocked, g) {
 				continue
 			}
 			if g == "auto" {
 				kept = append(kept, g)
 				continue
 			}
-			if _, ok := usable[g]; !ok {
-				continue
-			}
-			if !ratio_setting.ContainsGroupRatio(g) {
+			_, ok := usable[g]
+			if (!ok || !ratio_setting.ContainsGroupRatio(g)) && !slices.Contains(previous[m].Groups, g) {
 				continue
 			}
 			kept = append(kept, g)
 		}
-		if len(kept) == 0 && !entry.HasBand() && !entry.Auto {
+		if len(kept) == 0 && !entry.HasBand() && !entry.Auto && len(blocked) == 0 {
 			delete(mapping, m)
 			continue
 		}
@@ -107,6 +122,11 @@ var tokenReasoningEfforts = map[string]bool{"": true, "low": true, "medium": tru
 func normalizeTokenReasoningEffort(value string) (string, bool) {
 	effort := strings.ToLower(strings.TrimSpace(value))
 	return effort, tokenReasoningEfforts[effort]
+}
+
+// validTokenPriceCap accepts a key's price ceiling in USD per 1M tokens; 0 clears it.
+func validTokenPriceCap(value float64) bool {
+	return !math.IsNaN(value) && value >= 0 && value <= 100000
 }
 
 // tokenPromptCacheModes are the key settings prompt cache choices; "" is auto.
@@ -368,7 +388,7 @@ func AddToken(c fuego.ContextWithBody[dto.CreateTokenRequest]) (dto.MessageRespo
 		common.SysLog("failed to generate token key: " + err.Error())
 		return dto.FailMsg("Failed to generate token")
 	}
-	groupMapping, err = sanitizeTokenGroupMapping(dto.UserID(c), groupMapping)
+	groupMapping, err = sanitizeTokenGroupMapping(dto.UserID(c), groupMapping, "")
 	if err != nil {
 		return dto.FailMsg(err.Error())
 	}
@@ -407,6 +427,18 @@ func AddToken(c fuego.ContextWithBody[dto.CreateTokenRequest]) (dto.MessageRespo
 			return dto.FailMsg("Invalid prompt cache mode")
 		}
 		cleanToken.PromptCache = mode
+	}
+	if token.MaxInputPrice != nil {
+		if !validTokenPriceCap(*token.MaxInputPrice) {
+			return dto.FailMsg("Invalid max input price")
+		}
+		cleanToken.MaxInputPrice = *token.MaxInputPrice
+	}
+	if token.MaxOutputPrice != nil {
+		if !validTokenPriceCap(*token.MaxOutputPrice) {
+			return dto.FailMsg("Invalid max output price")
+		}
+		cleanToken.MaxOutputPrice = *token.MaxOutputPrice
 	}
 	err = cleanToken.Insert()
 	if err != nil {
@@ -486,7 +518,7 @@ func UpdateToken(c fuego.Context[dto.UpdateTokenRequest, dto.StatusOnlyParams]) 
 		cleanToken.Status = token.Status
 	} else {
 		if token.GroupMapping != nil {
-			cleaned, err := sanitizeTokenGroupMapping(dto.UserID(c), *token.GroupMapping)
+			cleaned, err := sanitizeTokenGroupMapping(dto.UserID(c), *token.GroupMapping, cleanToken.GroupMapping)
 			if err != nil {
 				return dto.Fail[TokenResponse](err.Error())
 			}
@@ -515,6 +547,18 @@ func UpdateToken(c fuego.Context[dto.UpdateTokenRequest, dto.StatusOnlyParams]) 
 				return dto.Fail[TokenResponse]("Invalid prompt cache mode")
 			}
 			cleanToken.PromptCache = mode
+		}
+		if token.MaxInputPrice != nil {
+			if !validTokenPriceCap(*token.MaxInputPrice) {
+				return dto.Fail[TokenResponse]("Invalid max input price")
+			}
+			cleanToken.MaxInputPrice = *token.MaxInputPrice
+		}
+		if token.MaxOutputPrice != nil {
+			if !validTokenPriceCap(*token.MaxOutputPrice) {
+				return dto.Fail[TokenResponse]("Invalid max output price")
+			}
+			cleanToken.MaxOutputPrice = *token.MaxOutputPrice
 		}
 		cleanToken.Group = token.Group
 		if token.CrossGroupRetry != nil {

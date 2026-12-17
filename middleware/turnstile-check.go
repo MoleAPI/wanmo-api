@@ -25,12 +25,11 @@ type turnstileCheckResponse struct {
 	ErrorCodes []string `json:"error-codes"`
 }
 
-func verifyTurnstile(c *gin.Context) bool {
-	response := c.Query("turnstile")
-	if response == "" || len(response) > 2048 || common.TurnstileSecretKey == "" {
+func verifyTurnstile(c *gin.Context, secret, response string) bool {
+	if response == "" || len(response) > 2048 || strings.TrimSpace(secret) == "" {
 		return false
 	}
-	form := url.Values{"secret": {common.TurnstileSecretKey}, "response": {response}}
+	form := url.Values{"secret": {secret}, "response": {response}}
 	if ip, err := netip.ParseAddr(c.ClientIP()); err == nil {
 		ip = ip.Unmap()
 		if ip.IsGlobalUnicast() && !ip.IsPrivate() {
@@ -73,7 +72,15 @@ func verifyTurnstile(c *gin.Context) bool {
 
 func TurnstileCheck() gin.HandlerFunc {
 	return func(c *gin.Context) {
-		if common.TurnstileCheckEnabled && !verifyTurnstile(c) {
+		common.OptionMapRWMutex.RLock()
+		enabled, secret := common.TurnstileCheckEnabled, common.TurnstileSecretKey
+		common.OptionMapRWMutex.RUnlock()
+		if !enabled {
+			c.Next()
+			return
+		}
+		token := strings.TrimSpace(c.Query("turnstile"))
+		if token == "" || !verifyTurnstile(c, secret, token) {
 			c.AbortWithStatusJSON(http.StatusOK, gin.H{
 				"success": false,
 				"message": "Turnstile verification failed, please refresh and try again!",

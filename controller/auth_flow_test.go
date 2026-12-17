@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"sync"
 	"testing"
 	"time"
@@ -275,17 +276,23 @@ func TestEmailVerificationAndResetUseGenericResponses(t *testing.T) {
 	const unknown = "unknown-email@example.com"
 	require.NoError(t, model.DB.Model(user).Update("email", registered).Error)
 	domainRestriction, aliasRestriction := common.EmailDomainRestrictionEnabled, common.EmailAliasRestrictionEnabled
+	registerEnabled, passwordRegister := common.RegisterEnabled, common.PasswordRegisterEnabled
+	emailVerification, passwordLogin := common.EmailVerificationEnabled, common.PasswordLoginEnabled
 	common.EmailDomainRestrictionEnabled, common.EmailAliasRestrictionEnabled = false, false
+	common.RegisterEnabled, common.PasswordRegisterEnabled = true, true
+	common.EmailVerificationEnabled, common.PasswordLoginEnabled = true, true
 	t.Cleanup(func() {
 		common.EmailDomainRestrictionEnabled, common.EmailAliasRestrictionEnabled = domainRestriction, aliasRestriction
+		common.RegisterEnabled, common.PasswordRegisterEnabled = registerEnabled, passwordRegister
+		common.EmailVerificationEnabled, common.PasswordLoginEnabled = emailVerification, passwordLogin
 		common.DeleteKey(unknown, common.EmailVerificationPurpose)
 		common.DeleteKey(registered, common.PasswordResetPurpose)
 	})
 
 	configureEmailDelivery(t, map[string]string{"EmailProvider": "resend", "ResendApiKey": "test-key", "ResendFrom": "sender@example.com"})
-	var deliveries int
+	var deliveries atomic.Int32
 	http.DefaultTransport = emailHTTPTransport(func(*http.Request) (*http.Response, error) {
-		deliveries++
+		deliveries.Add(1)
 		return &http.Response{StatusCode: http.StatusServiceUnavailable, Body: http.NoBody}, nil
 	})
 	router := gin.New()
@@ -300,7 +307,8 @@ func TestEmailVerificationAndResetUseGenericResponses(t *testing.T) {
 			assert.JSONEq(t, `{"success":true,"message":""}`, response.Body.String())
 		}
 	}
-	assert.Equal(t, 2, deliveries)
+	require.NoError(t, WaitForAccountEmails(context.Background()))
+	assert.EqualValues(t, 2, deliveries.Load())
 }
 
 func TestSecurityLoginRejectsChangedOrExpiredAuthorization(t *testing.T) {

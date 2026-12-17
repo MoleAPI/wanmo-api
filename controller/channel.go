@@ -48,6 +48,7 @@ func parseStatusFilter(statusParam string) int {
 }
 
 func clearChannelInfo(channel *model.Channel) {
+	channel.OtherInfo = common.PublicErrorFieldsJSON(channel.OtherInfo)
 	channel.BalanceDetail = channel.GetBalanceDetail()
 	if channel.ChannelInfo.IsMultiKey {
 		channel.ChannelInfo.MultiKeyDisabledReason = nil
@@ -1749,7 +1750,7 @@ func ManageMultiKeys(c fuego.ContextWithBody[MultiKeyManageRequest]) (dto.ApiRes
 				Index:        i,
 				Status:       status,
 				DisabledTime: disabledTime,
-				Reason:       reason,
+				Reason:       common.PublicErrorText(reason),
 				KeyPreview:   keyPreview,
 			})
 		}
@@ -2104,7 +2105,7 @@ func OllamaPullModel(c fuego.ContextWithBody[OllamaModelRequest]) (dto.MessageRe
 	key := strings.Split(channel.Key, "\n")[0]
 	err = ollama.PullOllamaModel(baseURL, key, req.ModelName)
 	if err != nil {
-		return dto.FailMsg(fmt.Sprintf("Failed to pull model: %s", err.Error()))
+		return dto.FailMsg(fmt.Sprintf("Failed to pull model: %s", common.PublicError(err)))
 	}
 
 	return dto.Msg(fmt.Sprintf("Model %s pulled successfully", req.ModelName))
@@ -2156,7 +2157,8 @@ func OllamaPullModelStream(c *gin.Context) {
 
 	// 创建进度回调函数
 	progressCallback := func(progress ollama.OllamaPullResponse) {
-		data, _ := json.Marshal(progress)
+		progress.Status = common.PublicErrorText(progress.Status)
+		data, _ := common.Marshal(progress)
 		fmt.Fprintf(c.Writer, "data: %s\n\n", string(data))
 		c.Writer.Flush()
 	}
@@ -2165,8 +2167,8 @@ func OllamaPullModelStream(c *gin.Context) {
 	err = ollama.PullOllamaModelStream(baseURL, key, req.ModelName, progressCallback)
 
 	if err != nil {
-		errorData, _ := json.Marshal(gin.H{
-			"error": err.Error(),
+		errorData, _ := common.Marshal(gin.H{
+			"error": common.PublicError(err).Error(),
 		})
 		fmt.Fprintf(c.Writer, "data: %s\n\n", string(errorData))
 	} else {
@@ -2211,7 +2213,7 @@ func OllamaDeleteModel(c fuego.ContextWithBody[OllamaModelRequest]) (dto.Message
 	key := strings.Split(channel.Key, "\n")[0]
 	err = ollama.DeleteOllamaModel(baseURL, key, req.ModelName)
 	if err != nil {
-		return dto.FailMsg(fmt.Sprintf("Failed to delete model: %s", err.Error()))
+		return dto.FailMsg(fmt.Sprintf("Failed to delete model: %s", common.PublicError(err)))
 	}
 
 	return dto.Msg(fmt.Sprintf("Model %s deleted successfully", req.ModelName))

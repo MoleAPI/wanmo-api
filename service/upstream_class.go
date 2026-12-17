@@ -375,7 +375,8 @@ func upstreamDetail(msg string) string {
 	}
 	detail = upstreamErrorCode.ReplaceAllString(strings.TrimSpace(detail), "")
 	detail = strings.TrimRight(detail, " .,;:")
-	if len(detail) < 12 || upstreamBareStatus.MatchString(detail) || strings.Contains(detail, "***") {
+	if len(detail) < 12 || upstreamBareStatus.MatchString(detail) || strings.Contains(detail, "***") ||
+		strings.Contains(detail, "sk-") || strings.Contains(strings.ToLower(detail), "bearer ") {
 		return ""
 	}
 	if len(detail) > 200 {
@@ -414,7 +415,11 @@ const (
 //
 // The raw text is not lost. Both error-log writers run before the relay rewrites
 // the message, so triage still reads exactly what the upstream said.
-func UpstreamUserMessage(err *types.NewAPIError) (string, bool) {
+// MatchedUpstreamUserMessage returns a gateway-owned customer message only when
+// moderation markers or an explicit upstreamRule matched. Unmatched upstream
+// errors return false so PublicUpstreamError keeps its gateway-owned fallback
+// wording and actionable parameter hints without echoing raw provider details.
+func MatchedUpstreamUserMessage(err *types.NewAPIError) (string, bool) {
 	if err == nil || err.GetErrorType() == types.ErrorTypeNewAPIError {
 		return "", false
 	}
@@ -428,7 +433,7 @@ func UpstreamUserMessage(err *types.NewAPIError) (string, bool) {
 	}
 	rule := matchUpstreamRule(strings.ToLower(err.Error()))
 	if rule == nil || rule.userMessage == "" {
-		return unreadUpstreamMessage(err)
+		return "", false
 	}
 	if rule.withDetail {
 		if detail := upstreamDetail(err.Error()); detail != "" {
@@ -436,6 +441,16 @@ func UpstreamUserMessage(err *types.NewAPIError) (string, bool) {
 		}
 	}
 	return rule.userMessage, true
+}
+
+func UpstreamUserMessage(err *types.NewAPIError) (string, bool) {
+	if err == nil || err.GetErrorType() == types.ErrorTypeNewAPIError {
+		return "", false
+	}
+	if msg, ok := MatchedUpstreamUserMessage(err); ok {
+		return msg, true
+	}
+	return unreadUpstreamMessage(err)
 }
 
 // Sentences for upstream text no rule names. Whatever the upstream wrote stays in

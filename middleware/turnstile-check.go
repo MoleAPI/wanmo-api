@@ -80,14 +80,11 @@ func TurnstileCheck() gin.HandlerFunc {
 			return
 		}
 		token := strings.TrimSpace(c.Query("turnstile"))
-		if token == "" {
-			common.ApiErrorT(c, "Turnstile token is empty")
-			c.Abort()
-			return
-		}
-		if !verifyTurnstile(c, secret, token) {
-			common.ApiErrorT(c, "Turnstile verification failed, please refresh and try again!")
-			c.Abort()
+		if token == "" || !verifyTurnstile(c, secret, token) {
+			c.AbortWithStatusJSON(http.StatusOK, gin.H{
+				"success": false,
+				"message": "Turnstile verification failed, please refresh and try again!",
+			})
 			return
 		}
 		c.Next()

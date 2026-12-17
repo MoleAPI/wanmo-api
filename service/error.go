@@ -188,7 +188,7 @@ func SetPublicUpstreamError(err *types.NewAPIError) bool {
 	} else if ClassifyUpstreamError(err).Window > 0 && err.StatusCode < http.StatusInternalServerError {
 		status, public = PublicUpstreamError(http.StatusTooManyRequests, "")
 	}
-	if message, ok := UpstreamUserMessage(err); ok {
+	if message, ok := MatchedUpstreamUserMessage(err); ok {
 		public.Message = message
 	}
 	err.SetPublicError(status, public)

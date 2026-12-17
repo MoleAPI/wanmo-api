@@ -918,7 +918,7 @@ func TestClaudeResponsesFailureFixedPrice(t *testing.T) {
 			assert.Equal(t, 1, strings.Count(string(body), "event: response.failed\n"))
 			assert.NotContains(t, string(body), "[DONE]")
 			assert.NotContains(t, string(body), "backend.test")
-			assert.Equal(t, 2, strings.Count(string(body), "Network connection failed or server not responding"))
+			assert.Equal(t, 2, strings.Count(string(body), "The upstream service is temporarily unavailable. Please try again later."))
 			if tc.output {
 				var log model.Log
 				require.NoError(t, model.LOG_DB.Where("token_id = ? AND type = ?", fixture.token.Id, model.LogTypeConsume).Take(&log).Error)

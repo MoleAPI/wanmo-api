@@ -118,11 +118,13 @@ func TestStoredFailureHidesEndpointsInEveryRepresentation(t *testing.T) {
 	task := &model.Task{Status: model.TaskStatusFailure, FailReason: private}
 	task.SetData(map[string]any{"error": map[string]any{"message": private}})
 	projected := relay.TaskModel2Dto(task)
-	assert.Equal(t, public, projected.FailReason)
+	assert.Equal(t, "The task failed. Please check the request and try again.", projected.FailReason)
+	assert.NotContains(t, projected.FailReason, "fd00::7")
+	assert.NotContains(t, projected.FailReason, "16379")
 	assert.Empty(t, projected.ResultURL)
 	task.PrivateData.ResultURL = private
 	assert.Empty(t, task.GetResultURL())
-	assert.JSONEq(t, `{"error":{"message":"Network connection failed or server not responding"}}`, string(projected.Data))
+	assert.Empty(t, projected.Data)
 	assert.Equal(t, private, task.FailReason)
 	encoded := ` {"balance_detail":{"keys":{"0":{"error":"dial tcp \u0031\u0030.0.0.1:6379: i/o timeout"}}},"base_url":"http://10.0.0.1:6379","id":9007199254740993}`
 	expected := ` {"balance_detail":{"keys":{"0":{"error":"Network connection failed or server not responding"}}},"base_url":"http://10.0.0.1:6379","id":9007199254740993}`

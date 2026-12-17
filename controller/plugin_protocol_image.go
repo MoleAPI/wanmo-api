@@ -116,7 +116,7 @@ func serveTaskPluginImageProtocol(c *gin.Context, pinned pluginruntime.PinnedEnd
 		}
 	}
 	if task.Status == model.TaskStatusFailure {
-		respondPluginProtocolError(c, http.StatusBadRequest, "image_generation_failed", service.PublicTaskFailureMessage(task.FailReason))
+		respondPluginProtocolError(c, http.StatusBadRequest, "image_generation_failed", service.PublicTaskFailureMessage(task.PublicFailReason()))
 		return
 	}
 	view, err := service.BuildTaskPluginView(task)

@@ -130,7 +130,7 @@ func (e *chatToResponsesEmitter) sendAll(results []relayconvert.ResponseResult) 
 // fail emits response.failed for err when the state can express it and reports
 // whether it did, so the caller can fall back to a plain error otherwise.
 func (e *chatToResponsesEmitter) fail(err error) bool {
-	failureResults, handled := e.state.FailResponsesStream("server_error", err.Error(), "")
+	failureResults, handled := service.FailResponsesStream(e.c, e.state, err)
 	if !handled {
 		return false
 	}

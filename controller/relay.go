@@ -730,7 +730,7 @@ func CountClaudeTokens(c *gin.Context) {
 			"type": "error",
 			"error": gin.H{
 				"type":    "invalid_request_error",
-				"message": common.MessageWithRequestId(err.Error(), c.GetString(common.RequestIdKey)),
+				"message": common.MessageWithRequestId(common.PublicError(err).Error(), c.GetString(common.RequestIdKey)),
 			},
 		})
 		return
@@ -743,7 +743,7 @@ func CountClaudeTokens(c *gin.Context) {
 			"type": "error",
 			"error": gin.H{
 				"type":    "api_error",
-				"message": common.MessageWithRequestId(err.Error(), c.GetString(common.RequestIdKey)),
+				"message": common.MessageWithRequestId(common.PublicError(err).Error(), c.GetString(common.RequestIdKey)),
 			},
 		})
 		return
@@ -2061,6 +2061,7 @@ func respondTaskError(c *gin.Context, taskErr *taskdto.TaskError) {
 
 func publicTaskError(c *gin.Context, taskErr *taskdto.TaskError) taskdto.TaskError {
 	public := *taskErr
+	public.Message = common.PublicErrorText(taskErr.Message)
 	if !taskErr.LocalError {
 		apiErr := taskReportError(taskErr)
 		logger.LogError(c, common.LogText("task error (status code %d): %s", taskErr.StatusCode, apiErr.Error()))

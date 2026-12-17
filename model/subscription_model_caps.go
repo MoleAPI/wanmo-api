@@ -92,12 +92,25 @@ func MatchSubscriptionModelCap(caps []SubscriptionModelCap, model string) *Subsc
 }
 
 func AdjustSubscriptionRequest(requestID string, delta int64) error {
-	return adjustSubscriptionRequest(requestID, delta, false)
+	_, err := adjustSubscriptionRequest(requestID, delta, false, false)
+	return err
+}
+
+// SettleSubscriptionRequest applies a post-request settlement delta while
+// honoring period binding, model caps, and wallet overflow. When wallet
+// overflow is disabled and a positive delta exceeds the remaining allowance,
+// it saturates the remaining subscription/cap quota and returns the applied
+// subscription delta instead of failing and leaving the plan unexhausted.
+func SettleSubscriptionRequest(requestID string, delta int64) (int64, error) {
+	return adjustSubscriptionRequest(requestID, delta, false, true)
 }
 
 // The request record binds late settlements and refunds to their original period.
-func adjustSubscriptionRequest(requestID string, delta int64, refund bool) error {
+func adjustSubscriptionRequest(requestID string, delta int64, refund bool, capOverrun bool) (int64, error) {
 	var walletUser int
+	var applied int64
+	var uncovered int64
+	var subId int
 	err := DB.Transaction(func(tx *gorm.DB) error {
 		var record SubscriptionPreConsumeRecord
 		if err := lockForUpdate(tx).Where("request_id = ?", requestID).First(&record).Error; err != nil {
@@ -119,6 +132,7 @@ func adjustSubscriptionRequest(requestID string, delta int64, refund bool) error
 		if err := lockForUpdate(tx).First(&sub, record.UserSubscriptionId).Error; err != nil {
 			return err
 		}
+		subId = sub.Id
 		current := record.Status != "reset" && (record.PeriodKey == 0 || record.PeriodKey == max(sub.LastResetTime, sub.StartTime))
 		available := int64(math.MaxInt64) - sub.AmountUsed
 		if sub.AmountTotal > 0 {
@@ -153,9 +167,14 @@ func adjustSubscriptionRequest(requestID string, delta int64, refund bool) error
 				}
 			}
 			if !allow {
-				return errors.New("subscription model cap or total quota exceeded")
+				if !capOverrun {
+					return errors.New("subscription model cap or total quota exceeded")
+				}
+				uncovered = delta - available
+				delta = available
+			} else {
+				walletDelta = delta - available
 			}
-			walletDelta = delta - available
 		} else if delta < 0 {
 			walletDelta = -min(-delta, record.WalletConsumed)
 		}
@@ -177,7 +196,9 @@ func adjustSubscriptionRequest(requestID string, delta int64, refund bool) error
 		}
 		subDelta := delta - walletDelta
 		if current {
-			sub.AmountUsed = max(0, sub.AmountUsed+subDelta)
+			newUsed := max(0, sub.AmountUsed+subDelta)
+			applied = newUsed - sub.AmountUsed
+			sub.AmountUsed = newUsed
 			if err := tx.Save(&sub).Error; err != nil {
 				return err
 			}
@@ -201,5 +222,8 @@ func adjustSubscriptionRequest(requestID string, delta int64, refund bool) error
 	if err == nil && walletUser > 0 {
 		_ = invalidateUserCache(walletUser)
 	}
-	return err
+	if err == nil && uncovered > 0 {
+		common.SysLog(common.LogText("subscription %d exhausted at settlement, %d quota of the final delta uncovered", subId, uncovered))
+	}
+	return applied, err
 }

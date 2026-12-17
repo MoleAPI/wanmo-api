@@ -248,7 +248,7 @@ func OaiChatToResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 		if !emitter.chunk(data, resp.StatusCode) {
 			stopStream(sr, emitter.stopErr())
 		}
-	})
+	}, helper.WithFirstResponsePredicate(hasOpenAIStreamOutput))
 	if scannerErr != nil {
 		return nil, scannerErr
 	}

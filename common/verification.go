@@ -1,8 +1,9 @@
 package common
 
 import (
-	"errors"
+	"context"
 	"crypto/subtle"
+	"errors"
 	"strings"
 	"sync"
 	"time"
@@ -44,7 +45,10 @@ func GenerateVerificationCode(length int) string {
 
 func RegisterVerificationCodeWithKey(key string, code string, purpose string) {
 	if RedisEnabled {
-		if err := RedisSet(verificationRedisKey(key, purpose), code, time.Duration(VerificationValidMinutes)*time.Minute); err == nil {
+		if err := RDB.Set(context.Background(), verificationRedisKey(key, purpose), code, time.Duration(VerificationValidMinutes)*time.Minute).Err(); err == nil {
+			verificationMutex.Lock()
+			delete(verificationMap, purpose+key)
+			verificationMutex.Unlock()
 			return
 		}
 		// fall through to in-memory on Redis failure
@@ -87,9 +91,24 @@ func verifyCodeInMemory(key string, code string, purpose string) bool {
 	return subtle.ConstantTimeCompare([]byte(code), []byte(value.code)) == 1
 }
 
+// consumeCodeScript deletes the stored code only when it matches, so a wrong
+// guess cannot burn a real user's code and a match cannot be replayed.
+var consumeCodeScript = redis.NewScript(`if redis.call("GET", KEYS[1]) == ARGV[1] then return redis.call("DEL", KEYS[1]) end return 0`)
+
 // ConsumeCodeWithKey atomically verifies and removes a single-use code so
-// concurrent requests cannot replay the same token.
+// concurrent requests cannot replay the same token. It reads where
+// RegisterVerificationCodeWithKey wrote: Redis first, the in-memory map only
+// when Redis is unavailable. A definitive miss must not revive an older code.
 func ConsumeCodeWithKey(key string, code string, purpose string) bool {
+	if code == "" {
+		return false
+	}
+	if RedisEnabled {
+		deleted, err := consumeCodeScript.Run(context.Background(), RDB, []string{verificationRedisKey(key, purpose)}, code).Int()
+		if err == nil {
+			return deleted == 1
+		}
+	}
 	verificationMutex.Lock()
 	defer verificationMutex.Unlock()
 	mapKey := purpose + key

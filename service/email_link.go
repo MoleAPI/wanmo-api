@@ -71,6 +71,7 @@ type emailLinkState struct {
 	AffCode     string
 	InviterID   int
 	Attribution *dto.AttributionPayload
+	Terms       *model.TermsShown `json:"terms,omitempty"`
 }
 
 func EmailLinkEnabled() bool {
@@ -101,6 +102,10 @@ func PrepareEmailLink(token string, req dto.EmailLinkRequest, ipHash string, all
 	case errors.Is(err, model.ErrEmailNotFound) && allowSignup && registrationOpen():
 		state.IPHash, state.AffCode, state.Attribution = ipHash, req.AffCode, req.Attribution
 		state.InviterID, _ = model.GetUserIdByAffCode(req.AffCode)
+		terms := model.TermsShown{Version: strings.TrimSpace(req.TermsVersion), Locale: strings.TrimSpace(req.TermsLocale), Text: strings.TrimSpace(req.TermsText)}
+		if terms.Valid() {
+			state.Terms = &terms
+		}
 	default:
 		return "", "", err
 	}
@@ -187,6 +192,11 @@ func CompleteEmailLink(req dto.EmailLinkVerifyRequest, ip, userAgent string) (*E
 			*user = model.User{Username: name, DisplayName: name, Email: state.Email, Role: common.RoleCommonUser, RegisterIpHash: state.IPHash}
 			if err := user.InsertWithTx(tx, state.InviterID); err != nil {
 				return err
+			}
+			if state.Terms != nil {
+				if err := model.RecordTermsAcceptanceWithTx(tx, user.Id, model.TermsSourceRegister, *state.Terms); err != nil {
+					return err
+				}
 			}
 		} else {
 			user.Id = state.UserID

@@ -49,10 +49,13 @@ type RegisterData struct {
 }
 
 type EmailLinkRequest struct {
-	Email       string              `json:"email"`
-	Locale      string              `json:"locale"`
-	AffCode     string              `json:"aff_code,omitempty"`
-	Attribution *AttributionPayload `json:"attribution,omitempty"`
+	TermsVersion string              `json:"terms_version,omitempty" validate:"max=16"`
+	TermsLocale  string              `json:"terms_locale,omitempty" validate:"max=16"`
+	TermsText    string              `json:"terms_text,omitempty" validate:"max=20000"`
+	Email        string              `json:"email"`
+	Locale       string              `json:"locale"`
+	AffCode      string              `json:"aff_code,omitempty"`
+	Attribution  *AttributionPayload `json:"attribution,omitempty"`
 }
 
 type EmailLinkVerifyRequest struct {

@@ -3,6 +3,7 @@ package router
 import (
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
@@ -40,6 +41,11 @@ func TestGatewayPolicy(t *testing.T) {
 		}
 		if token != "" {
 			req.Header.Set("Authorization", "Bearer "+token)
+			if path == "/api/user/logout" {
+				id, err := service.ParseAccessToken(token)
+				require.NoError(t, err)
+				req.Header.Set("New-Api-User", strconv.Itoa(id.UserID))
+			}
 		}
 		if method == http.MethodOptions {
 			req.Header.Set("Access-Control-Request-Method", "GET")
@@ -121,6 +127,15 @@ func TestGatewayPolicy(t *testing.T) {
 				admin := call("GET", host+"/api/ims/v1/capabilities", other, token)
 				assert.Equal(t, tc.admin, admin.Code)
 				assert.Empty(t, admin.Header().Get("Access-Control-Allow-Origin"))
+			}
+			if tc.role == common.RoleCommonUser {
+				missing := call("GET", "/api/user/logout", "", token)
+				require.Equal(t, http.StatusForbidden, missing.Code)
+				assert.Contains(t, missing.Body.String(), "AUTH_ORIGIN_FORBIDDEN")
+				assert.Equal(t, http.StatusForbidden, call("POST", "/api/user/auth/logout", other, token).Code)
+				assert.Equal(t, http.StatusOK, call("GET", "/api/user/self", trusted, token).Code)
+				require.Equal(t, http.StatusOK, call("POST", "/api/user/auth/logout", trusted, token).Code)
+				assert.Equal(t, http.StatusUnauthorized, call("GET", "/api/user/self", trusted, token).Code)
 			}
 		})
 	}

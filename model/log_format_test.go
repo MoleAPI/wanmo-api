@@ -120,7 +120,7 @@ func TestLegacyLogOtherVisibilityIsRoleSeparated(t *testing.T) {
 		formatUserLogs(logs, 10)
 
 		assert.Equal(t, 11, logs[0].Id)
-		assert.Equal(t, 77, logs[0].ChannelId)
+		assert.Zero(t, logs[0].ChannelId)
 		assert.Empty(t, logs[0].ChannelName)
 		parsed, err := common.StrToMap(logs[0].Other)
 		require.NoError(t, err)
@@ -247,4 +247,20 @@ func TestLogFormattingPreservesLargeIntegerLexemes(t *testing.T) {
 		FormatAdminLogs(adminLogs)
 		assert.Equal(t, unprivileged, adminLogs[0].Other)
 	})
+}
+
+func TestPersonalLogsHideChannelAndKeepBilling(t *testing.T) {
+	raw := Log{ChannelId: 7, ChannelName: "provider", Group: "lane", Content: "Model price 1.00, group ratio 0.35, action render", Other: `{"content_parts":[{"params":{"group_ratio":0.35}}],"group_ratio":0.35,"user_group_ratio":0.35,"tokens":10}`}
+	personal := raw
+	formatUserLogs([]*Log{&personal}, 0)
+	fields, err := common.Marshal(personal)
+	require.NoError(t, err)
+	require.NotContains(t, string(fields), `"channel"`)
+	require.Contains(t, string(fields), `"channel_name":""`)
+	require.Equal(t, raw.Group, personal.Group)
+	require.JSONEq(t, raw.Other, personal.Other)
+	require.Equal(t, raw.Content, personal.Content)
+	admin := raw
+	FormatAdminLogs([]*Log{&admin})
+	require.Equal(t, raw, admin)
 }

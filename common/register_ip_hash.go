@@ -10,9 +10,8 @@ import (
 //
 // The abuse caps only ever ask "is this the same address as before", never "what
 // address was it", so the column can hold an HMAC instead of the address itself.
-// That lets the plaintext be cleared after 30 days (Art. 5(1)(e) GDPR) while the
-// cap keeps working across the whole history, which is what it needs: account
-// farms play out over months, and the cap counts soft-deleted rows too.
+// Registration checks use the last 24 hours, including soft-deleted accounts.
+// Reward checks still need the marker after the address is cleared.
 //
 // Empty in, empty out. publicClientIp returns "" whenever no trusted, public,
 // routable address is available, which is a common and legitimate state meaning

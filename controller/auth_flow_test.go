@@ -9,12 +9,13 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
-	"sync/atomic"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1367,4 +1368,44 @@ func TestOAuthRegistrationPersistsInviter(t *testing.T) {
 			assert.Equal(t, "oauth-source", attributionRow.FirstUTMSource, "existing OAuth login must not overwrite attribution")
 		})
 	}
+}
+
+func TestRegistrationIPLimitResponses(t *testing.T) {
+	setupAuthFlowControllerTest(t)
+	previous, enabled, password, email := common.OptionMap, common.RegisterEnabled, common.PasswordRegisterEnabled, common.EmailVerificationEnabled
+	common.OptionMap = map[string]string{"RegisterIPMaxAccounts": "1"}
+	common.RegisterEnabled, common.PasswordRegisterEnabled, common.EmailVerificationEnabled = true, true, true
+	t.Cleanup(func() {
+		common.OptionMap, common.RegisterEnabled, common.PasswordRegisterEnabled, common.EmailVerificationEnabled = previous, enabled, password, email
+	})
+	router := gin.New()
+	router.RemoteIPHeaders = middleware.ClientIPHeaders()
+	router.GET("/api/oauth/:provider", HandleOAuth)
+	router.POST("/register", fuegoWithBody(Register))
+	token, _, err := model.CreateAuthFlow(model.AuthFlowCreate{Purpose: model.AuthFlowPurposeOAuth, Provider: "auth-flow-test", Intent: model.AuthFlowIntentLogin, Payload: "{}", ExpiresAt: time.Now().Add(time.Minute)})
+	require.NoError(t, err)
+	req := dto.RegisterRequest{Username: "candidate", Password: common.GetRandomString(16), Email: common.GenerateVerificationCode(12), VerificationCode: common.GenerateVerificationCode(6)}
+	common.RegisterVerificationCodeWithKey(req.Email, req.VerificationCode, common.EmailVerificationPurpose)
+	body, err := common.Marshal(req)
+	require.NoError(t, err)
+	passwordRequest := httptest.NewRequest(http.MethodPost, "/register", strings.NewReader(string(body)))
+	passwordRequest.Header.Set("Content-Type", "application/json")
+	address, _, err := net.SplitHostPort(passwordRequest.RemoteAddr)
+	require.NoError(t, err)
+	require.NoError(t, model.DB.Create(&model.User{Username: "existing", RegisterIpHash: common.RegisterIpHash(address)}).Error)
+	oauthRequest := httptest.NewRequest(http.MethodGet, "/api/oauth/auth-flow-test?state="+token+"&code="+common.GetRandomString(12), nil)
+	for _, request := range []*http.Request{passwordRequest, oauthRequest} {
+		request.RemoteAddr = net.JoinHostPort(net.IPv6loopback.String(), "1")
+		request.Header.Set(router.RemoteIPHeaders[0], address)
+		recorder := httptest.NewRecorder()
+		router.ServeHTTP(recorder, request)
+		require.Equal(t, http.StatusOK, recorder.Code)
+		var response dto.MessageResponse
+		require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &response))
+		require.False(t, response.Success)
+		require.NotNil(t, response.Error, recorder.Body.String())
+		assert.Equal(t, "registration_ip_limit", response.Error.Code)
+		assert.Equal(t, model.ErrRegistrationIPLimit.Error(), response.Message)
+	}
+	assert.True(t, common.ConsumeCodeWithKey(req.Email, req.VerificationCode, common.EmailVerificationPurpose))
 }

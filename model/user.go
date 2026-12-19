@@ -427,18 +427,50 @@ func NormalizeEmail(email string) string {
 	return strings.ToLower(strings.TrimSpace(email))
 }
 
-// CountUsersByRegisterIp includes soft-deleted users so register/delete/re-register cycles still count.
-// Matches on the keyed marker, not the address: the address is cleared after 30 days while the
-// marker stays, so the cap still sees the whole history. An empty ip never matches (see
-// common.RegisterIpHash), which is why callers must treat "unknown address" as "no cap".
-func CountUsersByRegisterIp(ip string) (int64, error) {
-	hash := common.RegisterIpHash(ip)
+var ErrRegistrationIPLimit = errors.New("The registration limit for this IP address has been reached. Please try again later.")
+
+// Only a prefix is stored, bounding the lock table to 256 rows.
+type registrationIPLock struct {
+	Bucket string `gorm:"primaryKey;size:2"`
+}
+
+func CheckRegistrationIP(ip string) error {
+	return checkRegistrationIP(DB, common.RegisterIpHash(ip), false)
+}
+
+func checkRegistrationIP(db *gorm.DB, hash string, lock bool) error {
 	if hash == "" {
-		return 0, nil
+		return nil
+	}
+	value, ok := EffectiveOptionValue("RegisterIPMaxAccounts")
+	limit, err := strconv.Atoi(value)
+	if !ok || err != nil || limit < 0 {
+		limit = defaultRegisterIPMaxAccounts()
+	}
+	if limit == 0 {
+		return nil
+	}
+	if lock {
+		// Write before any snapshot read, even for the first signup from this address.
+		row := registrationIPLock{Bucket: hash[:min(2, len(hash))]}
+		if err := db.Clauses(clause.OnConflict{
+			Columns:   []clause.Column{{Name: "bucket"}},
+			DoUpdates: clause.AssignmentColumns([]string{"bucket"}),
+		}).Create(&row).Error; err != nil {
+			return err
+		}
 	}
 	var count int64
-	err := DB.Unscoped().Model(&User{}).Where("register_ip_hash = ?", hash).Count(&count).Error
-	return count, err
+	cutoff := common.GetTimestamp() - 24*60*60
+	if err := db.Unscoped().Model(&User{}).
+		Where("register_ip_hash = ? AND created_at > ?", hash, cutoff).
+		Count(&count).Error; err != nil {
+		return err
+	}
+	if count >= int64(limit) {
+		return ErrRegistrationIPLimit
+	}
+	return nil
 }
 
 // HasEarlierUserWithRegisterIpHash reports whether an older account (incl. soft-deleted) shares this
@@ -1043,6 +1075,9 @@ func ensureEmailAvailableWithTx(tx *gorm.DB, email string, excludeUserID int) er
 
 func (user *User) Insert(inviterId int) error {
 	if err := DB.Transaction(func(tx *gorm.DB) error {
+		if err := checkRegistrationIP(tx, user.RegisterIpHash, true); err != nil {
+			return err
+		}
 		return withNormalizedEmailLock(tx, user.Email, func(tx *gorm.DB) error {
 			if err := user.prepareForInsert(tx); err != nil {
 				return err
@@ -1107,6 +1142,9 @@ func (user *User) FinishInsert(inviterId int) {
 // This is used for OAuth registration where user creation and binding need to be atomic.
 // Post-creation tasks (sidebar config, logs, inviter rewards) are handled after the transaction commits.
 func (user *User) InsertWithTx(tx *gorm.DB, inviterId int) error {
+	if err := checkRegistrationIP(tx, user.RegisterIpHash, true); err != nil {
+		return err
+	}
 	return withNormalizedEmailLock(tx, user.Email, func(tx *gorm.DB) error {
 		if err := user.prepareForInsert(tx); err != nil {
 			return err

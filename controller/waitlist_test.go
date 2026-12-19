@@ -35,11 +35,11 @@ func TestWaitlist(t *testing.T) {
 	body := `{"email":" User@example.com ","locale":"zh-CN","source":"start"}`
 	require.Contains(t, submit(body).Body.String(), "Turnstile")
 	common.TurnstileCheckEnabled = false
-	require.Contains(t, submit(`{"email":"bad","locale":"en"}`).Body.String(), "Invalid")
+	require.Contains(t, submit(`{"email":"bad","locale":"en"}`).Body.String(), "invalid_parameters")
 	require.JSONEq(t, `{"success":true}`, submit(body).Body.String())
 	require.JSONEq(t, `{"success":true}`, submit(`{"email":"user@example.com","locale":"en"}`).Body.String())
 	common.RegisterEnabled = true
-	require.Contains(t, submit(body).Body.String(), "Registration is open")
+	require.Contains(t, submit(body).Body.String(), "registration_open")
 	require.Equal(t, http.StatusTooManyRequests, submit(body).Code)
 	rows, err := model.WaitlistAfter(0)
 	require.NoError(t, err)

@@ -15,7 +15,7 @@ func JoinWaitlist(c *gin.Context) {
 	open := common.RegisterEnabled
 	common.OptionMapRWMutex.RUnlock()
 	if open {
-		common.ApiErrorMsg(c, "Registration is open")
+		common.ApiErrorStatus(c, http.StatusOK, common.NewMessage("Registration is open"), gin.H{"error": gin.H{"code": "registration_open"}})
 		return
 	}
 	var req struct {
@@ -28,12 +28,12 @@ func JoinWaitlist(c *gin.Context) {
 	req.Locale = strings.TrimSpace(req.Locale)
 	req.Source = strings.TrimSpace(req.Source)
 	if err != nil || strings.ContainsAny(req.Source, "\x00\r\n") || common.Validate.Struct(req) != nil {
-		common.ApiErrorMsg(c, "Invalid parameters")
+		common.ApiErrorStatus(c, http.StatusOK, common.NewMessage("Invalid parameters"), gin.H{"error": gin.H{"code": "invalid_parameters"}})
 		return
 	}
 	entry := model.WaitlistEntry{Email: req.Email, Locale: req.Locale, Source: req.Source}
 	if err := entry.Insert(); err != nil {
-		common.ApiErrorMsg(c, "Failed to join waitlist")
+		common.ApiErrorStatus(c, http.StatusOK, common.NewMessage("Failed to join waitlist"), gin.H{"error": gin.H{"code": "waitlist_failed"}})
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"success": true})

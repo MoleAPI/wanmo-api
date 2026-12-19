@@ -8,20 +8,21 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"net/url"
+	"os"
 	"regexp"
 	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
-	"time"
 	"testing/synctest"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/system_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
@@ -493,9 +494,106 @@ func TestGentleMailWebhookStoresInboundOnce(t *testing.T) {
 	}
 }
 
+func TestRegistrationLogin(t *testing.T) {
+	db := setupManageUserTestDB(t)
+	require.NoError(t, db.AutoMigrate(&model.UserAttribution{}))
+	register, password, login, verification := common.RegisterEnabled, common.PasswordRegisterEnabled, common.PasswordLoginEnabled, common.EmailVerificationEnabled
+	t.Cleanup(func() {
+		common.RegisterEnabled, common.PasswordRegisterEnabled, common.PasswordLoginEnabled, common.EmailVerificationEnabled = register, password, login, verification
+	})
+	engine := gin.New()
+	dto.PostB(dto.NewRouter(nil, engine, "User"), "/api/user/register", Register)
+	post := func(name string) *httptest.ResponseRecorder {
+		body, err := common.Marshal(dto.RegisterRequest{Username: name, Password: common.GetRandomString(24)})
+		require.NoError(t, err)
+		req := httptest.NewRequest(http.MethodPost, "/api/user/register", strings.NewReader(string(body)))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		engine.ServeHTTP(rec, req)
+		require.Equal(t, http.StatusOK, rec.Code)
+		return rec
+	}
+	common.PasswordLoginEnabled = true
+	for _, tc := range []struct {
+		name                      string
+		register, password, email bool
+	}{
+		{"disabled", false, true, false},
+		{"password-disabled", true, false, false},
+		{"missing-code", true, true, true},
+	} {
+		common.RegisterEnabled, common.PasswordRegisterEnabled, common.EmailVerificationEnabled = tc.register, tc.password, tc.email
+		rec := post(tc.name)
+		assert.Empty(t, rec.Result().Cookies())
+		var result dto.MessageResponse
+		require.NoError(t, common.Unmarshal(rec.Body.Bytes(), &result))
+		assert.False(t, result.Success)
+		assert.NotEmpty(t, result.Message)
+	}
+	var count int64
+	require.NoError(t, db.Model(&model.User{}).Count(&count).Error)
+	require.Zero(t, count)
+	common.RegisterEnabled, common.PasswordRegisterEnabled = true, true
+	common.EmailVerificationEnabled, common.PasswordLoginEnabled = false, false
+	rec := post("no-login")
+	assert.JSONEq(t, `{"success":true,"message":""}`, rec.Body.String())
+	assert.Empty(t, rec.Result().Cookies())
+	common.PasswordLoginEnabled = true
+	rec = post("new-user")
+	var result dto.Response[dto.RegisterData]
+	require.NoError(t, common.Unmarshal(rec.Body.Bytes(), &result))
+	require.True(t, result.Success)
+	assert.Empty(t, result.Message)
+	require.NotNil(t, result.Data.User)
+	assert.Equal(t, "new-user", result.Data.User.Username)
+	identity, err := service.ParseAccessToken(result.Data.AccessToken)
+	require.NoError(t, err)
+	_, _, err = service.ValidateLoginSession(identity)
+	require.NoError(t, err)
+	assert.Equal(t, result.Data.User.Id, identity.UserID)
+	assert.Equal(t, result.Data.Session.SID, identity.SessionID)
+	assert.Equal(t, "password", result.Data.Session.LoginMethod)
+	assert.Contains(t, rec.Header().Get("Cache-Control"), "no-store")
+	var refresh string
+	for _, cookie := range rec.Result().Cookies() {
+		if cookie.Name == service.RefreshCookieName {
+			assert.True(t, cookie.HttpOnly)
+			refresh = cookie.Value
+		}
+	}
+	sid, ok := service.RefreshTokenSID(refresh)
+	require.True(t, ok)
+	assert.Equal(t, identity.SessionID, sid)
+	rec = post("new-user")
+	assert.JSONEq(t, `{"success":false,"message":"Username already exists or has been deleted"}`, rec.Body.String())
+	assert.Empty(t, rec.Result().Cookies())
+
+	// Simulate a factor being enrolled between account creation and login.
+	require.NoError(t, db.Callback().Create().After("gorm:create").Register("registration_factor", func(tx *gorm.DB) {
+		if user, ok := tx.Statement.Dest.(*model.User); ok && user.Username == "factor" {
+			tx.AddError(tx.Session(&gorm.Session{NewDB: true}).Create(&model.TwoFA{
+				UserId: user.Id, IsEnabled: true, Secret: common.GetRandomString(32),
+			}).Error)
+		}
+	}))
+	rec = post("factor")
+	var challenge dto.Response[service.LoginChallenge]
+	require.NoError(t, common.Unmarshal(rec.Body.Bytes(), &challenge))
+	require.True(t, challenge.Success)
+	assert.True(t, challenge.Data.RequireVerification)
+	assert.NotEmpty(t, challenge.Data.FlowToken)
+	assert.Empty(t, rec.Result().Cookies())
+	require.NoError(t, db.Model(&model.UserSession{}).Count(&count).Error)
+	assert.EqualValues(t, 1, count)
+}
+
 func TestRegistrationEmailRequiresSuccessfulLookupAndSingleUseCode(t *testing.T) {
 	db := setupManageUserTestDB(t)
+	require.NoError(t, db.AutoMigrate(&model.UserAttribution{}))
 	const email = "signup@example.org"
+	oldQuota := common.QuotaForNewUser
+	common.QuotaForNewUser = 250000
+	t.Cleanup(func() { common.QuotaForNewUser = oldQuota })
 	register, password, verification := common.RegisterEnabled, common.PasswordRegisterEnabled, common.EmailVerificationEnabled
 	common.RegisterEnabled, common.PasswordRegisterEnabled, common.EmailVerificationEnabled = true, true, true
 	t.Cleanup(func() {
@@ -554,9 +652,20 @@ func TestRegistrationEmailRequiresSuccessfulLookupAndSingleUseCode(t *testing.T)
 	rec = httptest.NewRecorder()
 	engine.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/user/register", strings.NewReader(string(body))))
 	require.Contains(t, rec.Body.String(), `"success":true`)
+	var registered dto.Response[dto.RegisterData]
+	require.NoError(t, common.Unmarshal(rec.Body.Bytes(), &registered))
+	require.NotNil(t, registered.Data.User)
+	assert.Equal(t, email, registered.Data.User.Email)
+	assert.Equal(t, common.QuotaForNewUser, registered.Data.User.Quota)
+	assert.NotEmpty(t, registered.Data.AccessToken)
 	rec = httptest.NewRecorder()
 	engine.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/user/register", strings.NewReader(string(body))))
 	assert.Contains(t, rec.Body.String(), `"message":"Verification code is incorrect or has expired"`)
+
+	assert.Empty(t, rec.Result().Cookies())
+	count, err := model.CountActiveUserSessions(registered.Data.User.Id, time.Now().Unix())
+	require.NoError(t, err)
+	assert.EqualValues(t, 1, count)
 
 	// The same request after registration must look identical, without issuing a new code.
 	code = ""

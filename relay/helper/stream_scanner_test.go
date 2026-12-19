@@ -968,6 +968,8 @@ func TestSetEventStreamHeadersBoundsStreamWritesByBudget(t *testing.T) {
 	c, _ := gin.CreateTestContext(recorder)
 	c.Request = httptest.NewRequest(http.MethodPost, "/v1/images/generations", nil)
 	SetEventStreamHeaders(c)
+	assert.Contains(t, recorder.Header().Get("Cache-Control"), "no-store")
+	assert.Equal(t, "no", recorder.Header().Get("X-Accel-Buffering"))
 
 	before := time.Now()
 	require.NoError(t, StringData(c, strings.Repeat("A", 3600<<10)))

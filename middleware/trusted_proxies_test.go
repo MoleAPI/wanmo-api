@@ -1,6 +1,7 @@
 package middleware
 
 import (
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -123,5 +124,24 @@ func TestConfigureTrustedProxiesRejectsInvalidConfiguration(t *testing.T) {
 			router := newClientIPRouter()
 			assert.Error(t, ConfigureTrustedProxies(router))
 		})
+	}
+}
+
+func TestClientIPOnlyFromConfiguredProxy(t *testing.T) {
+	previous := configuredClientIPHeaders
+	t.Cleanup(func() { configuredClientIPHeaders = previous })
+	req := httptest.NewRequest(http.MethodGet, "/client-ip", nil)
+	peer, _, err := net.SplitHostPort(req.RemoteAddr)
+	require.NoError(t, err)
+	req.Header.Set("CF-Connecting-IP", net.IPv6loopback.String())
+	req.Header.Set("X-Forwarded-For", peer)
+	t.Setenv("CLIENT_IP_HEADERS", "CF-Connecting-IP")
+	for trust, want := range map[string]string{peer: net.IPv6loopback.String(), "none": peer} {
+		t.Setenv("TRUSTED_PROXIES", trust)
+		router := newClientIPRouter()
+		require.NoError(t, ConfigureTrustedProxies(router))
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+		assert.Equal(t, want, w.Body.String())
 	}
 }

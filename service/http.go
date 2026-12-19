@@ -29,7 +29,13 @@ func CloseResponseBodyGracefully(httpResponse *http.Response) {
 // ID). When the upstream header is X-Oneapi-Request-Id, the value is captured
 // into the Gin context for later logging.
 func ShouldCopyUpstreamHeader(c *gin.Context, k string, v []string) bool {
-	if strings.EqualFold(k, "Content-Length") {
+	// The gateway owns browser policy, credentials and cacheability.
+	name := strings.ToLower(k)
+	if strings.HasPrefix(name, "access-control-") {
+		return false
+	}
+	switch name {
+	case "content-length", "cache-control", "cdn-cache-control", "cloudflare-cdn-cache-control", "surrogate-control", "set-cookie", "x-robots-tag":
 		return false
 	}
 	if strings.EqualFold(k, common.RequestIdKey) {

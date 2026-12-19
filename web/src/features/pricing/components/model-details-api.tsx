@@ -39,6 +39,10 @@ import {
 import { Badge } from '@/components/ui/badge'
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { useStatus } from '@/hooks/use-status'
+import {
+  openaiCompatibleBaseUrl,
+  resolvePublicApiRoot,
+} from '@/lib/public-api-root'
 
 import {
   buildRateLimits,
@@ -121,7 +125,7 @@ function buildChatSample(lang: Lang, ctx: SampleContext): string {
       'from openai import OpenAI',
       '',
       'client = OpenAI(',
-      `    base_url="${ctx.baseUrl}/v1",`,
+      `    base_url="${openaiCompatibleBaseUrl(ctx.baseUrl)}",`,
       `    api_key="<YOUR_API_KEY>",`,
       ')',
       '',
@@ -136,7 +140,7 @@ function buildChatSample(lang: Lang, ctx: SampleContext): string {
       `import OpenAI from 'openai'`,
       '',
       `const client = new OpenAI({`,
-      `  baseURL: '${ctx.baseUrl}/v1',`,
+      `  baseURL: '${openaiCompatibleBaseUrl(ctx.baseUrl)}',`,
       `  apiKey: process.env.${ctx.apiKeyEnv},`,
       `})`,
       '',
@@ -318,7 +322,7 @@ function buildEmbeddingSample(lang: Lang, ctx: SampleContext): string {
     return [
       'from openai import OpenAI',
       '',
-      `client = OpenAI(base_url="${ctx.baseUrl}/v1", api_key="<YOUR_API_KEY>")`,
+      `client = OpenAI(base_url="${openaiCompatibleBaseUrl(ctx.baseUrl)}", api_key="<YOUR_API_KEY>")`,
       '',
       'response = client.embeddings.create(',
       `    model="${ctx.modelName}",`,
@@ -333,7 +337,7 @@ function buildEmbeddingSample(lang: Lang, ctx: SampleContext): string {
       `import OpenAI from 'openai'`,
       '',
       `const client = new OpenAI({`,
-      `  baseURL: '${ctx.baseUrl}/v1',`,
+      `  baseURL: '${openaiCompatibleBaseUrl(ctx.baseUrl)}',`,
       `  apiKey: process.env.${ctx.apiKeyEnv},`,
       `})`,
       '',
@@ -387,7 +391,7 @@ function buildImageSample(lang: Lang, ctx: SampleContext): string {
     return [
       'from openai import OpenAI',
       '',
-      `client = OpenAI(base_url="${ctx.baseUrl}/v1", api_key="<YOUR_API_KEY>")`,
+      `client = OpenAI(base_url="${openaiCompatibleBaseUrl(ctx.baseUrl)}", api_key="<YOUR_API_KEY>")`,
       '',
       'response = client.images.generate(',
       `    model="${ctx.modelName}",`,
@@ -404,7 +408,7 @@ function buildImageSample(lang: Lang, ctx: SampleContext): string {
       `import OpenAI from 'openai'`,
       '',
       `const client = new OpenAI({`,
-      `  baseURL: '${ctx.baseUrl}/v1',`,
+      `  baseURL: '${openaiCompatibleBaseUrl(ctx.baseUrl)}',`,
       `  apiKey: process.env.${ctx.apiKeyEnv},`,
       `})`,
       '',
@@ -522,18 +526,10 @@ function CodeSamplesSection(props: {
   const { t } = useTranslation()
   const { status } = useStatus()
 
-  const baseUrl = useMemo(() => {
-    const candidate =
-      (status as Record<string, unknown> | null)?.server_address ??
-      (status as Record<string, unknown> | null)?.serverAddress ??
-      (status?.data as Record<string, unknown> | undefined)?.server_address ??
-      (status?.data as Record<string, unknown> | undefined)?.serverAddress
-    if (candidate && typeof candidate === 'string') {
-      return candidate.replace(/\/$/, '')
-    }
-    if (typeof window !== 'undefined') return window.location.origin
-    return 'https://api.example.com'
-  }, [status])
+  const baseUrl = useMemo(
+    () => resolvePublicApiRoot(status as Record<string, unknown> | null),
+    [status]
+  )
 
   const endpoints = useMemo(() => {
     const types = props.model.supported_endpoint_types || []
@@ -564,7 +560,7 @@ function CodeSamplesSection(props: {
 
   const code = buildSample(lang, activeEndpoint.type, {
     baseUrl,
-    apiKeyEnv: 'NEW_API_KEY',
+    apiKeyEnv: 'WANMO_API_KEY',
     modelName: props.model.model_name || '',
     endpointType: activeEndpoint.type,
     endpointPath: activeEndpoint.path,

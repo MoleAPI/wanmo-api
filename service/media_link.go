@@ -157,10 +157,7 @@ func signMediaLink(payload []byte) []byte {
 // mediaLinkBase returns the public gateway address media links are served from, or
 // nil when none is configured beyond the localhost default.
 func mediaLinkBase() *url.URL {
-	address := strings.TrimSpace(system_setting.TaskPublicAddress)
-	if address == "" {
-		address = strings.TrimSpace(system_setting.ServerAddress)
-	}
+	address := system_setting.TaskLinkBase()
 	if ValidateTaskArtifactBaseURL(address) != nil {
 		return nil
 	}

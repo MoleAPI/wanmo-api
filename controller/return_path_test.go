@@ -76,6 +76,14 @@ func TestPaymentReturnPathHonorsCallerOrigin(t *testing.T) {
 		paymentReturnPath(ctxWithReturnBase("https://api.example.com"), "/console/log"))
 	assert.Equal(t, "https://example.com/logs",
 		paymentReturnPath(ctxWithReturnBase("https://example.com"), "/console/log"))
+	c := ctxWithReturnBase("")
+	c.Request.Host = "other.example.org"
+	c.Request.Header.Set("Origin", system_setting.ServerAddress)
+	assert.Equal(t, "https://api.example.com/wallet", paymentReturnPath(c, "/wallet"))
+	c.Request.Header.Set("Origin", "https://other.example.org")
+	assert.Equal(t, "https://example.com/billing", paymentReturnPath(c, "/wallet"))
+	c.Request.Header.Set(ReturnBaseHeader, "https://api.example.com/unrelated")
+	assert.Equal(t, "https://example.com/billing", paymentReturnPath(c, "/wallet"))
 	// No header: a direct API caller gets the user-facing default.
 	assert.Equal(t, "https://example.com/logs",
 		paymentReturnPath(ctxWithReturnBase(""), "/console/log"))

@@ -163,7 +163,7 @@ export function SystemInfoSection({ defaultValues }: SystemInfoSectionProps) {
                   <FormItem>
                     <FormLabel>{t('System Name')}</FormLabel>
                     <FormControl>
-                      <Input placeholder={t('New API')} {...field} />
+                      <Input placeholder='Wanmo' {...field} />
                     </FormControl>
                     <FormDescription>
                       {t('The name displayed across the application')}
@@ -242,7 +242,7 @@ export function SystemInfoSection({ defaultValues }: SystemInfoSectionProps) {
                     <FormLabel>{t('Documentation Link')}</FormLabel>
                     <FormControl>
                       <Input
-                        placeholder={t('https://docs.example.com')}
+                        placeholder='https://wanmo.ai/en/docs'
                         {...field}
                       />
                     </FormControl>
@@ -311,7 +311,7 @@ export function SystemInfoSection({ defaultValues }: SystemInfoSectionProps) {
                       <FormLabel>{t('Home Page Content')}</FormLabel>
                       <FormControl>
                         <Textarea
-                          placeholder={t('Welcome to our New API...')}
+                          placeholder={t('Welcome to Wanmo...')}
                           rows={6}
                           {...field}
                         />

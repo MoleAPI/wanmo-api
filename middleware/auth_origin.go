@@ -17,21 +17,27 @@ import (
 // relay routes.
 func SessionCookieOriginGuard() gin.HandlerFunc {
 	return func(c *gin.Context) {
-		if !common.SessionCookieSecure {
+		if CheckSessionCookieOrigin(c) {
 			c.Next()
-			return
 		}
-		origin, ok := requestBrowserOrigin(c.Request)
-		if !ok || !isAllowedSessionOrigin(c.Request, origin) {
-			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{
-				"success": false,
-				"code":    "AUTH_ORIGIN_FORBIDDEN",
-				"message": "request origin is not allowed",
-			})
-			return
-		}
-		c.Next()
 	}
+}
+
+// CheckSessionCookieOrigin also protects cookie actions inside a delegated router.
+func CheckSessionCookieOrigin(c *gin.Context) bool {
+	if !common.SessionCookieSecure {
+		return true
+	}
+	origin, ok := requestBrowserOrigin(c.Request)
+	if !ok || !isAllowedSessionOrigin(c.Request, origin) {
+		c.AbortWithStatusJSON(http.StatusForbidden, gin.H{
+			"success": false,
+			"code":    "AUTH_ORIGIN_FORBIDDEN",
+			"message": "request origin is not allowed",
+		})
+		return false
+	}
+	return true
 }
 
 func requestBrowserOrigin(request *http.Request) (string, bool) {

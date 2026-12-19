@@ -2,26 +2,42 @@ package middleware
 
 import (
 	"net/http"
-	"net/url"
+	"slices"
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/gin-gonic/gin"
 )
 
-const corsOwnDomain = "unorouter.com"
-
-// Bearer works from any origin; only our own sites may send the session cookie.
+// Dashboard requests may use credentials only from configured browser origins.
+// API-key clients keep wildcard access without cookie credentials.
 func CORS() gin.HandlerFunc {
 	return func(c *gin.Context) {
+		header := c.Writer.Header()
+		path := c.Request.URL.Path
+		dashboard := strings.HasPrefix(path, "/api/") || strings.HasPrefix(path, "/pg/") || strings.HasPrefix(path, "/oauth/v1/authorize/")
+		if path == "/api/log/token" || path == "/api/usage/token/" {
+			dashboard = false
+		}
+		if dashboard {
+			header.Add("Vary", "Origin")
+		}
 		origin := c.GetHeader("Origin")
 		if origin == "" {
 			c.Next()
 			return
 		}
-		header := c.Writer.Header()
-		header.Add("Vary", "Origin")
-		if isOwnCORSOrigin(origin) {
+		if dashboard {
+			normalized, err := common.NormalizeOrigin(origin)
+			if err != nil || len(c.Request.Header.Values("Origin")) != 1 || !slices.Contains(common.SessionCookieTrustedURLs, normalized) {
+				if c.Request.Method == http.MethodOptions && c.GetHeader("Access-Control-Request-Method") != "" {
+					c.AbortWithStatus(http.StatusForbidden)
+					return
+				}
+				// Some callbacks are cross-site form posts. CORS governs reads, not writes.
+				c.Next()
+				return
+			}
 			header.Set("Access-Control-Allow-Origin", origin)
 			header.Set("Access-Control-Allow-Credentials", "true")
 		} else {
@@ -42,15 +58,6 @@ func CORS() gin.HandlerFunc {
 		header.Set("Access-Control-Max-Age", "43200")
 		c.AbortWithStatus(http.StatusNoContent)
 	}
-}
-
-func isOwnCORSOrigin(origin string) bool {
-	u, err := url.Parse(origin)
-	if err != nil || u.Scheme != "https" || u.Port() != "" || u.Path != "" || u.User != nil {
-		return false
-	}
-	host := strings.ToLower(u.Hostname())
-	return host == corsOwnDomain || strings.HasSuffix(host, "."+corsOwnDomain)
 }
 
 func Version() gin.HandlerFunc {

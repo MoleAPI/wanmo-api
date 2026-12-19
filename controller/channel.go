@@ -2149,9 +2149,8 @@ func OllamaPullModelStream(c *gin.Context) {
 
 	// 设置 SSE 头部
 	c.Header("Content-Type", "text/event-stream")
-	c.Header("Cache-Control", "no-cache")
+	c.Header("Cache-Control", "private, no-store")
 	c.Header("Connection", "keep-alive")
-	c.Header("Access-Control-Allow-Origin", "*")
 
 	key := strings.Split(channel.Key, "\n")[0]
 

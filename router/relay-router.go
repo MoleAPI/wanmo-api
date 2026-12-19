@@ -126,7 +126,6 @@ func RelayGeminiBeta(c *gin.Context) {
 }
 
 func SetRelayRouter(router *gin.Engine, engine *fuego.Engine) {
-	router.Use(middleware.CORS())
 	router.Use(middleware.DecompressRequestMiddleware())
 	router.Use(middleware.BodyStorageCleanup())
 	router.Use(middleware.StatsMiddleware())

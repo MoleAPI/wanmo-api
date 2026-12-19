@@ -15,7 +15,6 @@ func SetDashboardRouter(router *gin.Engine, engine *fuego.Engine) {
 	apiRouter.Use(middleware.LimitRequestBody(16))
 	apiRouter.Use(gzip.Gzip(gzip.DefaultCompression))
 	apiRouter.Use(middleware.GlobalAPIRateLimit())
-	apiRouter.Use(middleware.CORS())
 	apiRouter.Use(middleware.TokenAuth())
 	dash := dto.NewRouter(engine, apiRouter, "Dashboard", secToken())
 	{

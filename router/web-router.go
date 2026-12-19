@@ -18,12 +18,25 @@ type WebAssets struct {
 	IndexPage []byte
 }
 
+// Only unresolved requests reach this point. Registered OAuth metadata stays available.
+func rejectDiscoveryFallback(c *gin.Context) {
+	path := strings.ToLower(strings.TrimRight(c.Request.URL.Path, "/"))
+	if c.Request.URL.Path == "/robots.txt" {
+		return
+	}
+	if path == "/.well-known" || strings.HasPrefix(path, "/.well-known/") || strings.HasPrefix(path, "/sitemap/") ||
+		strings.HasSuffix(path, ".xml") || strings.HasSuffix(path, ".xml.gz") || strings.HasSuffix(path, ".txt") || strings.HasSuffix(path, ".json") {
+		c.AbortWithStatus(http.StatusNotFound)
+	}
+}
+
 func SetWebRouter(router *gin.Engine, assets WebAssets, pluginDispatcher gin.HandlerFunc) {
 	frontendFS := common.EmbedFolder(assets.BuildFS, "web/dist")
 	compress := gzip.Gzip(gzip.DefaultCompression)
 
 	router.NoRoute(
 		pluginDispatcher,
+		rejectDiscoveryFallback,
 		middleware.RouteTag("web"),
 		func(c *gin.Context) {
 			// ServeFrontendFiles sends build files already compressed.

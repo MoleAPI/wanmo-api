@@ -1,5 +1,7 @@
 package system_setting
 
+import "strings"
+
 var ServerAddress = "http://localhost:3000"
 
 // FrontendAddress is the base for links a USER opens from an email. Empty falls
@@ -11,6 +13,14 @@ var FrontendAddress = ""
 
 var TaskPublicAddress = ""
 
+// TaskLinkBase keeps generated media links on the public API when the console is separate.
+func TaskLinkBase() string {
+	if strings.TrimSpace(TaskPublicAddress) != "" {
+		return strings.TrimRight(strings.TrimSpace(TaskPublicAddress), "/")
+	}
+	return strings.TrimRight(strings.TrimSpace(ServerAddress), "/")
+}
+
 // UserLinkBase returns the base for user-facing links.
 func UserLinkBase() string {
 	if FrontendAddress != "" {
@@ -18,6 +28,7 @@ func UserLinkBase() string {
 	}
 	return ServerAddress
 }
+
 var WorkerUrl = ""
 var WorkerValidKey = ""
 var WorkerAllowHttpImageRequestEnabled = false

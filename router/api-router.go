@@ -93,30 +93,30 @@ func SetApiRouter(router *gin.Engine, engine *fuego.Engine) {
 		dto.PostB(publicCritical, "/user/reset", controller.ResetPassword)
 
 		// OAuth routes (stay as *gin.Context -- sessions/redirects)
-		oauthCritical := dto.NewRouter(engine, apiRouter.Group("", middleware.CORS(), middleware.CriticalRateLimit()), "OAuth", secPublic())
+		oauthCritical := dto.NewRouter(engine, apiRouter.Group("", middleware.CriticalRateLimit()), "OAuth", secPublic())
 		// State creation and the provider callback resolve an optional dashboard
 		// session (same-origin bind and verify intents need it); anonymous login
 		// flows pass through TryUserAuth untouched.
-		oauthSession := dto.NewRouter(engine, apiRouter.Group("", middleware.CORS(), middleware.CriticalRateLimit(), middleware.DisableCache(), middleware.TryUserAuthLenient()), "OAuth", secPublic())
+		oauthSession := dto.NewRouter(engine, apiRouter.Group("", middleware.CriticalRateLimit(), middleware.DisableCache(), middleware.TryUserAuthLenient()), "OAuth", secPublic())
 		// GET is the external frontend's (BFF) entry, POST the built-in one. Both
 		// challenge anonymous callers: this is where a new OAuth account starts.
-		oauthState := dto.NewRouter(engine, apiRouter.Group("", middleware.CORS(), middleware.CriticalRateLimit(), middleware.DisableCache(), middleware.TryUserAuthLenient(), middleware.TurnstileCheckAnonymous()), "OAuth", secPublic())
+		oauthState := dto.NewRouter(engine, apiRouter.Group("", middleware.CriticalRateLimit(), middleware.DisableCache(), middleware.TryUserAuthLenient(), middleware.TurnstileCheckAnonymous()), "OAuth", secPublic())
 		dto.GetP(oauthState, "/oauth/state", controller.GenerateOAuthCodeQuery, dto.TurnstileQuery())
 		oauthState.GinPost("/oauth/state", controller.GenerateOAuthCode, dto.GinResp[dto.ApiResponse](), dto.TurnstileQuery())
 		dto.PostB(oauthCritical, "/oauth/exchange", controller.ExchangeOAuthCode)
 		// Binding an email to the CURRENT account, so it needs the caller
 		// identified. The handler's own fallback only accepts a system access
 		// token, which a browser session never carries.
-		oauthEmailBind := dto.NewRouter(engine, apiRouter.Group("", middleware.CORS(), middleware.UserAuth(), middleware.SessionOnly(), middleware.CriticalRateLimit()), "OAuth", secDashboard())
+		oauthEmailBind := dto.NewRouter(engine, apiRouter.Group("", middleware.UserAuth(), middleware.SessionOnly(), middleware.CriticalRateLimit()), "OAuth", secDashboard())
 		dto.GetP(oauthEmailBind, "/oauth/email/bind", controller.EmailBind)
 		// The built-in frontend's proof-gated email bind flow (start, resend, confirm).
-		oauthEmailBindVerified := dto.NewRouter(engine, apiRouter.Group("", middleware.CORS(), middleware.UserAuth(), middleware.CriticalRateLimit(), middleware.UserCriticalRateLimit("account-security"), middleware.DisableCache()), "OAuth", secDashboard())
-		oauthEmailBindStart := dto.NewRouter(engine, apiRouter.Group("", middleware.CORS(), middleware.UserAuth(), middleware.CriticalRateLimit(), middleware.UserCriticalRateLimit("account-security"), middleware.EmailVerificationRateLimit(), middleware.DisableCache()), "OAuth", secDashboard())
+		oauthEmailBindVerified := dto.NewRouter(engine, apiRouter.Group("", middleware.UserAuth(), middleware.CriticalRateLimit(), middleware.UserCriticalRateLimit("account-security"), middleware.DisableCache()), "OAuth", secDashboard())
+		oauthEmailBindStart := dto.NewRouter(engine, apiRouter.Group("", middleware.UserAuth(), middleware.CriticalRateLimit(), middleware.UserCriticalRateLimit("account-security"), middleware.EmailVerificationRateLimit(), middleware.DisableCache()), "OAuth", secDashboard())
 		oauthEmailBindStart.GinPost("/oauth/email/bind/start", controller.EmailBindStart, dto.GinResp[dto.ApiResponse]())
 		oauthEmailBindStart.GinPost("/oauth/email/bind/resend", controller.EmailBindResend, dto.GinResp[dto.ApiResponse]())
 		oauthEmailBindVerified.GinPost("/oauth/email/bind", controller.EmailBindVerified, dto.GinResp[dto.ApiResponse]())
 		oauthCritical.GinGet("/oauth/wechat", controller.WeChatAuth, option.Query("code", "WeChat auth code"), dto.GinResp[dto.ApiResponse]())
-		oauthWechatBind := dto.NewRouter(engine, apiRouter.Group("", middleware.CORS(), middleware.UserAuth(), middleware.CriticalRateLimit()), "OAuth", secDashboard())
+		oauthWechatBind := dto.NewRouter(engine, apiRouter.Group("", middleware.UserAuth(), middleware.CriticalRateLimit()), "OAuth", secDashboard())
 		oauthWechatBind.GinPost("/oauth/wechat/bind", controller.WeChatBind, dto.GinResp[dto.ApiResponse]())
 		// The legacy Telegram widget endpoints answer 410; Telegram now runs through
 		// the unified /oauth/:provider flow.
@@ -164,7 +164,8 @@ func SetApiRouter(router *gin.Engine, engine *fuego.Engine) {
 		userGroup.POST("/auth/refresh", middleware.SessionCookieOriginGuard(), middleware.CriticalRateLimit(), middleware.DisableCache(), controller.RefreshAuth)
 		userGroup.POST("/auth/logout", middleware.SessionCookieOriginGuard(), middleware.CriticalRateLimit(), middleware.DisableCache(), controller.AuthLogout)
 		userPublic := dto.NewRouter(engine, userGroup, "User", secPublic())
-		dto.Get(userPublic, "/logout", controller.Logout)
+		logout := dto.NewRouter(engine, userGroup.Group("", middleware.SessionCookieOriginGuard()), "User", secPublic())
+		dto.Get(logout, "/logout", controller.Logout)
 		dto.Get(userPublic, "/groups", controller.GetUserGroups)
 		// Guest consents: the handlers accept only the chat BFF (service secret plus X-Guest-Id).
 		dto.Get(userPublic, "/guest/own-purpose-objection", controller.GetGuestOwnPurposeObjection)
@@ -231,7 +232,7 @@ func SetApiRouter(router *gin.Engine, engine *fuego.Engine) {
 		// Payment methods and their minimums are operator settings, identical for
 		// every caller, and the public pricing page renders them before anyone
 		// logs in. Reads no user context, so it needs no session.
-		publicTopUp := dto.NewRouter(engine, userGroup.Group("", middleware.TryUserAuth(), middleware.PublicCache(60)), "TopUp", secPublic())
+		publicTopUp := dto.NewRouter(engine, userGroup.Group("", middleware.TryUserAuth(), middleware.DisableCache()), "TopUp", secPublic())
 		dto.Get(publicTopUp, "/topup/info", controller.GetTopUpInfo)
 
 		selfTopUp := self.WithTag("TopUp")
@@ -632,7 +633,7 @@ func SetApiRouter(router *gin.Engine, engine *fuego.Engine) {
 		dto.GetP(tokSearch, "/search", controller.SearchTokens, dto.PageParams())
 
 		// ---- Usage routes ----
-		usageTokenGroup := apiRouter.Group("/usage/token", middleware.CORS(), middleware.CriticalRateLimit(), middleware.TokenAuthReadOnly())
+		usageTokenGroup := apiRouter.Group("/usage/token", middleware.CriticalRateLimit(), middleware.TokenAuthReadOnly())
 		usageTok := dto.NewRouter(engine, usageTokenGroup, "Usage", secToken())
 		dto.Get(usageTok, "/", controller.GetTokenUsage)
 
@@ -671,7 +672,7 @@ func SetApiRouter(router *gin.Engine, engine *fuego.Engine) {
 		logUserSearch := dto.NewRouter(engine, logGroup.Group("", middleware.UserAuth(), middleware.SearchRateLimit()), "Log", secDashboard())
 		dto.Get(logUserSearch, "/self/search", controller.SearchUserLogs)
 
-		logToken := dto.NewRouter(engine, logGroup.Group("", middleware.CORS(), middleware.CriticalRateLimit(), middleware.TokenAuthReadOnly()), "Log", secToken())
+		logToken := dto.NewRouter(engine, logGroup.Group("", middleware.CriticalRateLimit(), middleware.TokenAuthReadOnly()), "Log", secToken())
 		dto.Get(logToken, "/token", controller.GetLogByKey)
 
 		// ---- Data routes ----

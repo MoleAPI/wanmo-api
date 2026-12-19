@@ -29,6 +29,7 @@ func (w *publicCacheWriter) apply() {
 		return
 	}
 	if w.ResponseWriter.Status() != http.StatusOK {
+		h.Set("Cache-Control", "private, no-store")
 		return
 	}
 	h.Set("Cache-Control", w.browser)
@@ -59,6 +60,9 @@ func PublicCache(seconds int) gin.HandlerFunc {
 		if c.Request.Method != http.MethodGet && c.Request.Method != http.MethodHead {
 			c.Next()
 			return
+		}
+		if c.Writer.Header().Get("Cache-Control") == "private, no-store" && c.GetHeader("Authorization") == "" {
+			c.Writer.Header().Del("Cache-Control")
 		}
 		c.Writer = &publicCacheWriter{ResponseWriter: c.Writer, c: c, browser: browser, cdn: cdn}
 		c.Next()

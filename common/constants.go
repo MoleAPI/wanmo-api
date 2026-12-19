@@ -16,7 +16,10 @@ var StartTime = time.Now().Unix() // unit: second
 var Version = "v0.1.0-dev.1"      // this hard coding will be replaced automatically when building, no need to manually change
 var UpstreamVersion = "v1.0.0-rc"
 var UpstreamRepo = "https://github.com/QuantumNous/new-api"
-var SystemName = "New API"
+
+const DefaultSystemName = "Wanmo"
+
+var SystemName = DefaultSystemName
 var Footer = ""
 var Logo = ""
 var TopUpLink = ""

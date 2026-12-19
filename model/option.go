@@ -45,6 +45,14 @@ func AllOption() ([]*Option, error) {
 	return options, err
 }
 
+func defaultRegisterIPMaxAccounts() int {
+	limit := common.GetEnvOrDefault("REGISTER_IP_MAX_ACCOUNTS", 3)
+	if limit < 0 {
+		return 3
+	}
+	return limit
+}
+
 func InitOptionMap() {
 	common.OptionMapRWMutex.Lock()
 	common.OptionMap = make(map[string]string)
@@ -62,6 +70,7 @@ func InitOptionMap() {
 	common.OptionMap["TelegramOAuthEnabled"] = strconv.FormatBool(common.TelegramOAuthEnabled)
 	common.OptionMap["WeChatAuthEnabled"] = strconv.FormatBool(common.WeChatAuthEnabled)
 	common.OptionMap["TurnstileCheckEnabled"] = strconv.FormatBool(common.TurnstileCheckEnabled)
+	common.OptionMap["RegisterIPMaxAccounts"] = strconv.Itoa(defaultRegisterIPMaxAccounts())
 	common.OptionMap["RegisterEnabled"] = strconv.FormatBool(common.RegisterEnabled)
 	common.OptionMap["AutomaticDisableChannelEnabled"] = strconv.FormatBool(common.AutomaticDisableChannelEnabled)
 	common.OptionMap["AutomaticEnableChannelEnabled"] = strconv.FormatBool(common.AutomaticEnableChannelEnabled)
@@ -470,6 +479,11 @@ func validateOptionValue(key string, value string) error {
 	if key == "AutoGroups" {
 		return setting.ValidateAutoGroupsJsonString(value)
 	}
+	if key == "RegisterIPMaxAccounts" {
+		if n, err := strconv.Atoi(value); err != nil || n < 0 {
+			return errors.New("RegisterIPMaxAccounts must be a non-negative integer")
+		}
+	}
 	if key == "MaxTokenAutoGroups" {
 		return setting.ValidateMaxTokenAutoGroups(value)
 	}
@@ -632,6 +646,11 @@ func updateOptionsBulk(values map[string]string, before func(*gorm.DB) error) er
 }
 
 func updateOptionMap(key string, value string) (err error) {
+	if key == "RegisterIPMaxAccounts" {
+		if err := validateOptionValue(key, value); err != nil {
+			return err
+		}
+	}
 	if key == setting.UserRateLimitTiersOption {
 		if err := setting.UpdateUserRateLimitTiers(value); err != nil {
 			return err

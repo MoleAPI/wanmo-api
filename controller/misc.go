@@ -55,6 +55,7 @@ func GetStatus(c fuego.ContextNoBody) (*dto.Response[dto.StatusData], error) {
 		UpstreamRepo:             common.UpstreamRepo,
 		StartTime:                common.StartTime,
 		EmailVerification:        common.EmailVerificationEnabled,
+		EmailLinkLogin:           common.EmailLinkLoginEnabled,
 		GitHubOAuth:              common.GitHubOAuthEnabled,
 		GitHubClientId:           common.GitHubClientId,
 		DiscordOAuth:             system_setting.GetDiscordSettings().Enabled,

@@ -48,6 +48,19 @@ type RegisterData struct {
 	Methods             []VerificationMethodOption `json:"methods,omitempty"`
 }
 
+type EmailLinkRequest struct {
+	Email       string              `json:"email"`
+	Locale      string              `json:"locale"`
+	AffCode     string              `json:"aff_code,omitempty"`
+	Attribution *AttributionPayload `json:"attribution,omitempty"`
+}
+
+type EmailLinkVerifyRequest struct {
+	FlowToken  string `json:"flow_token"`
+	LinkSecret string `json:"link_secret,omitempty"`
+	Code       string `json:"code,omitempty"`
+}
+
 // LoginRequest is the request body for POST /api/user/login.
 type LoginRequest struct {
 	Username          string `json:"username"`

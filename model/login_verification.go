@@ -67,24 +67,33 @@ func CreateUserSessionFromLoginFlow(token string, session *UserSession, validate
 		if err := validate(tx, flow, state); err != nil {
 			return err
 		}
-		now := time.Now().Unix()
-		var activeCount, issuanceCount int64
-		if err := tx.Model(&UserSession{}).Where("user_id = ? AND status = ? AND expires_at > ?", session.UserID, UserSessionStatusActive, now).Count(&activeCount).Error; err != nil {
-			return err
-		}
-		if activeCount >= int64(common.UserSessionActiveLimit) {
-			return ErrUserSessionLimit
-		}
-		if err := tx.Model(&UserSession{}).Where("user_id = ? AND created_at > ?", session.UserID, now-common.UserSessionIssuanceWindowSeconds).Count(&issuanceCount).Error; err != nil {
-			return err
-		}
-		if issuanceCount >= int64(common.UserSessionIssuanceLimit) {
-			return ErrUserSessionIssuanceLimit
-		}
-		return createUserSessionWithTx(tx, session)
+		return CreateLimitedSessionWithTx(tx, session)
 	})
 	if err != nil {
 		return err
 	}
 	return publishCreatedUserSession(session, cacheDeadline)
+}
+
+// CreateLimitedSessionWithTx expects the user's row lock to be held.
+func CreateLimitedSessionWithTx(tx *gorm.DB, session *UserSession) error {
+	now := time.Now().Unix()
+	var activeCount, issuanceCount int64
+	if err := tx.Model(&UserSession{}).Where("user_id = ? AND status = ? AND expires_at > ?", session.UserID, UserSessionStatusActive, now).Count(&activeCount).Error; err != nil {
+		return err
+	}
+	if activeCount >= int64(common.UserSessionActiveLimit) {
+		return ErrUserSessionLimit
+	}
+	if err := tx.Model(&UserSession{}).Where("user_id = ? AND created_at > ?", session.UserID, now-common.UserSessionIssuanceWindowSeconds).Count(&issuanceCount).Error; err != nil {
+		return err
+	}
+	if issuanceCount >= int64(common.UserSessionIssuanceLimit) {
+		return ErrUserSessionIssuanceLimit
+	}
+	return createUserSessionWithTx(tx, session)
+}
+
+func LockUserVerificationState(tx *gorm.DB, userID int) (*UserVerificationState, error) {
+	return getUserVerificationState(tx, userID, true)
 }

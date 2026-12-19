@@ -53,6 +53,10 @@ func StartLoginVerification(user *model.User, loginMethod string, migration *Leg
 	if state.Status != common.UserStatusEnabled || state.AuthVersion != user.AuthVersion {
 		return nil, model.ErrUserSessionInactive
 	}
+	return startLoginChallenge(model.DB, state, loginMethod, migration)
+}
+
+func startLoginChallenge(tx *gorm.DB, state *model.UserVerificationState, loginMethod string, migration *LegacyGitHubMigration) (*LoginChallenge, error) {
 	methods, err := securityVerificationPolicy(VerificationScopeLogin, *state)
 	if err != nil || len(methods) == 0 {
 		if err == nil && migration != nil {
@@ -78,8 +82,8 @@ func StartLoginVerification(user *model.User, loginMethod string, migration *Leg
 		return nil, err
 	}
 	expiresAt := time.Now().Add(LoginVerificationTTL)
-	token, _, err := model.CreateAuthFlow(model.AuthFlowCreate{
-		Purpose: model.AuthFlowPurposeLoginVerification, UserId: user.Id,
+	token, _, err := model.CreateAuthFlowWithTx(tx, model.AuthFlowCreate{
+		Purpose: model.AuthFlowPurposeLoginVerification, UserId: state.UserID,
 		Payload: string(encoded), ExpiresAt: expiresAt,
 	})
 	if err != nil {
@@ -159,6 +163,9 @@ func CompleteLoginVerification(token string, verification *LoginVerification, me
 	if err := model.CreateUserSessionFromLoginFlow(token, session, func(tx *gorm.DB, flow *model.AuthFlow, state *model.UserVerificationState) error {
 		var payload loginFlowPayload
 		if flow.Id != verification.Flow.Id || common.UnmarshalJsonStr(flow.Payload, &payload) != nil || payload != verification.payload {
+			return model.ErrAuthFlowInvalid
+		}
+		if payload.LoginMethod == model.AuthFlowPurposeEmailLink && (state.Role != common.RoleCommonUser || !EmailLinkEnabled()) {
 			return model.ErrAuthFlowInvalid
 		}
 		if err := requireLoginVerificationMethod(state, method); err != nil {

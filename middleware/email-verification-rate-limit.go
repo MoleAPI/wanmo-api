@@ -44,32 +44,36 @@ func redisEmailVerificationRateLimiter(c *gin.Context) {
 	c.Abort()
 }
 
-// EmailRecipientRateLimit shares a recipient's budget across both public mail endpoints.
+// EmailRecipientRateLimit shares a recipient's budget across public mail endpoints.
 func EmailRecipientRateLimit() gin.HandlerFunc {
 	inMemoryRateLimiter.Init(common.RateLimitKeyExpirationDuration)
 	return func(c *gin.Context) {
-		email := model.NormalizeEmail(c.Query("email"))
-		if common.Validate.Var(email, "required,email") != nil {
+		CheckEmailRecipientRateLimit(c, model.NormalizeEmail(c.Query("email")))
+	}
+}
+
+// CheckEmailRecipientRateLimit also accepts the validated recipient from a JSON body.
+func CheckEmailRecipientRateLimit(c *gin.Context, email string) {
+	if common.Validate.Var(email, "required,email") != nil {
+		return
+	}
+	local, domain, _ := strings.Cut(email, "@")
+	if domain == "gmail.com" || domain == "googlemail.com" {
+		local, _, _ = strings.Cut(local, "+")
+		email = strings.ReplaceAll(local, ".", "") + "@gmail.com"
+	}
+	key := redisRateLimitNamespace + ":email:recipient:" + common.GenerateHMAC("email-recipient:"+email)
+	if common.RedisEnabled {
+		allowed, _, ttl, err := redisFixedWindowTake(c.Request.Context(), key, emailRecipientMaxRequests, emailRecipientDuration)
+		if err == nil {
+			if !allowed {
+				writeAuthRateLimited(c, max(ttl, 1))
+			}
 			return
 		}
-		local, domain, _ := strings.Cut(email, "@")
-		if domain == "gmail.com" || domain == "googlemail.com" {
-			local, _, _ = strings.Cut(local, "+")
-			email = strings.ReplaceAll(local, ".", "") + "@gmail.com"
-		}
-		key := redisRateLimitNamespace + ":email:recipient:" + common.GenerateHMAC("email-recipient:"+email)
-		if common.RedisEnabled {
-			allowed, _, ttl, err := redisFixedWindowTake(c.Request.Context(), key, emailRecipientMaxRequests, emailRecipientDuration)
-			if err == nil {
-				if !allowed {
-					writeAuthRateLimited(c, max(ttl, 1))
-				}
-				return
-			}
-		}
-		if !inMemoryRateLimiter.Request(key, emailRecipientMaxRequests, emailRecipientDuration) {
-			writeAuthRateLimited(c, emailRecipientDuration)
-		}
+	}
+	if !inMemoryRateLimiter.Request(key, emailRecipientMaxRequests, emailRecipientDuration) {
+		writeAuthRateLimited(c, emailRecipientDuration)
 	}
 }
 

@@ -15,6 +15,7 @@ import (
 )
 
 const (
+	AuthFlowPurposeEmailLink         = "email_link_login"
 	AuthFlowPurposeOAuth             = "oauth"
 	AuthFlowPurposeTwoFALogin        = "2fa_login"
 	AuthFlowPurposeLoginVerification = "login_verification"
@@ -146,10 +147,10 @@ func authFlowTokenHash(token string) string {
 }
 
 func CreateAuthFlow(input AuthFlowCreate) (string, *AuthFlow, error) {
-	return createAuthFlowWithTx(DB, input)
+	return CreateAuthFlowWithTx(DB, input)
 }
 
-func createAuthFlowWithTx(tx *gorm.DB, input AuthFlowCreate) (string, *AuthFlow, error) {
+func CreateAuthFlowWithTx(tx *gorm.DB, input AuthFlowCreate) (string, *AuthFlow, error) {
 	if strings.TrimSpace(input.Purpose) == "" || input.ExpiresAt.IsZero() || !input.ExpiresAt.After(time.Now()) {
 		return "", nil, ErrAuthFlowInvalid
 	}
@@ -257,7 +258,8 @@ func ConsumeAuthFlowWithAction(token string, match AuthFlowMatch, action func(tx
 		if result.Error != nil {
 			return result.Error
 		}
-		query := applyAuthFlowMatch(tx, token, match)
+		// Avoid opening a repeatable-read snapshot before the signup or session lock.
+		query := lockForUpdate(applyAuthFlowMatch(tx, token, match))
 		if err := query.First(&consumed).Error; err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
 				return ErrAuthFlowInvalid

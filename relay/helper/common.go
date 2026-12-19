@@ -211,7 +211,7 @@ func ResetEventStreamHeaders(c *gin.Context) {
 	}
 	h := c.Writer.Header()
 	h.Set("Content-Type", "application/json")
-	h.Del("Cache-Control")
+	h.Set("Cache-Control", "private, no-store")
 	h.Del("Connection")
 	h.Del("Transfer-Encoding")
 	h.Del("X-Accel-Buffering")
@@ -227,7 +227,7 @@ func SetEventStreamHeaders(c *gin.Context) {
 	c.Set("event_stream_headers_set", true)
 
 	c.Writer.Header().Set("Content-Type", "text/event-stream")
-	c.Writer.Header().Set("Cache-Control", "no-cache")
+	c.Writer.Header().Set("Cache-Control", "private, no-store")
 	c.Writer.Header().Set("Connection", "keep-alive")
 	c.Writer.Header().Set("Transfer-Encoding", "chunked")
 	c.Writer.Header().Set("X-Accel-Buffering", "no")

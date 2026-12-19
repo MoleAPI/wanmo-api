@@ -212,7 +212,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 
 	if relayFormat == types.RelayFormatOpenAIRealtime {
 		var err error
-		ws, err = upgrader.Upgrade(c.Writer, c.Request, nil)
+		ws, err = upgrader.Upgrade(c.Writer, c.Request, common.GatewayResponseHeaders(make(http.Header)))
 		if err != nil {
 			helper.WssError(c, ws, types.NewError(err, types.ErrorCodeGetChannelFailed, types.ErrOptionWithSkipRetry()).ToOpenAIError())
 			return

@@ -34,12 +34,13 @@ const (
 	ContextKeyOAuthClientID = "oauth_client_id"
 )
 
-// wwwAuthenticateBearer points unauthenticated agents at the public RFC 9728
-// resource-metadata document on the BFF mirror. Sent on every 401 from the
-// OAuth bearer path and the session/legacy access-token paths in authHelper.
-// Browsers ignore it; agents that haven't tried OAuth yet read this to find
-// the authorization server.
-const wwwAuthenticateBearer = `Bearer realm="api", resource_metadata="https://unorouter.com/.well-known/oauth-protected-resource"`
+func wwwAuthenticateBearer() string {
+	const realm = `Bearer realm="api"`
+	if setting.OAuthIssuerUrl == "" {
+		return realm
+	}
+	return realm + `, resource_metadata="` + strings.TrimRight(setting.OAuthIssuerUrl, "/") + `/.well-known/oauth-protected-resource"`
+}
 
 // tryOAuthBearerAuth attempts to authenticate the current request via an
 // OAuth 2.1 bearer JWT. Returns (matched, ok).
@@ -75,7 +76,7 @@ func tryOAuthBearerAuth(c *gin.Context) (matched bool, ok bool) {
 	verifier := provider.AccessTokenVerifier(ctx)
 	claims, err := op.VerifyAccessToken[*oidc.AccessTokenClaims](ctx, token, verifier)
 	if err != nil || claims == nil {
-		c.Header("WWW-Authenticate", wwwAuthenticateBearer)
+		c.Header("WWW-Authenticate", wwwAuthenticateBearer())
 		c.JSON(http.StatusUnauthorized, gin.H{
 			"success": false,
 			"message": "Unauthorized, invalid access token",
@@ -88,7 +89,7 @@ func tryOAuthBearerAuth(c *gin.Context) (matched bool, ok bool) {
 	// include our issuer URL so a token minted for a different resource cannot
 	// be replayed against this API.
 	if !audienceContains(claims.Audience, setting.OAuthIssuerUrl) {
-		c.Header("WWW-Authenticate", wwwAuthenticateBearer)
+		c.Header("WWW-Authenticate", wwwAuthenticateBearer())
 		c.JSON(http.StatusUnauthorized, gin.H{
 			"success": false,
 			"message": "Unauthorized, invalid access token",
@@ -99,7 +100,7 @@ func tryOAuthBearerAuth(c *gin.Context) (matched bool, ok bool) {
 
 	userId, err := strconv.Atoi(claims.Subject)
 	if err != nil {
-		c.Header("WWW-Authenticate", wwwAuthenticateBearer)
+		c.Header("WWW-Authenticate", wwwAuthenticateBearer())
 		c.JSON(http.StatusUnauthorized, gin.H{
 			"success": false,
 			"message": "Unauthorized, invalid user info",
@@ -112,7 +113,7 @@ func tryOAuthBearerAuth(c *gin.Context) (matched bool, ok bool) {
 	// the full row for Role; GetUserById(false) returns everything needed.
 	user, err := model.GetUserById(userId, false)
 	if err != nil || user == nil {
-		c.Header("WWW-Authenticate", wwwAuthenticateBearer)
+		c.Header("WWW-Authenticate", wwwAuthenticateBearer())
 		c.JSON(http.StatusUnauthorized, gin.H{
 			"success": false,
 			"message": "Unauthorized, invalid user info",

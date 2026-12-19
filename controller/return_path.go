@@ -9,13 +9,11 @@ import (
 )
 
 // ReturnBaseHeader lets a frontend say where checkout should send the user
-// back to. Without it a payment started on this service's own console would
-// return to the configured FrontendAddress, i.e. a different site than the one
-// the user was on.
+// back to when calling through a backend that sends no browser Origin.
 const ReturnBaseHeader = "X-Return-Base"
 
 // paymentReturnBase resolves the origin a payment should return to, preferring
-// what the caller asked for. The header is only honored when it matches a
+// the explicit header, then the browser Origin. Both must match a
 // configured address: it lands in a redirect the user follows after paying, so
 // an arbitrary value would be an open redirect.
 func paymentReturnBase(c *gin.Context) string {
@@ -25,14 +23,14 @@ func paymentReturnBase(c *gin.Context) string {
 	}
 	want := strings.TrimRight(c.GetHeader(ReturnBaseHeader), "/")
 	if want == "" {
-		return fallback
+		want = c.GetHeader("Origin")
 	}
 	for _, allowed := range []string{system_setting.FrontendAddress, system_setting.ServerAddress} {
 		if allowed == "" {
 			continue
 		}
-		if sameOrigin(want, strings.TrimRight(allowed, "/")) {
-			return want
+		if base := strings.TrimRight(allowed, "/"); want == base {
+			return base
 		}
 	}
 	return fallback

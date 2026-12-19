@@ -20,6 +20,13 @@ import (
 	"golang.org/x/net/http/httpproxy"
 )
 
+// WebSocket upgrades bypass normal HTTP writes and need the same explicit headers.
+func GatewayResponseHeaders(h http.Header) http.Header {
+	h.Set("X-Robots-Tag", "noindex, nofollow, noarchive")
+	h.Set("Cache-Control", "private, no-store")
+	return h
+}
+
 const KeyRequestBody = "key_request_body"
 const KeyBodyStorage = "key_body_storage"
 const keyBodyReadError = "key_body_read_error"

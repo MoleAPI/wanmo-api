@@ -19,6 +19,7 @@ func SetRouter(router *gin.Engine, assets WebAssets) {
 		engine = newOpenAPIEngine()
 	}
 
+	router.Use(middleware.CORS())
 	SetApiRouter(router, engine)
 	SetDashboardRouter(router, engine)
 	SetRelayRouter(router, engine)
@@ -41,6 +42,7 @@ func SetRouter(router *gin.Engine, assets WebAssets) {
 		frontendBaseUrl = strings.TrimSuffix(frontendBaseUrl, "/")
 		router.NoRoute(
 			pluginDispatcher,
+			rejectDiscoveryFallback,
 			middleware.RouteTag("web"),
 			middleware.AccessTokenAudit(),
 			func(c *gin.Context) {

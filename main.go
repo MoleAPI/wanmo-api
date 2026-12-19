@@ -257,7 +257,7 @@ func main() {
 
 	srv := &http.Server{
 		Addr:    net.JoinHostPort(host, port),
-		Handler: server,
+		Handler: middleware.GatewayHeaders(server),
 	}
 
 	// Per-process cache, so every pod warms its own.

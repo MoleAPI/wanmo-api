@@ -10,6 +10,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/notify"
+	"github.com/QuantumNous/new-api/setting/system_setting"
 
 	webpush "github.com/SherClockHolmes/webpush-go"
 )
@@ -126,9 +127,9 @@ func webPushText(evt notify.Event) (string, string) {
 func webPushURL(evt notify.Event) string {
 	// Digests have no single model: land on the catalog instead of "?model=".
 	if evt.Data.Model == "" {
-		return "https://unorouter.com/en/models"
+		return strings.TrimRight(system_setting.UserLinkBase(), "/") + "/en/models"
 	}
-	return "https://unorouter.com/en/models?model=" + url.QueryEscape(evt.Data.Model)
+	return strings.TrimRight(system_setting.UserLinkBase(), "/") + "/en/models?model=" + url.QueryEscape(evt.Data.Model)
 }
 
 func sendWebPushEvent(evt notify.Event) {

@@ -297,7 +297,7 @@ func GetAllMidjourney(c fuego.ContextWithParams[dto.GetAllMidjourneyParams]) (*d
 		midjourney.FailReason = common.PublicErrorText(midjourney.FailReason)
 		midjourney.Description = common.PublicErrorText(midjourney.Description)
 		if setting.MjForwardUrlEnabled {
-			midjourney.ImageUrl = system_setting.ServerAddress + "/mj/image/" + midjourney.MjId
+			midjourney.ImageUrl = system_setting.TaskLinkBase() + "/mj/image/" + midjourney.MjId
 		}
 	}
 	return dto.OkPage(pageInfo, items, int(total))
@@ -322,7 +322,7 @@ func GetUserMidjourney(c fuego.ContextWithParams[dto.GetUserMidjourneyParams]) (
 		midjourney.FailReason = common.PublicErrorText(midjourney.FailReason)
 		midjourney.Description = common.PublicErrorText(midjourney.Description)
 		if setting.MjForwardUrlEnabled {
-			midjourney.ImageUrl = system_setting.ServerAddress + "/mj/image/" + midjourney.MjId
+			midjourney.ImageUrl = system_setting.TaskLinkBase() + "/mj/image/" + midjourney.MjId
 		}
 	}
 	return dto.OkPage(pageInfo, items, int(total))

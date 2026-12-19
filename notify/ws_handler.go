@@ -57,7 +57,7 @@ func HandleWebSocket(c *gin.Context) {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"success": false, "message": "too many connections"})
 		return
 	}
-	ws, err := wsUpgrader.Upgrade(c.Writer, c.Request, nil)
+	ws, err := wsUpgrader.Upgrade(c.Writer, c.Request, common.GatewayResponseHeaders(make(http.Header)))
 	if err != nil {
 		globalHub.unregister(conn)
 		return

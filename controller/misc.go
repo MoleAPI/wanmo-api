@@ -41,6 +41,11 @@ func GetStatus(c fuego.ContextNoBody) (*dto.Response[dto.StatusData], error) {
 	defer common.OptionMapRWMutex.RUnlock()
 
 	legalSetting := system_setting.GetLegalSettings()
+	serverAddress := system_setting.ServerAddress
+	// Keep the standalone default for local jobs, not for public client examples.
+	if base, err := url.Parse(serverAddress); err != nil || strings.EqualFold(base.Hostname(), "localhost") || common.ParseIP(base.Hostname()) != nil {
+		serverAddress = ""
+	}
 
 	data := dto.StatusData{
 		Version:                  common.Version,
@@ -67,7 +72,7 @@ func GetStatus(c fuego.ContextNoBody) (*dto.Response[dto.StatusData], error) {
 		FooterHtml:               common.Footer,
 		WeChatQrcode:             common.WeChatAccountQRCodeImageURL,
 		WeChatLogin:              common.WeChatAuthEnabled,
-		ServerAddress:            system_setting.ServerAddress,
+		ServerAddress:            serverAddress,
 		TurnstileCheck:           common.TurnstileCheckEnabled,
 		ConsentEnforced:          common.ConsentEnforcementEnabled,
 		ConsentEnforcedSince:     common.ConsentEnforcedSince,

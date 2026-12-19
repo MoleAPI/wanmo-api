@@ -28,7 +28,9 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group'
 import { getUserModels } from '@/lib/api'
+import { resolvePublicApiRoot } from '@/lib/public-api-root'
 import { requireServerSuccess } from '@/lib/server-error-message'
+import { readCachedStatus } from '@/lib/status-query'
 
 const APP_CONFIGS = {
   claude: {
@@ -55,17 +57,8 @@ const APP_CONFIGS = {
 
 type AppType = keyof typeof APP_CONFIGS
 
-function getServerAddress(): string {
-  try {
-    const raw = localStorage.getItem('status')
-    if (raw) {
-      const status = JSON.parse(raw)
-      if (status.server_address) return status.server_address
-    }
-  } catch {
-    /* empty */
-  }
-  return window.location.origin
+function getPublicApiRoot(): string {
+  return resolvePublicApiRoot(readCachedStatus())
 }
 
 function buildCCSwitchURL(
@@ -74,7 +67,7 @@ function buildCCSwitchURL(
   models: Record<string, string>,
   apiKey: string
 ): string {
-  const serverAddress = getServerAddress()
+  const serverAddress = getPublicApiRoot()
   const endpoint = app === 'codex' ? `${serverAddress}/v1` : serverAddress
   const params = new URLSearchParams()
   params.set('resource', 'provider')

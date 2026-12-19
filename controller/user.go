@@ -118,7 +118,7 @@ func Login(c *gin.Context) {
 			common.ApiError(c, common.NewMessage("Invalid parameters"))
 		case errors.Is(err, model.ErrUserDisabled):
 			middleware.MarkPasswordLoginFailure(c, "account_disabled")
-			common.ApiError(c, common.NewMessage("This account is suspended. Contact support@unorouter.com if you think this is a mistake."))
+			common.ApiError(c, common.NewMessage("This account is suspended. Contact support if you think this is a mistake."))
 		default:
 			middleware.MarkPasswordLoginFailure(c, "invalid_credentials")
 			common.ApiErrorT(c, "Username or password is incorrect, or user has been banned")

@@ -19,7 +19,6 @@ func SetNotifyRouter(router *gin.Engine, engine *fuego.Engine) {
 
 	group := router.Group("/api/notify")
 	group.Use(middleware.RouteTag("api"))
-	group.Use(middleware.CORS())
 	group.Use(middleware.GlobalAPIRateLimit())
 	{
 		notifyRouter := dto.NewRouter(engine, group, "Notify", secPublic())

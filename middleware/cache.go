@@ -1,8 +1,20 @@
 package middleware
 
 import (
+	"net/http"
+
+	"github.com/QuantumNous/new-api/common"
 	"github.com/gin-gonic/gin"
 )
+
+// Wrap Gin so even its automatic redirects carry the policy. Static files
+// and explicitly public endpoints opt into caching separately.
+func GatewayHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		common.GatewayResponseHeaders(w.Header())
+		next.ServeHTTP(w, r)
+	})
+}
 
 func Cache() func(c *gin.Context) {
 	return func(c *gin.Context) {

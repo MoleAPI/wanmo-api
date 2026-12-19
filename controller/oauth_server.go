@@ -88,7 +88,8 @@ func ServeOAuthIssuerRootMetadata(c *gin.Context) {
 func GetOAuthProtectedResourceMetadata(c *gin.Context) {
 	issuer := setting.OAuthIssuerUrl
 	if issuer == "" {
-		issuer = guessIssuerFromRequest(c)
+		c.Status(http.StatusNotFound)
+		return
 	}
 	c.JSON(http.StatusOK, gin.H{
 		"resource":                              issuer,
@@ -98,18 +99,4 @@ func GetOAuthProtectedResourceMetadata(c *gin.Context) {
 		"bearer_methods_supported":              []string{"header"},
 		"resource_signing_alg_values_supported": []string{"RS256"},
 	})
-}
-
-func guessIssuerFromRequest(c *gin.Context) string {
-	scheme := "https"
-	if proto := c.GetHeader("X-Forwarded-Proto"); proto != "" {
-		scheme = proto
-	} else if c.Request.TLS == nil {
-		scheme = "http"
-	}
-	host := c.Request.Host
-	if fwd := c.GetHeader("X-Forwarded-Host"); fwd != "" {
-		host = fwd
-	}
-	return scheme + "://" + host
 }

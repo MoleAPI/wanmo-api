@@ -25,7 +25,7 @@ import {
 } from '@tanstack/react-router'
 import { act, cleanup, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { api } from '@/lib/api'
 import { useAuthStore } from '@/stores/auth-store'
@@ -33,9 +33,18 @@ import { useSystemConfigStore } from '@/stores/system-config-store'
 
 import { OverviewDashboard } from '../overview-dashboard'
 
+// The scroll area queries running animations after rendering the API preview.
+if (!HTMLElement.prototype.getAnimations) {
+  HTMLElement.prototype.getAnimations = () => []
+  afterAll(() => {
+    Reflect.deleteProperty(HTMLElement.prototype, 'getAnimations')
+  })
+}
+
 const storageKey = 'dashboard_overview_setup_guide_expanded'
 let client: QueryClient
 let keyLookupError: Error | null
+let statusPayload: Record<string, unknown>
 
 beforeEach(() => {
   window.localStorage.clear()
@@ -52,6 +61,12 @@ beforeEach(() => {
     defaultOptions: { queries: { retry: false } },
   })
   keyLookupError = null
+  statusPayload = {
+    api_info_enabled: false,
+    announcements_enabled: false,
+    faq_enabled: false,
+    uptime_kuma_enabled: false,
+  }
   vi.spyOn(api, 'get').mockImplementation(async (url) => {
     switch (url) {
       case '/api/token/?p=1&size=10':
@@ -67,12 +82,8 @@ beforeEach(() => {
       case '/api/status':
         return {
           data: {
-            data: {
-              api_info_enabled: false,
-              announcements_enabled: false,
-              faq_enabled: false,
-              uptime_kuma_enabled: false,
-            },
+            success: true,
+            data: statusPayload,
           },
         }
       case '/api/user/models':
@@ -236,6 +247,29 @@ describe('overview setup guide', () => {
     ).toBeVisible()
     expect(
       screen.queryByRole('button', { name: 'Setup guide' })
+    ).not.toBeInTheDocument()
+  })
+
+  it('prefers the first usable api_info URL in the request preview', async () => {
+    statusPayload = {
+      server_address: 'https://console.example.com',
+      api_info_enabled: true,
+      api_info: [
+        { route: 'blank', url: '   ' },
+        { route: 'Global', url: 'https://api.example.com/v1' },
+      ],
+      announcements_enabled: false,
+      faq_enabled: false,
+      uptime_kuma_enabled: false,
+    }
+    await renderOverview()
+    const toggle = await screen.findByRole('button', { name: 'Setup guide' })
+    await userEvent.click(toggle)
+    expect(
+      await screen.findByText(/https:\/\/api\.example\.com\/v1\/chat\/completions/)
+    ).toBeVisible()
+    expect(
+      screen.queryByText(/https:\/\/console\.example\.com\/v1\/chat\/completions/)
     ).not.toBeInTheDocument()
   })
 })

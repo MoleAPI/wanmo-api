@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting"
 
@@ -73,6 +74,9 @@ func OAuthConsentInfo(c *gin.Context) {
 func OAuthConsentFinalize(c *gin.Context) {
 	if !setting.OAuthServerEnabled {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "oauth server disabled"})
+		return
+	}
+	if !middleware.CheckSessionCookieOrigin(c) {
 		return
 	}
 	callbackID := c.Param("callbackId")

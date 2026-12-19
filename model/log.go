@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -107,10 +108,10 @@ type Log struct {
 	CompletionTokens  int    `json:"completion_tokens" gorm:"default:0"`
 	UseTime           int    `json:"use_time" gorm:"default:0"`
 	IsStream          bool   `json:"is_stream"`
-	ChannelId         int    `json:"channel" gorm:"index"`
-	ChannelName       string `json:"channel_name" gorm:"->"`
+	ChannelId         int    `json:"channel,omitempty" gorm:"index"`
+	ChannelName       string `json:"channel_name,omitempty" gorm:"->"`
 	TokenId           int    `json:"token_id" gorm:"default:0;index"`
-	Group             string `json:"group" gorm:"index"`
+	Group             string `json:"group,omitempty" gorm:"index"`
 	Ip                string `json:"ip" gorm:"index;default:''"`
 	RequestId         string `json:"request_id,omitempty" gorm:"type:varchar(64);index:idx_logs_request_id;default:''"`
 	UpstreamRequestId string `json:"upstream_request_id,omitempty" gorm:"type:varchar(128);default:''"`
@@ -267,10 +268,6 @@ func assignDisplayLogIds(logs []*Log, startIdx int) {
 
 func formatUserLogs(logs []*Log, startIdx int) {
 	for i := range logs {
-		// Never resolved for a user-facing view: the channel name identifies the
-		// upstream provider behind a model, which is ours and not the caller's
-		// to see. populateChannelNames is for the admin log view only.
-		logs[i].ChannelName = ""
 		logs[i].formatForViewer(logOtherVisibilityUser)
 	}
 	assignDisplayLogIds(logs, startIdx)
@@ -292,7 +289,16 @@ func FormatRootLogs(logs []*Log) {
 	}
 }
 
+// Some older billing messages repeat the ratio in their rendered text.
+var logGroupRatio = regexp.MustCompile(`(?i),?\s*group ratio [0-9.]+`)
+
 func (log *Log) formatForViewer(visibility logOtherVisibility) {
+	if visibility == logOtherVisibilityUser {
+		log.ChannelId = 0
+		log.ChannelName = ""
+		log.Group = ""
+		log.Content = logGroupRatio.ReplaceAllString(log.Content, "")
+	}
 	if log.Type == LogTypeError || log.Type == LogTypeRefund {
 		log.Content = common.PublicErrorText(log.Content)
 	}
@@ -665,6 +671,7 @@ func looksLikeDiscordSnowflake(s string) bool {
 // LogFilter is the usage-log search shared by the log list and the log export.
 // Username, DiscordId and Channel are administrator filters.
 type LogFilter struct {
+	ViewerRole        int
 	Type              int
 	StartTimestamp    int64
 	EndTimestamp      int64
@@ -814,7 +821,13 @@ func GetUserLogs(userId int, filter LogFilter, startIdx int, num int) (logs []*L
 		return nil, 0, common.NewMessage("Failed to query logs")
 	}
 
-	formatUserLogs(logs, startIdx)
+	if filter.ViewerRole >= common.RoleAdminUser {
+		populateChannelNames(logs)
+		FormatAdminLogs(logs)
+		assignDisplayLogIds(logs, startIdx)
+	} else {
+		formatUserLogs(logs, startIdx)
+	}
 	return logs, total, err
 }
 
@@ -858,8 +871,11 @@ func StreamUserLogs(ctx context.Context, userId int, filter LogFilter, fn func(*
 	return streamLogs(tx, "logs.id desc", func(log *Log) error {
 		count++
 		log.Id = count
-		log.ChannelName = ""
-		log.formatForViewer(logOtherVisibilityUser)
+		if filter.ViewerRole >= common.RoleAdminUser {
+			log.formatForViewer(logOtherVisibilityAdmin)
+		} else {
+			log.formatForViewer(logOtherVisibilityUser)
+		}
 		return fn(log)
 	})
 }

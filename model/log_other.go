@@ -244,7 +244,11 @@ func formatLogOtherJSON(value string, visibility logOtherVisibility) string {
 
 	changed := false
 	if visibility == logOtherVisibilityUser {
-		for _, key := range []string{logOtherAdminInfoKey, logOtherRootInfoKey, logOtherAuditInfoKey} {
+		if strings.Contains(string(values[logOtherContentPartsKey]), "group_ratio") {
+			delete(values, logOtherContentPartsKey)
+			changed = true
+		}
+		for _, key := range []string{"group_ratio", "user_group_ratio", logOtherAdminInfoKey, logOtherRootInfoKey, logOtherAuditInfoKey} {
 			if _, exists := values[key]; exists {
 				delete(values, key)
 				changed = true

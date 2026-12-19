@@ -699,7 +699,7 @@ func setDashboardAuthContext(c *gin.Context, user *model.UserBase, identity serv
 func abortWithWebMessage(c *gin.Context, status int, code string, message *common.Message) {
 	var fields []gin.H
 	if code != "" {
-		fields = append(fields, gin.H{"code": code})
+		fields = append(fields, gin.H{"code": code, "error": gin.H{"code": code}})
 	}
 	common.ApiErrorStatus(c, status, message, fields...)
 	c.Abort()
@@ -734,7 +734,7 @@ func writeDashboardAuthError(c *gin.Context, err error) {
 		// probing with something they should not have. Previously this returned
 		// 401 and left no trace outside the edge log.
 		recordSecurityDenial(c, auditActionAuthRejected, "AUTH_UNAUTHORIZED", nil)
-		c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"success": false, "code": "AUTH_UNAUTHORIZED", "message": "Unauthorized, invalid access token"})
+		c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"success": false, "code": "AUTH_UNAUTHORIZED", "error": gin.H{"code": "AUTH_UNAUTHORIZED"}, "message": "Unauthorized, invalid access token"})
 		return
 	}
 	common.SysLog(common.LogText("dashboard authentication error: %s", err.Error()))
@@ -953,16 +953,16 @@ func TokenAuth() func(c *gin.Context) {
 					i18n.T(c, i18n.MsgDatabaseError))
 			case errors.Is(err, model.ErrTokenExhausted):
 				abortWithOpenAiMessage(c, http.StatusPaymentRequired,
-					"Insufficient quota")
+					"Insufficient quota", "token_quota_exhausted")
 			case errors.Is(err, model.ErrTokenExpired):
 				abortWithOpenAiMessage(c, http.StatusUnauthorized,
-					"This token has expired")
+					"This token has expired", "token_expired")
 			case errors.Is(err, model.ErrTokenDisabled):
 				abortWithOpenAiMessage(c, http.StatusUnauthorized,
-					i18n.T(c, i18n.MsgTokenStatusUnavailable))
+					i18n.T(c, i18n.MsgTokenStatusUnavailable), "token_disabled")
 			default:
 				abortWithOpenAiMessage(c, http.StatusUnauthorized,
-					i18n.T(c, i18n.MsgTokenInvalid))
+					i18n.T(c, i18n.MsgTokenInvalid), "invalid_api_key")
 			}
 			return
 		}
@@ -986,7 +986,7 @@ func TokenAuth() func(c *gin.Context) {
 		userCache, err := model.GetUserCache(token.UserId)
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			// A self-deleted account keeps its API keys; they must read as invalid.
-			abortWithOpenAiMessage(c, http.StatusUnauthorized, common.TranslateMessage(c, i18n.MsgTokenInvalid))
+			abortWithOpenAiMessage(c, http.StatusUnauthorized, common.TranslateMessage(c, i18n.MsgTokenInvalid), "invalid_api_key")
 			return
 		}
 		if err != nil {

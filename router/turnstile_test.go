@@ -143,7 +143,7 @@ func TestTurnstileAuthRoutes(t *testing.T) {
 						assert.Equal(t, "Invalid parameters", reply.Message)
 					}
 				} else {
-					assert.JSONEq(t, `{"success":false,"message":"Turnstile verification failed, please refresh and try again!"}`, rec.Body.String())
+					assert.JSONEq(t, `{"success":false,"error":{"code":"turnstile_failed"},"message":"Turnstile verification failed, please refresh and try again!"}`, rec.Body.String())
 				}
 				assert.NotContains(t, logs.String(), "private diagnostic")
 				if scenario == "HTTP error" {

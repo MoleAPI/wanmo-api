@@ -550,7 +550,7 @@ func Register(c fuego.ContextWithBody[dto.RegisterRequest]) (any, error) {
 	ginCtx := dto.GinCtx(c)
 	requireEmail, err := passwordRegistrationPolicy()
 	if err != nil {
-		return dto.FailMsg(err.Error())
+		return dto.MessageResponse{Message: err.Error(), Error: &dto.MessageError{Code: "registration_closed"}}, nil
 	}
 	req, err := c.Body()
 	if err != nil {
@@ -567,10 +567,10 @@ func Register(c fuego.ContextWithBody[dto.RegisterRequest]) (any, error) {
 	verifiedEmail := ""
 	if requireEmail {
 		if req.Email == "" || req.VerificationCode == "" {
-			return dto.FailMsg("Email verification is enabled, please enter email address and verification code")
+			return dto.MessageResponse{Message: "Email verification is enabled, please enter email address and verification code", Error: &dto.MessageError{Code: "email_verification_required"}}, nil
 		}
 		if !common.VerifyCodeWithKey(req.Email, req.VerificationCode, common.EmailVerificationPurpose) {
-			return dto.FailMsg("Verification code is incorrect or has expired")
+			return dto.MessageResponse{Message: "Verification code is incorrect or has expired", Error: &dto.MessageError{Code: "email_verification_invalid"}}, nil
 		}
 		if err := model.EnsureEmailAvailable(req.Email, 0); err != nil {
 			if errors.Is(err, model.ErrEmailAlreadyTaken) {
@@ -600,7 +600,7 @@ func Register(c fuego.ContextWithBody[dto.RegisterRequest]) (any, error) {
 	}
 	// Allow correcting a taken username, then claim the code atomically before insertion.
 	if requireEmail && !common.ConsumeCodeWithKey(verifiedEmail, req.VerificationCode, common.EmailVerificationPurpose) {
-		return dto.FailMsg("Verification code is incorrect or has expired")
+		return dto.MessageResponse{Message: "Verification code is incorrect or has expired", Error: &dto.MessageError{Code: "email_verification_invalid"}}, nil
 	}
 	affCode := req.AffCode
 	inviterId, _ := model.GetUserIdByAffCode(affCode)

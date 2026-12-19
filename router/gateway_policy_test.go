@@ -49,7 +49,7 @@ func TestGatewayPolicy(t *testing.T) {
 		handler.ServeHTTP(w, req)
 		h := w.Result().Header
 		assert.Equal(t, []string{"noindex, nofollow, noarchive"}, h.Values("X-Robots-Tag"), path)
-		if path != "/api/status" && path != "/security" {
+		if path != "/api/status" && path != "/security" && path != "/robots.txt" {
 			assert.Contains(t, h.Get("Cache-Control"), "no-store", path)
 			assert.Empty(t, h.Get("CDN-Cache-Control"), path)
 		}
@@ -60,6 +60,7 @@ func TestGatewayPolicy(t *testing.T) {
 		assert.Equal(t, http.StatusNotFound, w.Code, path)
 		assert.NotContains(t, w.Body.String(), "dashboard")
 	}
+	assert.Equal(t, "no-cache", call("GET", "/robots.txt", "", "").Result().Header.Get("Cache-Control"))
 	assert.Equal(t, "dashboard", call("GET", "/security", "", "").Body.String())
 	metadata := call("GET", "/.well-known/oauth-protected-resource", "", "")
 	assert.Contains(t, metadata.Body.String(), setting.OAuthIssuerUrl)

@@ -36,7 +36,6 @@ func TestStatus(c fuego.ContextNoBody) (*dto.Response[dto.TestStatusData], error
 
 func GetStatus(c fuego.ContextNoBody) (*dto.Response[dto.StatusData], error) {
 	cs := console_setting.GetConsoleSetting()
-	passkeySetting := system_setting.PasskeySettingsSnapshot()
 	common.OptionMapRWMutex.RLock()
 	defer common.OptionMapRWMutex.RUnlock()
 
@@ -46,6 +45,8 @@ func GetStatus(c fuego.ContextNoBody) (*dto.Response[dto.StatusData], error) {
 	if base, err := url.Parse(serverAddress); err != nil || strings.EqualFold(base.Hostname(), "localhost") || common.ParseIP(base.Hostname()) != nil {
 		serverAddress = ""
 	}
+
+	passkeySetting := system_setting.GetPasskeySettings().WithDefaults(serverAddress)
 
 	data := dto.StatusData{
 		Version:                  common.Version,

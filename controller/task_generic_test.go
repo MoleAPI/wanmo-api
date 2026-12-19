@@ -360,7 +360,13 @@ func TestDisabledArtifactStorePreservesPluginUpstreamContent(t *testing.T) {
 		assert.Equal(t, "provider-key", r.Header.Get("x-goog-api-key"))
 		assert.Equal(t, "provider-key", r.Header.Get("X-API-Key"), "channel header overrides reach credentialed downloads")
 		assert.NotEqual(t, "ignored.example", r.Host)
+		// On a cold cache the gateway probes the MP4 header before serving the requested range.
+		if r.Header.Get("Range") == "bytes=0-65535" {
+			w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+			return
+		}
 		assert.Equal(t, "bytes=0-13", r.Header.Get("Range"))
+		w.Header().Set("Cache-Control", "public")
 		w.Header().Set("Content-Type", "video/mp4")
 		w.Header().Set("Content-Range", "bytes 0-13/14")
 		w.WriteHeader(http.StatusPartialContent)
@@ -414,6 +420,7 @@ func TestDisabledArtifactStorePreservesPluginUpstreamContent(t *testing.T) {
 	assert.Equal(t, "artifact-bytes", recorder.Body.String())
 	assert.Equal(t, "video/mp4", recorder.Header().Get("Content-Type"))
 	assert.Equal(t, "bytes 0-13/14", recorder.Header().Get("Content-Range"))
+	assert.Equal(t, "private, no-store", recorder.Header().Get("Cache-Control"))
 }
 
 // hailuo looks the MiniMax download link up with utils.fetch; the signed OSS

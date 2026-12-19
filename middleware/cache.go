@@ -18,7 +18,7 @@ func GatewayHeaders(next http.Handler) http.Handler {
 
 func Cache() func(c *gin.Context) {
 	return func(c *gin.Context) {
-		if c.Request.RequestURI == "/" {
+		if c.Request.URL.Path == "/" || c.Request.URL.Path == "/robots.txt" {
 			c.Header("Cache-Control", "no-cache")
 		} else {
 			c.Header("Cache-Control", "max-age=604800") // one week

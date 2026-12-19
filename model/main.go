@@ -410,6 +410,7 @@ func migrateDB() error {
 		&PushSubscription{},
 		&UserAccessToken{},
 		&UserAttribution{},
+		&WaitlistEntry{},
 		&FreeConsent{},
 		&OwnPurposeObjection{},
 		&ProviderAlias{},
@@ -611,6 +612,7 @@ func migrateDBFast() error {
 		{&SystemTaskLock{}, "SystemTaskLock"},
 		{&PushSubscription{}, "PushSubscription"},
 		{&UserAttribution{}, "UserAttribution"},
+		{&WaitlistEntry{}, "WaitlistEntry"},
 	}
 	// 动态计算migration数量，确保errChan缓冲区足够大
 	errChan := make(chan error, len(migrations))

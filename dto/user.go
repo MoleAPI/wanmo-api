@@ -37,6 +37,17 @@ type RegisterRequest struct {
 	Attribution  *AttributionPayload `json:"attribution,omitempty"`
 }
 
+// RegisterData contains either the login session and user or a verification
+// challenge. Registration without password login returns only success and message.
+type RegisterData struct {
+	AuthRotationData
+	User                *UserSelfData              `json:"user,omitempty"`
+	RequireVerification bool                       `json:"require_verification,omitempty"`
+	FlowToken           string                     `json:"flow_token,omitempty"`
+	ExpiresAt           int64                      `json:"expires_at,omitempty"`
+	Methods             []VerificationMethodOption `json:"methods,omitempty"`
+}
+
 // LoginRequest is the request body for POST /api/user/login.
 type LoginRequest struct {
 	Username          string `json:"username"`

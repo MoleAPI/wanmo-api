@@ -19,8 +19,10 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/system_setting"
+	"github.com/alicebob/miniredis/v2"
 	"github.com/gin-gonic/gin"
 	"github.com/go-fuego/fuego"
+	"github.com/go-redis/redis/v8"
 	"github.com/stretchr/testify/require"
 )
 
@@ -297,4 +299,90 @@ func TestEmailLinkConcurrentAttempts(t *testing.T) {
 	}
 	require.NoError(t, a)
 	require.ErrorIs(t, b, model.ErrRegistrationIPLimit)
+}
+
+func TestEmailLinkCodeLimitAcrossFlows(t *testing.T) {
+	for _, backend := range []string{"memory", "redis", "failover"} {
+		t.Run(backend, func(t *testing.T) {
+			db := setupManageUserTestDB(t)
+			previous := common.EmailLinkLoginEnabled
+			common.EmailLinkLoginEnabled = true
+			t.Cleanup(func() { common.EmailLinkLoginEnabled = previous })
+			var clock *miniredis.Miniredis
+			if backend != "memory" {
+				clock = miniredis.RunT(t)
+				old := common.RDB
+				client := redis.NewClient(&redis.Options{Addr: clock.Addr()})
+				common.RedisEnabled, common.RDB = true, client
+				t.Cleanup(func() { common.RDB = old; _ = client.Close() })
+			}
+			account := func() string {
+				email := strings.ToLower(common.GetRandomString(12)) + "@example.com"
+				user := model.User{Username: common.GetRandomString(12), Email: email, AffCode: common.GetRandomString(6), Role: common.RoleCommonUser, Status: common.UserStatusEnabled}
+				require.NoError(t, db.Create(&user).Error)
+				return email
+			}
+			start := func(email string) dto.EmailLinkVerifyRequest {
+				token, _, err := model.StartEmailLink(email)
+				require.NoError(t, err)
+				link, code, err := service.PrepareEmailLink(token, dto.EmailLinkRequest{Email: email}, "", false)
+				require.NoError(t, err)
+				return dto.EmailLinkVerifyRequest{FlowToken: token, LinkSecret: link, Code: code}
+			}
+			verify := func(p dto.EmailLinkVerifyRequest, code string) error {
+				if code != "" {
+					p.LinkSecret = ""
+				}
+				p.Code = code
+				_, err := service.CompleteEmailLink(p, "", "")
+				return err
+			}
+			email := account()
+			success := start(email)
+			require.NoError(t, verify(success, success.Code))
+			for i, n := range []int{4, 4, 2} {
+				if backend == "failover" {
+					common.RedisEnabled = i != 1
+				}
+				p := start(email)
+				bad := "000000"
+				if p.Code == bad {
+					bad = "111111"
+				}
+				for range n {
+					require.ErrorIs(t, verify(p, bad), model.ErrAuthFlowInvalid)
+				}
+				if n == 2 {
+					require.ErrorIs(t, verify(p, p.Code), service.ErrEmailLinkAttempts)
+					require.NoError(t, verify(p, ""))
+				}
+				if clock != nil {
+					clock.FastForward(10 * time.Minute)
+				}
+			}
+			fresh := start(email)
+			fresh.LinkSecret = ""
+			payload, err := common.Marshal(fresh)
+			require.NoError(t, err)
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodPost, "/verify", bytes.NewReader(payload))
+			VerifyEmailLink(c)
+			require.Equal(t, http.StatusOK, rec.Code)
+			require.True(t, strings.Contains(rec.Body.String(), `"code":"email_link_code_attempts"`))
+			other := start(account())
+			require.NoError(t, verify(other, other.Code))
+			if backend == "failover" {
+				common.RedisEnabled = false
+				require.ErrorIs(t, verify(fresh, fresh.Code), service.ErrEmailLinkAttempts)
+			}
+			if backend == "redis" {
+				clock.FastForward(29 * time.Minute)
+				require.ErrorIs(t, verify(fresh, fresh.Code), service.ErrEmailLinkAttempts)
+				clock.FastForward(time.Minute)
+				after := start(email)
+				require.NoError(t, verify(after, after.Code))
+			}
+		})
+	}
 }

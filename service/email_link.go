@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/rand"
 	"encoding/base64"
@@ -8,14 +9,56 @@ import (
 	"fmt"
 	"math/big"
 	"strings"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/go-redis/redis/v8"
 	"gorm.io/gorm"
 )
 
-var ErrEmailLinkAttempts = errors.New("Too many incorrect codes. Request a new login email.")
+var ErrEmailLinkAttempts = errors.New("Too many incorrect codes. Use a fresh login link or try again later.")
+
+const emailCodeFailureLimit = 10
+
+var emailCodeFailures common.InMemoryRateLimiter
+
+// The claimed flow serializes attempts. Its session ID is the same email HMAC across resends.
+func allowEmailCodeAttempt(scope string, wrong bool) bool {
+	const window = int64(time.Hour / time.Second)
+	key := "rateLimit:v2:email:linkCode:" + scope
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	shared := common.RedisEnabled && common.RDB != nil
+	remaining := emailCodeFailureLimit
+	if shared {
+		count, err := common.RDB.Get(ctx, key).Int64()
+		shared = err == nil || errors.Is(err, redis.Nil)
+		if count >= emailCodeFailureLimit {
+			return false
+		}
+		if err == nil {
+			remaining -= int(count)
+		}
+	}
+
+	// Count unshared failures against Redis after recovery, without double-counting mirrored ones.
+	emailCodeFailures.Init(time.Hour)
+	offline := emailCodeFailures.Reserve(key+":offline", remaining, window)
+	if offline == nil {
+		return false
+	}
+	mirror := emailCodeFailures.Reserve(key, emailCodeFailureLimit, window)
+	if shared && wrong {
+		_, err := common.RedisIncrExpire(ctx, key, time.Hour)
+		shared = err == nil
+	}
+	allowed := shared || mirror != nil
+	mirror.Complete(allowed && wrong)
+	offline.Complete(allowed && wrong && !shared)
+	return allowed
+}
 
 type emailLinkState struct {
 	Email       string
@@ -109,7 +152,12 @@ func CompleteEmailLink(req dto.EmailLinkVerifyRequest, ip, userAgent string) (*E
 		if req.LinkSecret != "" {
 			actual, expected = common.GenerateHMAC("email-link:"+req.FlowToken+":"+req.LinkSecret), state.LinkHash
 		}
-		if !hmac.Equal([]byte(actual), []byte(expected)) {
+		wrong := !hmac.Equal([]byte(actual), []byte(expected))
+		if req.Code != "" && !allowEmailCodeAttempt(flow.SessionId, wrong) {
+			// Roll back the claim so the link remains usable.
+			return ErrEmailLinkAttempts
+		}
+		if wrong {
 			state.Attempts++
 			if state.Attempts >= 5 {
 				rejected = ErrEmailLinkAttempts

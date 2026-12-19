@@ -249,17 +249,17 @@ func TestLogFormattingPreservesLargeIntegerLexemes(t *testing.T) {
 	})
 }
 
-func TestPersonalLogsHideLaneBilling(t *testing.T) {
+func TestPersonalLogsHideChannelAndKeepBilling(t *testing.T) {
 	raw := Log{ChannelId: 7, ChannelName: "provider", Group: "lane", Content: "Model price 1.00, group ratio 0.35, action render", Other: `{"content_parts":[{"params":{"group_ratio":0.35}}],"group_ratio":0.35,"user_group_ratio":0.35,"tokens":10}`}
 	personal := raw
 	formatUserLogs([]*Log{&personal}, 0)
 	fields, err := common.Marshal(personal)
 	require.NoError(t, err)
-	for _, key := range []string{`"channel"`, `"channel_name"`, `"group"`, "0.35", "group_ratio"} {
-		require.NotContains(t, string(fields), key)
-	}
-	require.JSONEq(t, `{"tokens":10}`, personal.Other)
-	require.Equal(t, "Model price 1.00, action render", personal.Content)
+	require.NotContains(t, string(fields), `"channel"`)
+	require.Contains(t, string(fields), `"channel_name":""`)
+	require.Equal(t, raw.Group, personal.Group)
+	require.JSONEq(t, raw.Other, personal.Other)
+	require.Equal(t, raw.Content, personal.Content)
 	admin := raw
 	FormatAdminLogs([]*Log{&admin})
 	require.Equal(t, raw, admin)

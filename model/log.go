@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -109,9 +108,9 @@ type Log struct {
 	UseTime           int    `json:"use_time" gorm:"default:0"`
 	IsStream          bool   `json:"is_stream"`
 	ChannelId         int    `json:"channel,omitempty" gorm:"index"`
-	ChannelName       string `json:"channel_name,omitempty" gorm:"->"`
+	ChannelName       string `json:"channel_name" gorm:"->"`
 	TokenId           int    `json:"token_id" gorm:"default:0;index"`
-	Group             string `json:"group,omitempty" gorm:"index"`
+	Group             string `json:"group" gorm:"index"`
 	Ip                string `json:"ip" gorm:"index;default:''"`
 	RequestId         string `json:"request_id,omitempty" gorm:"type:varchar(64);index:idx_logs_request_id;default:''"`
 	UpstreamRequestId string `json:"upstream_request_id,omitempty" gorm:"type:varchar(128);default:''"`
@@ -289,15 +288,10 @@ func FormatRootLogs(logs []*Log) {
 	}
 }
 
-// Some older billing messages repeat the ratio in their rendered text.
-var logGroupRatio = regexp.MustCompile(`(?i),?\s*group ratio [0-9.]+`)
-
 func (log *Log) formatForViewer(visibility logOtherVisibility) {
 	if visibility == logOtherVisibilityUser {
 		log.ChannelId = 0
 		log.ChannelName = ""
-		log.Group = ""
-		log.Content = logGroupRatio.ReplaceAllString(log.Content, "")
 	}
 	if log.Type == LogTypeError || log.Type == LogTypeRefund {
 		log.Content = common.PublicErrorText(log.Content)

@@ -525,23 +525,11 @@ func Logout(c fuego.ContextNoBody) (dto.MessageResponse, error) {
 	return dto.Msg("")
 }
 
-// registerIpLimited reports whether ip already created REGISTER_IP_MAX_ACCOUNTS accounts (<=0 disables).
-func registerIpLimited(ip string) (bool, error) {
-	// The per-IP cap only ever sees one address, so a farm renting a /24 rotates
-	// through it and stays under the limit on every individual IP. Refusing the
-	// whole allocation is the only version of this check it cannot outspend.
-	if service.RegistrationNetworkFlagged(ip) {
-		return true, nil
+func registrationIPLimitResponse() dto.MessageResponse {
+	return dto.MessageResponse{
+		Message: model.ErrRegistrationIPLimit.Error(),
+		Error:   &dto.MessageError{Code: "registration_ip_limit"},
 	}
-	limit := common.GetEnvOrDefault("REGISTER_IP_MAX_ACCOUNTS", 1)
-	if limit <= 0 || ip == "" {
-		return false, nil
-	}
-	count, err := model.CountUsersByRegisterIp(ip)
-	if err != nil {
-		return false, err
-	}
-	return count >= int64(limit), nil
 }
 
 // Read the registration and email requirements together so a settings change
@@ -601,12 +589,14 @@ func Register(c fuego.ContextWithBody[dto.RegisterRequest]) (any, error) {
 		return dto.FailMsg("Username already exists or has been deleted")
 	}
 	registerIp := publicClientIp(ginCtx)
-	limited, err := registerIpLimited(registerIp)
-	if err != nil {
-		return dto.FailMsg("Database error, please contact the administrator")
-	}
-	if limited {
+	if service.RegistrationNetworkFlagged(registerIp) {
 		return dto.FailMsg("An account has already been registered from this IP address")
+	}
+	if err := model.CheckRegistrationIP(registerIp); err != nil {
+		if errors.Is(err, model.ErrRegistrationIPLimit) {
+			return registrationIPLimitResponse(), nil
+		}
+		return dto.FailMsg("Database error, please contact the administrator")
 	}
 	// Allow correcting a taken username, then claim the code atomically before insertion.
 	if requireEmail && !common.ConsumeCodeWithKey(verifiedEmail, req.VerificationCode, common.EmailVerificationPurpose) {
@@ -622,14 +612,16 @@ func Register(c fuego.ContextWithBody[dto.RegisterRequest]) (any, error) {
 		InviterId:   inviterId,
 		Role:        common.RoleCommonUser,
 		RegisterIp:  registerIp,
-		// Written together, always. The address is cleared after 30 days; the marker is
-		// what the per-IP cap and the Discord reward check compare on from then on.
+		// The marker also supports reward checks after the address is cleared.
 		RegisterIpHash: common.RegisterIpHash(registerIp),
 	}
 	if req.CustomerType != "" {
 		cleanUser.SetCustomerType(req.CustomerType)
 	}
 	if err := cleanUser.Insert(inviterId); err != nil {
+		if errors.Is(err, model.ErrRegistrationIPLimit) {
+			return registrationIPLimitResponse(), nil
+		}
 		if errors.Is(err, model.ErrEmailAlreadyTaken) {
 			return dto.FailMsg("Email address is already in use")
 		}

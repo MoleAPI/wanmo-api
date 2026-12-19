@@ -405,6 +405,7 @@ func migrateDB() error {
 		&SystemInstance{},
 		&SystemTask{},
 		&SystemTaskLock{},
+		&registrationIPLock{},
 		&CasbinRule{},
 		&AuthzRole{},
 		&PushSubscription{},
@@ -473,8 +474,7 @@ func backfillModelStatusLastUp() {
 }
 
 // backfillRegisterIpHash fills the keyed marker for accounts that registered before
-// the column existed, so the per-IP cap keeps seeing the whole history once the
-// addresses start being cleared at 30 days.
+// the column existed, preserving reward checks after address cleanup.
 //
 // In Go, not SQL: the HMAC key has no business being in a query, and Postgres pgcrypto
 // would not help on SQLite or MySQL anyway. Batched inside a transaction because ~63k
@@ -610,6 +610,7 @@ func migrateDBFast() error {
 		{&SystemInstance{}, "SystemInstance"},
 		{&SystemTask{}, "SystemTask"},
 		{&SystemTaskLock{}, "SystemTaskLock"},
+		{&registrationIPLock{}, "registrationIPLock"},
 		{&PushSubscription{}, "PushSubscription"},
 		{&UserAttribution{}, "UserAttribution"},
 		{&WaitlistEntry{}, "WaitlistEntry"},

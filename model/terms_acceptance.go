@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"gorm.io/gorm"
 )
 
 // TermsAcceptance documents that a user accepted one version of the terms of
@@ -46,13 +47,17 @@ func (t TermsShown) Valid() bool {
 
 // RecordTermsAcceptance stores one acceptance.
 func RecordTermsAcceptance(userId int, source string, shown TermsShown) error {
+	return RecordTermsAcceptanceWithTx(DB, userId, source, shown)
+}
+
+func RecordTermsAcceptanceWithTx(tx *gorm.DB, userId int, source string, shown TermsShown) error {
 	if userId <= 0 {
 		return errors.New("terms acceptance needs a user")
 	}
 	if !shown.Valid() {
 		return errors.New("terms acceptance needs a version and the text shown")
 	}
-	return DB.Create(&TermsAcceptance{UserId: userId, Version: shown.Version, Source: source, Locale: shown.Locale, Text: shown.Text, CreatedAt: common.GetTimestamp()}).Error
+	return tx.Create(&TermsAcceptance{UserId: userId, Version: shown.Version, Source: source, Locale: shown.Locale, Text: shown.Text, CreatedAt: common.GetTimestamp()}).Error
 }
 
 // LatestTermsAcceptance is the user's acceptance of the newest version, nil

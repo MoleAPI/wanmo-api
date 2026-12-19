@@ -49,7 +49,7 @@ func TestEmailLinkOption(t *testing.T) {
 
 func TestEmailLinkLogin(t *testing.T) {
 	db := setupManageUserTestDB(t)
-	require.NoError(t, db.AutoMigrate(&model.UserAttribution{}))
+	require.NoError(t, db.AutoMigrate(&model.UserAttribution{}, &model.TermsAcceptance{}))
 	previous, reg, base, quota, domain, alias := common.EmailLinkLoginEnabled, common.RegisterEnabled, system_setting.FrontendAddress, common.QuotaForNewUser, common.EmailDomainRestrictionEnabled, common.EmailAliasRestrictionEnabled
 	t.Cleanup(func() {
 		common.EmailLinkLoginEnabled, common.RegisterEnabled, system_setting.FrontendAddress, common.QuotaForNewUser, common.EmailDomainRestrictionEnabled, common.EmailAliasRestrictionEnabled = previous, reg, base, quota, domain, alias
@@ -97,10 +97,15 @@ func TestEmailLinkLogin(t *testing.T) {
 		return out
 	}
 	address := func() string { return strings.ToLower(common.GetRandomString(12)) + "@example.com" }
+	notice := model.TermsShown{Version: "2026-01-02", Locale: "en", Text: "By signing up you accept the terms."}
 	start := func(email string, delivered bool) dto.EmailLinkVerifyRequest {
 		t.Helper()
 		mail = ""
-		res := post("/start", dto.EmailLinkRequest{Email: email, Locale: "zh-CN", Attribution: &dto.AttributionPayload{First: &dto.AttributionTouch{UTMSource: "sample"}}})
+		res := post("/start", gin.H{
+			"email": email, "locale": "zh-CN",
+			"terms_version": notice.Version, "terms_locale": notice.Locale, "terms_text": notice.Text,
+			"attribution": &dto.AttributionPayload{First: &dto.AttributionTouch{UTMSource: "sample"}},
+		})
 		require.True(t, res.Success)
 		require.Len(t, res.Data.FlowToken, 43)
 		require.InDelta(t, time.Now().Add(15*time.Minute).Unix(), res.Data.ExpiresAt, 5)
@@ -143,7 +148,18 @@ func TestEmailLinkLogin(t *testing.T) {
 	missing.FlowToken = ""
 	require.Equal(t, "email_link_invalid", verify(missing).Error.Code)
 	require.Equal(t, "email_link_invalid", verify(first).Error.Code)
+	require.NoError(t, db.Model(&model.TermsAcceptance{}).Count(&count).Error)
+	require.Zero(t, count)
 	id := checkSession(verify(viaLink(first)))
+	checkTerms := func(uid int) {
+		t.Helper()
+		row, err := model.LatestTermsAcceptance(uid)
+		require.NoError(t, err)
+		require.NotNil(t, row)
+		require.Equal(t, model.TermsSourceRegister, row.Source)
+		require.Equal(t, notice, model.TermsShown{Version: row.Version, Locale: row.Locale, Text: row.Text})
+	}
+	checkTerms(id)
 	require.Equal(t, "email_link_invalid", verify(viaLink(first)).Error.Code)
 	require.Equal(t, "email_link_invalid", verify(viaCode(first)).Error.Code)
 	var user model.User
@@ -217,6 +233,15 @@ func TestEmailLinkLogin(t *testing.T) {
 	require.Equal(t, "email_link_code_attempts", verify(attempt).Error.Code)
 	require.False(t, verify(viaLink(wrong)).Success)
 	require.False(t, verify(viaCode(wrong)).Success)
+	require.NoError(t, db.Model(&model.TermsAcceptance{}).Count(&count).Error)
+	require.EqualValues(t, 1, count)
+	common.OptionMap["RegisterIPMaxAccounts"] = "0"
+	checkTerms(checkSession(verify(viaCode(start(address(), true)))))
+	notice = model.TermsShown{}
+	legacyID := checkSession(verify(viaLink(start(address(), true))))
+	legacy, err := model.LatestTermsAcceptance(legacyID)
+	require.NoError(t, err)
+	require.Nil(t, legacy)
 }
 
 func TestEmailLinkConcurrentAttempts(t *testing.T) {

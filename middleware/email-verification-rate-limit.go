@@ -40,7 +40,7 @@ func redisEmailVerificationRateLimiter(c *gin.Context) {
 		waitSeconds = ttlSeconds
 	}
 
-	common.ApiErrorStatus(c, http.StatusTooManyRequests, common.NewMessage("Please wait {{seconds}} seconds before requesting another verification code.", map[string]any{"seconds": waitSeconds}))
+	common.ApiErrorStatus(c, http.StatusTooManyRequests, common.NewMessage("Please wait {{seconds}} seconds before requesting another verification code.", map[string]any{"seconds": waitSeconds}), gin.H{"error": gin.H{"code": "rate_limit_exceeded"}})
 	c.Abort()
 }
 
@@ -75,7 +75,7 @@ func EmailRecipientRateLimit() gin.HandlerFunc {
 
 func writeAuthRateLimited(c *gin.Context, retryAfterSeconds int64) {
 	c.Header("Retry-After", strconv.FormatInt(retryAfterSeconds, 10))
-	common.ApiErrorStatus(c, http.StatusTooManyRequests, common.NewMessage("Please try again later."))
+	common.ApiErrorStatus(c, http.StatusTooManyRequests, common.NewMessage("Please try again later."), gin.H{"error": gin.H{"code": "rate_limit_exceeded"}})
 	c.Abort()
 }
 
@@ -83,7 +83,7 @@ func memoryEmailVerificationRateLimiter(c *gin.Context) {
 	key := EmailVerificationRateLimitMark + ":" + c.ClientIP()
 
 	if !inMemoryRateLimiter.Request(key, EmailVerificationMaxRequests, EmailVerificationDuration) {
-		common.ApiErrorStatus(c, http.StatusTooManyRequests, common.NewMessage("Please wait before requesting another verification code."))
+		common.ApiErrorStatus(c, http.StatusTooManyRequests, common.NewMessage("Please wait before requesting another verification code."), gin.H{"error": gin.H{"code": "rate_limit_exceeded"}})
 		c.Abort()
 		return
 	}

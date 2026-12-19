@@ -67,6 +67,11 @@ for _ in $(seq 1 90); do
   sleep 1
 done
 [ "$ok" = 1 ] || fail "/api/status never returned 200"
+if [[ $MODE == image && $REF == */gateway:* && $REF != *@* ]]; then
+  status=$(curl -fsS "http://127.0.0.1:$PORT/api/status")
+  [[ $status == *"\"project_version\":\"${REF##*:}\""* ]] || fail "project_version does not match image tag"
+  echo "boot smoke ok: project_version=${REF##*:}"
+fi
 sleep 5   # the cache and task goroutines that kill master start after the listener
 alive || fail "process died after serving"
 if logs | grep -E '^panic:|\[FATAL\]|SQLSTATE'; then fail "fatal line in the boot log"; fi

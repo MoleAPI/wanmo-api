@@ -26,10 +26,16 @@ if [[ $ref == refs/tags/v* ]]; then
 fi
 image="${WANMO_REGISTRY%/}/gateway:$version"
 
-git archive --format=tar "$revision" | docker buildx build --load \
+context=$(mktemp -d)
+trap 'rm -rf -- "$context"' EXIT
+git archive --format=tar "$revision" | tar -x -C "$context"
+[[ -f $context/VERSION && ! -L $context/VERSION ]] || { echo "Invalid VERSION file" >&2; exit 1; }
+printf '%s\n' "$version" > "$context/VERSION"
+
+docker buildx build --load \
     --platform linux/amd64 --tag "$image" \
     --label "org.opencontainers.image.revision=$revision" \
-    --label "org.opencontainers.image.version=$version" -
+    --label "org.opencontainers.image.version=$version" "$context"
 
 format='{{.Os}}/{{.Architecture}} {{index .Config.Labels "org.opencontainers.image.revision"}} {{index .Config.Labels "org.opencontainers.image.version"}}'
 actual=$(docker image inspect --format "$format" "$image")
@@ -39,5 +45,15 @@ if [[ $actual != "linux/amd64 $revision $version" ]]; then
 fi
 echo "Built $image ($revision)"
 if [[ ${2:-} == --push ]]; then
+    if [[ $version == v* ]]; then
+        # Only an explicit missing manifest allows a release push.
+        if result=$(docker buildx imagetools inspect --raw "$image" 2>&1 >/dev/null); then
+            echo "Refusing to overwrite $image" >&2
+            exit 1
+        elif [[ $result != *"$image: not found" && $result != *"MANIFEST_UNKNOWN"* ]]; then
+            echo "Cannot verify whether $image exists, refusing to push" >&2
+            exit 1
+        fi
+    fi
     docker push "$image"
 fi

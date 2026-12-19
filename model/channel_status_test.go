@@ -323,6 +323,108 @@ func TestAutoDisableKeepsManualDisable(t *testing.T) {
 	}
 }
 
+// Only an operator lifts a manual disable. A scheduled probe reads the channel
+// when it starts and enables it when the probe passes; an admin who disables
+// the channel meanwhile must win, even on a node whose cache still holds the
+// status the probe read (T3-17). An automatic enable through a key never
+// brings back a key an operator disabled, including the one that would end
+// an all-keys exhaustion (T3-18). Runs on the dialect TEST_TASK_DB_DIALECT
+// selects.
+func TestAutomaticEnableKeepsManualDisable(t *testing.T) {
+	for _, cacheEnabled := range []bool{false, true} {
+		for _, tc := range []struct {
+			name           string
+			multiKey       bool
+			cachedStatus   int
+			storedStatus   int
+			keyStatus      map[int]int
+			storedKeys     map[int]int // what the admin stored after the cache loaded; keyStatus when nil
+			usingKey       string
+			trigger        string
+			wantChanged    bool
+			wantStatus     int
+			wantKeyStatus  map[int]int
+			wantEnabledAbl bool
+		}{
+			{name: "probe after an admin disable", cachedStatus: common.ChannelStatusAutoDisabled, storedStatus: common.ChannelStatusManuallyDisabled,
+				usingKey: "key-a", trigger: ChannelStatusTriggerScheduledTest, wantStatus: common.ChannelStatusManuallyDisabled},
+			{name: "live request after an admin disable", cachedStatus: common.ChannelStatusManuallyDisabled, storedStatus: common.ChannelStatusManuallyDisabled,
+				usingKey: "key-a", trigger: ChannelStatusTriggerLiveRequest, wantStatus: common.ChannelStatusManuallyDisabled},
+			{name: "untriggered key enable after an admin disable", cachedStatus: common.ChannelStatusAutoDisabled, storedStatus: common.ChannelStatusManuallyDisabled,
+				usingKey: "key-a", wantStatus: common.ChannelStatusManuallyDisabled},
+			{name: "probe of an auto disabled channel", cachedStatus: common.ChannelStatusAutoDisabled, storedStatus: common.ChannelStatusAutoDisabled,
+				usingKey: "key-a", trigger: ChannelStatusTriggerScheduledTest, wantChanged: true, wantStatus: common.ChannelStatusEnabled, wantEnabledAbl: true},
+			{name: "operator enable", cachedStatus: common.ChannelStatusManuallyDisabled, storedStatus: common.ChannelStatusManuallyDisabled,
+				trigger: ChannelStatusTriggerManual, wantChanged: true, wantStatus: common.ChannelStatusEnabled, wantEnabledAbl: true},
+			{name: "probe of a manually disabled key", multiKey: true, cachedStatus: common.ChannelStatusEnabled, storedStatus: common.ChannelStatusEnabled,
+				keyStatus: map[int]int{1: common.ChannelStatusManuallyDisabled}, usingKey: "key-b", trigger: ChannelStatusTriggerScheduledTest,
+				wantStatus: common.ChannelStatusEnabled, wantKeyStatus: map[int]int{1: common.ChannelStatusManuallyDisabled}, wantEnabledAbl: true},
+			{name: "probe of the manually disabled key of an exhausted channel", multiKey: true, cachedStatus: common.ChannelStatusAutoDisabled, storedStatus: common.ChannelStatusAutoDisabled,
+				keyStatus: map[int]int{0: common.ChannelStatusAutoDisabled, 1: common.ChannelStatusManuallyDisabled}, usingKey: "key-b", trigger: ChannelStatusTriggerScheduledTest,
+				wantStatus:    common.ChannelStatusAutoDisabled,
+				wantKeyStatus: map[int]int{0: common.ChannelStatusAutoDisabled, 1: common.ChannelStatusManuallyDisabled}},
+			{name: "probe of an admin disabled key the cache missed", multiKey: true, cachedStatus: common.ChannelStatusAutoDisabled, storedStatus: common.ChannelStatusAutoDisabled,
+				keyStatus:  map[int]int{0: common.ChannelStatusAutoDisabled, 1: common.ChannelStatusAutoDisabled},
+				storedKeys: map[int]int{0: common.ChannelStatusAutoDisabled, 1: common.ChannelStatusManuallyDisabled},
+				usingKey:   "key-b", trigger: ChannelStatusTriggerScheduledTest,
+				wantStatus:    common.ChannelStatusAutoDisabled,
+				wantKeyStatus: map[int]int{0: common.ChannelStatusAutoDisabled, 1: common.ChannelStatusManuallyDisabled}},
+			{name: "probe of an auto disabled key of an exhausted channel", multiKey: true, cachedStatus: common.ChannelStatusAutoDisabled, storedStatus: common.ChannelStatusAutoDisabled,
+				keyStatus: map[int]int{0: common.ChannelStatusAutoDisabled, 1: common.ChannelStatusAutoDisabled}, usingKey: "key-a", trigger: ChannelStatusTriggerScheduledTest,
+				wantChanged: true, wantStatus: common.ChannelStatusEnabled, wantKeyStatus: map[int]int{1: common.ChannelStatusAutoDisabled}, wantEnabledAbl: true},
+		} {
+			t.Run(fmt.Sprintf("cache=%t/%s", cacheEnabled, tc.name), func(t *testing.T) {
+				useScheduledChannelDatabase(t)
+				common.MemoryCacheEnabled = cacheEnabled
+
+				channel := Channel{Name: t.Name(), Key: "key-a", Status: tc.cachedStatus, Models: "test-model", Group: "default"}
+				if tc.multiKey {
+					channel.Key = "key-a\nkey-b"
+					channel.ChannelInfo = ChannelInfo{IsMultiKey: true, MultiKeySize: 2, MultiKeyStatusList: tc.keyStatus}
+				}
+				require.NoError(t, channel.Insert())
+				InitChannelCache()
+				// The admin acts after this node's cache was loaded.
+				storedKeys := tc.storedKeys
+				if storedKeys == nil {
+					storedKeys = tc.keyStatus
+				}
+				require.NoError(t, DB.Model(&Channel{}).Where("id = ?", channel.Id).Updates(map[string]any{
+					"status":       tc.storedStatus,
+					"channel_info": ChannelInfo{IsMultiKey: tc.multiKey, MultiKeySize: channel.ChannelInfo.MultiKeySize, MultiKeyStatusList: storedKeys},
+				}).Error)
+
+				var opts []ChannelStatusChangeOpt
+				if tc.trigger != "" {
+					opts = append(opts, WithChannelStatusTrigger(tc.trigger))
+				}
+				assert.Equal(t, tc.wantChanged, UpdateChannelStatus(channel.Id, tc.usingKey, common.ChannelStatusEnabled, "", opts...))
+
+				stored, err := GetChannelById(channel.Id, true)
+				require.NoError(t, err)
+				assert.Equal(t, tc.wantStatus, stored.Status)
+				if tc.multiKey {
+					assert.Equal(t, tc.wantKeyStatus, stored.ChannelInfo.MultiKeyStatusList)
+				}
+				var abilities []Ability
+				require.NoError(t, DB.Where("channel_id = ?", channel.Id).Find(&abilities).Error)
+				require.NotEmpty(t, abilities)
+				for _, ability := range abilities {
+					assert.Equal(t, tc.wantEnabledAbl, ability.Enabled)
+				}
+				if cacheEnabled {
+					cached, err := CacheGetChannel(channel.Id)
+					require.NoError(t, err)
+					assert.Equal(t, tc.wantStatus, cached.Status)
+					if tc.multiKey {
+						assert.Equal(t, tc.wantKeyStatus, cached.ChannelInfo.MultiKeyStatusList)
+					}
+				}
+			})
+		}
+	}
+}
+
 // A status set by hand reaches every node at once through the channels topic.
 // An automatic change, made for the key a request or a channel test used, is
 // left to the periodic channel sync and bumps nothing.

@@ -5,7 +5,6 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -91,6 +90,7 @@ func streamResponseTencent2OpenAI(TencentResponse *TencentChatResponse) *dto.Cha
 }
 
 func tencentStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (*dto.Usage, *types.NewAPIError) {
+	defer service.CloseResponseBodyGracefully(resp)
 	var responseText strings.Builder
 	scanner := helper.NewStreamScanner(resp.Body)
 	scanner.Split(bufio.ScanLines)
@@ -110,6 +110,9 @@ func tencentStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *htt
 			common.SysLog(common.LogText("error unmarshalling stream response: %s", err.Error()))
 			continue
 		}
+		if apiErr := tencentResponse.Error.apiError(); apiErr != nil {
+			return nil, apiErr
+		}
 
 		response := streamResponseTencent2OpenAI(&tencentResponse)
 		if len(response.Choices) != 0 {
@@ -128,8 +131,6 @@ func tencentStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *htt
 
 	helper.Done(c)
 
-	service.CloseResponseBodyGracefully(resp)
-
 	return service.ResponseText2Usage(c, responseText.String(), info.UpstreamModelName, info.GetEstimatePromptTokens()), nil
 }
 
@@ -140,15 +141,12 @@ func tencentHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Resp
 		return nil, types.NewOpenAIError(err, types.ErrorCodeReadResponseBodyFailed, http.StatusInternalServerError)
 	}
 	service.CloseResponseBodyGracefully(resp)
-	err = json.Unmarshal(responseBody, &tencentSb)
+	err = common.Unmarshal(responseBody, &tencentSb)
 	if err != nil {
 		return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
 	}
-	if tencentSb.Response.Error.Code != 0 {
-		return nil, types.WithOpenAIError(types.OpenAIError{
-			Message: tencentSb.Response.Error.Message,
-			Code:    tencentSb.Response.Error.Code,
-		}, resp.StatusCode)
+	if apiErr := tencentSb.Response.Error.apiError(); apiErr != nil {
+		return nil, apiErr
 	}
 	fullTextResponse := responseTencent2OpenAI(&tencentSb.Response)
 	jsonResponse, err := common.Marshal(fullTextResponse)
@@ -159,6 +157,23 @@ func tencentHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Resp
 	c.Writer.WriteHeader(resp.StatusCode)
 	service.IOCopyBytesGracefully(c, resp, jsonResponse)
 	return &fullTextResponse.Usage, nil
+}
+
+func (e TencentError) apiError() *types.NewAPIError {
+	code := fmt.Sprint(e.Code)
+	if e.Code == nil || code == "" || code == "0" {
+		return nil
+	}
+	status := http.StatusBadRequest
+	switch {
+	case strings.HasPrefix(code, "AuthFailure"):
+		status = http.StatusUnauthorized
+	case strings.HasPrefix(code, "RequestLimitExceeded"), strings.HasPrefix(code, "LimitExceeded"):
+		status = http.StatusTooManyRequests
+	case strings.HasPrefix(code, "InternalError"):
+		status = http.StatusServiceUnavailable
+	}
+	return types.WithOpenAIError(types.OpenAIError{Message: e.Message, Code: code}, status)
 }
 
 func parseTencentConfig(config string) (appId int64, secretId string, secretKey string, err error) {
@@ -193,7 +208,7 @@ func getTencentSign(req TencentChatRequest, adaptor *Adaptor, secId, secKey stri
 	canonicalHeaders := fmt.Sprintf("content-type:%s\nhost:%s\nx-tc-action:%s\n",
 		"application/json", host, strings.ToLower(adaptor.Action))
 	signedHeaders := "content-type;host;x-tc-action"
-	payload, _ := json.Marshal(req)
+	payload, _ := common.Marshal(req)
 	hashedRequestPayload := sha256hex(string(payload))
 	canonicalRequest := fmt.Sprintf("%s\n%s\n%s\n%s\n%s\n%s",
 		httpRequestMethod,

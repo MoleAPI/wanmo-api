@@ -76,6 +76,7 @@ type GeneralOpenAIRequest struct {
 	PromptCacheKey       string          `json:"prompt_cache_key,omitempty"`
 	PromptCacheOptions   json.RawMessage `json:"prompt_cache_options,omitempty"`
 	PromptCacheRetention json.RawMessage `json:"prompt_cache_retention,omitempty"`
+	CacheControl         json.RawMessage `json:"cache_control,omitempty"`
 	LogitBias            json.RawMessage `json:"logit_bias,omitempty"`
 	Metadata             json.RawMessage `json:"metadata,omitempty"`
 	Prediction           json.RawMessage `json:"prediction,omitempty"`
@@ -260,6 +261,10 @@ func (r *GeneralOpenAIRequest) GetTokenCountMeta() *types.TokenCountMeta {
 				texts = append(texts, string(toolCall.Custom))
 				continue
 			}
+			if len(toolCall.raw) > 0 {
+				texts = append(texts, string(toolCall.raw))
+				continue
+			}
 			texts = append(texts, toolCall.Function.Name, toolCall.Function.Arguments)
 		}
 	}
@@ -272,6 +277,10 @@ func (r *GeneralOpenAIRequest) GetTokenCountMeta() *types.TokenCountMeta {
 		tokenCountMeta.ToolsCount++
 		if len(tool.Custom) > 0 {
 			texts = append(texts, string(tool.Custom))
+			continue
+		}
+		if len(tool.raw) > 0 {
+			texts = append(texts, string(tool.raw))
 			continue
 		}
 		texts = append(texts, tool.Function.Name)
@@ -348,7 +357,7 @@ func GetOpenAIChatCapabilities(modelName, reasoningEffort string) OpenAIChatCapa
 	isGPT6SolLuna := isOpenAIModelSnapshot(modelName, "gpt-6-sol") || isOpenAIModelSnapshot(modelName, "gpt-6-luna")
 	isGPT61Terra := isOpenAIModelSnapshot(modelName, "gpt-6.1-terra")
 	isGPT62 := isOpenAIModelSnapshot(modelName, "gpt-6.2-astra") || isOpenAIModelSnapshot(modelName, "gpt-6.2-sol")
-	if !isGPT5Model && !isGPT6SolLuna && !isGPT61Terra && !isGPT62 && !isOpenAIModelSnapshot(modelName, "gpt-6-astra") && !isOpenAIModelSnapshot(modelName, "gpt-6.1-sol") {
+	if !isGPT5Model && !isGPT6SolLuna && !isGPT61Terra && !isGPT62 && !isOpenAIModelSnapshot(modelName, "gpt-6-astra") && !isOpenAIModelSnapshot(modelName, "gpt-6.1-sol") && !isOpenAIModelSnapshot(modelName, "gpt-6.3-astra") {
 		return capabilities
 	}
 	capabilities.UseMaxCompletionTokens = true
@@ -367,6 +376,7 @@ func GetOpenAIChatCapabilities(modelName, reasoningEffort string) OpenAIChatCapa
 	// https://developers.openai.com/api/docs/guides/latest-model?model=gpt-6.1-sol
 	// https://developers.openai.com/api/docs/guides/latest-model?model=gpt-6.1-terra
 	// https://developers.openai.com/api/docs/guides/latest-model?model=gpt-6.2-astra
+	// https://developers.openai.com/api/docs/models/gpt-6.3-astra
 	supportsSampling := false
 	if reasoningEffort == "" || reasoningEffort == "none" {
 		supportsSampling = isGPT6SolLuna || (isGPT61Terra && reasoningEffort == "none")
@@ -413,20 +423,62 @@ func (r *GeneralOpenAIRequest) GetSystemRoleName() string {
 const CustomType = "custom"
 
 type ToolCallRequest struct {
-	ID       string          `json:"id,omitempty"`
-	Type     string          `json:"type"`
-	Function FunctionRequest `json:"function"`
-	Custom   json.RawMessage `json:"custom,omitempty"`
+	ID           string          `json:"id,omitempty"`
+	Type         string          `json:"type"`
+	Function     FunctionRequest `json:"function"`
+	Custom       json.RawMessage `json:"custom,omitempty"`
+	CacheControl json.RawMessage `json:"cache_control,omitempty"`
 	// Native is a complete vendor tool object sent instead of the fields
 	// above. Function has no omitempty, so a non-function tool would
 	// otherwise carry "function":{"name":""}, which vendor schemas with
 	// additionalProperties:false reject. Never read from client JSON.
 	Native json.RawMessage `json:"-"`
+	raw    json.RawMessage
+}
+
+func (t *ToolCallRequest) UnmarshalJSON(data []byte) error {
+	type alias ToolCallRequest
+	var decoded alias
+	if err := kitutil.Unmarshal(data, &decoded); err != nil {
+		return err
+	}
+	if decoded.Type != "" && decoded.Type != "function" {
+		var keys map[string]json.RawMessage
+		if err := kitutil.Unmarshal(data, &keys); err == nil {
+			for k := range keys {
+				if k != "id" && k != "type" && k != "function" && k != "custom" {
+					decoded.raw = append(json.RawMessage(nil), data...)
+					break
+				}
+			}
+		}
+	}
+	*t = ToolCallRequest(decoded)
+	return nil
 }
 
 func (t ToolCallRequest) MarshalJSON() ([]byte, error) {
 	if len(t.Native) > 0 {
 		return t.Native, nil
+	}
+	if len(t.raw) > 0 {
+		return t.raw, nil
+	}
+	if t.Type != "" && t.Type != "function" &&
+		t.Function.Name == "" &&
+		t.Function.Description == "" &&
+		len(t.Function.Parameters) == 0 &&
+		t.Function.Arguments == "" &&
+		t.Function.Strict == nil {
+		return kitutil.Marshal(struct {
+			ID     string          `json:"id,omitempty"`
+			Type   string          `json:"type"`
+			Custom json.RawMessage `json:"custom,omitempty"`
+		}{
+			ID:     t.ID,
+			Type:   t.Type,
+			Custom: t.Custom,
+		})
 	}
 	type Alias ToolCallRequest
 	return kitutil.Marshal((*Alias)(&t))
@@ -501,8 +553,11 @@ type Message struct {
 	Prefix           *bool           `json:"prefix,omitempty"`
 	ReasoningContent *string         `json:"reasoning_content,omitempty"`
 	Reasoning        *string         `json:"reasoning,omitempty"`
+	ReasoningText    *string         `json:"reasoning_text,omitempty"`
+	ReasoningDetails json.RawMessage `json:"reasoning_details,omitempty"`
 	ToolCalls        json.RawMessage `json:"tool_calls,omitempty"`
 	ToolCallId       string          `json:"tool_call_id,omitempty"`
+	CacheControl     json.RawMessage `json:"cache_control,omitempty"`
 	// Tools carries Kimi K3 dynamic tool loading declarations on a system message.
 	// Same shape as the top-level tools array; passthrough-only for OpenAI-compatible upstreams.
 	Tools json.RawMessage `json:"tools,omitempty"`
@@ -660,13 +715,38 @@ const (
 )
 
 func (m *Message) GetReasoningContent() string {
-	if m.ReasoningContent == nil && m.Reasoning == nil {
-		return ""
+	for _, text := range []*string{m.ReasoningContent, m.Reasoning, m.ReasoningText} {
+		if text != nil && *text != "" {
+			return *text
+		}
 	}
-	if m.ReasoningContent != nil {
-		return *m.ReasoningContent
+	return ""
+}
+
+// NormalizeReasoningContentField uses the target provider's wire field while
+// keeping explicit empty values and opaque reasoning_details.
+func (m *Message) NormalizeReasoningContentField(field string) {
+	var text *string
+	for _, candidate := range []*string{m.ReasoningContent, m.Reasoning, m.ReasoningText} {
+		if candidate != nil {
+			text = candidate
+			if *text != "" {
+				break
+			}
+		}
 	}
-	return *m.Reasoning
+	if text == nil {
+		return
+	}
+	m.ReasoningContent, m.Reasoning, m.ReasoningText = nil, nil, nil
+	switch field {
+	case ReasoningFieldReasoning:
+		m.Reasoning = text
+	case ReasoningFieldText:
+		m.ReasoningText = text
+	default:
+		m.ReasoningContent = text
+	}
 }
 
 func (m *Message) GetPrefix() bool {
@@ -797,17 +877,11 @@ func (m *Message) ParseContent() []MediaContent {
 			continue
 		}
 
+		contentIndex := len(contentList)
 		switch contentType {
 		case ContentTypeText:
 			if text, ok := contentItem["text"].(string); ok {
-				part := MediaContent{
-					Type: ContentTypeText,
-					Text: text,
-				}
-				if cacheControl, ok := contentItem["cache_control"]; ok && cacheControl != nil {
-					part.CacheControl, _ = kitutil.Marshal(cacheControl)
-				}
-				contentList = append(contentList, part)
+				contentList = append(contentList, MediaContent{Type: ContentTypeText, Text: text})
 			}
 
 		case ContentTypeImageURL:
@@ -881,6 +955,9 @@ func (m *Message) ParseContent() []MediaContent {
 					},
 				})
 			}
+		}
+		if cacheControl := contentItem["cache_control"]; cacheControl != nil && len(contentList) > contentIndex {
+			contentList[contentIndex].CacheControl, _ = kitutil.Marshal(cacheControl)
 		}
 	}
 

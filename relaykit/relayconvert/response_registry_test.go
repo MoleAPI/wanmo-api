@@ -6,6 +6,7 @@ import (
 
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/relayconvert/convmeta"
+	kitutil "github.com/QuantumNous/new-api/relaykit/relayconvert/kitutil"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -891,4 +892,26 @@ func TestConvertResponseToResponsesRestoresRecordedCustomTools(t *testing.T) {
 			}, toolEvents)
 		})
 	}
+}
+
+func TestClaudeStreamPreservesSignedReasoning(t *testing.T) {
+	state := NewClaudeToChatStreamState()
+	for _, raw := range []string{
+		`{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}`,
+		`{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"first "}}`,
+		`{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"second"}}`,
+		`{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"signed"}}`,
+	} {
+		var chunk dto.ClaudeResponse
+		require.NoError(t, kitutil.UnmarshalJsonStr(raw, &chunk))
+		_, err := state.ConvertChunk(&chunk)
+		require.NoError(t, err)
+	}
+	index := 0
+	chunk := &dto.ClaudeResponse{Type: "content_block_stop", Index: &index}
+	got, err := state.ConvertChunk(chunk)
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	require.Len(t, got.Choices, 1)
+	assert.JSONEq(t, `[{"type":"thinking","thinking":"first second","signature":"signed"}]`, string(got.Choices[0].Delta.ReasoningDetails))
 }

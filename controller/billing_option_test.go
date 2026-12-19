@@ -8,23 +8,136 @@ import (
 	"os"
 	"strconv"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
+	relaydto "github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/config"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/go-fuego/fuego"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestLaneCacheTextUsageUsesRuntimePricesAndFinalRetryGroup(t *testing.T) {
+	preserveLanePricingConfig(t)
+	db := modelManagementDB(t, "sqlite", "")
+	require.NoError(t, db.AutoMigrate(&model.Token{}, &model.Log{}))
+	previousUsable, previousAuto := setting.UserUsableGroups2JSONString(), setting.AutoGroups2JsonString()
+	previousLogs, previousBatch, previousUnit := common.LogConsumeEnabled, common.BatchUpdateEnabled, common.QuotaPerUnit
+	common.LogConsumeEnabled, common.BatchUpdateEnabled, common.QuotaPerUnit = false, false, 500000
+	t.Cleanup(func() {
+		require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(previousUsable))
+		require.NoError(t, setting.UpdateAutoGroupsByJsonString(previousAuto))
+		common.LogConsumeEnabled, common.BatchUpdateEnabled, common.QuotaPerUnit = previousLogs, previousBatch, previousUnit
+	})
+	require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(`{"lane-first":"First","lane-final":"Final"}`))
+	require.NoError(t, setting.UpdateAutoGroupsByJsonString(`["lane-first","lane-final"]`))
+	channel := model.Channel{Name: "synthetic-cache-lane", Type: constant.ChannelTypeOpenAI, Key: "synthetic-channel-key", Models: "lane-text", Group: "lane-final", Status: common.ChannelStatusEnabled}
+	require.NoError(t, db.Create(&channel).Error)
+	require.NoError(t, channel.AddAbilities(db))
+	for i, tc := range []struct {
+		name                   string
+		format                 types.RelayFormat
+		semantic, cache, write string
+		override               bool
+		want                   int
+	}{
+		{"anthropic independent input", types.RelayFormatClaude, "anthropic", "0.1", "1.25", false, 1492},
+		{"anthropic override on retry", types.RelayFormatClaude, "anthropic", "0.1", "1.25", true, 933},
+		{"chat inclusive totals", types.RelayFormatOpenAI, "openai", "0.1", "1.25", false, 1572},
+		{"responses inclusive totals", types.RelayFormatOpenAIResponses, "openai", "0.1", "1.25", false, 1572},
+		{"responses override on retry", types.RelayFormatOpenAIResponses, "openai", "0.1", "1.25", true, 983},
+		{"anthropic explicit free cache", types.RelayFormatClaude, "anthropic", "0", "0", false, 1040},
+		{"chat explicit free cache", types.RelayFormatOpenAI, "openai", "0", "0", false, 1040},
+		{"anthropic missing cache uses defaults", types.RelayFormatClaude, "anthropic", "", "", false, 1780},
+		{"responses missing cache uses defaults", types.RelayFormatOpenAIResponses, "openai", "", "", false, 1860},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			overrides := "{}"
+			if tc.override {
+				overrides = `{"member":{"lane-final":0.25}}`
+			}
+			require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
+				"group_ratio_setting.group_ratio": `{"lane-first":0.8,"lane-final":0.4}`, "group_ratio_setting.group_group_ratio": overrides,
+				"billing_setting.billing_mode": "{}", "billing_setting.billing_expr": "{}",
+			}))
+			require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"lane-text":2}`))
+			require.NoError(t, ratio_setting.UpdateCompletionRatioByJSONString(`{"lane-text":3}`))
+			cache, creation := "{}", "{}"
+			if tc.cache != "" {
+				cache = `{"lane-text":` + tc.cache + `}`
+			}
+			if tc.write != "" {
+				creation = `{"lane-text":` + tc.write + `}`
+			}
+			require.NoError(t, ratio_setting.UpdateCacheRatioByJSONString(cache))
+			require.NoError(t, ratio_setting.UpdateCreateCacheRatioByJSONString(creation))
+			user := model.User{Username: fmt.Sprintf("synthetic-cache-user-%d", i), Group: "member", Quota: 1000000, AffCode: fmt.Sprintf("synthetic-cache-aff-%d", i)}
+			require.NoError(t, db.Create(&user).Error)
+			token := model.Token{UserId: user.Id, Key: fmt.Sprintf("synthetic-cache-token-%d", i), RemainQuota: 1000000}
+			require.NoError(t, db.Create(&token).Error)
+			ctx := newPinRetryContext()
+			common.SetContextKey(ctx, constant.ContextKeyUserGroup, "member")
+			common.SetContextKey(ctx, constant.ContextKeyTokenAutoGroups, []string{"lane-first", "lane-final"})
+			common.SetContextKey(ctx, constant.ContextKeyTokenCrossGroupRetry, true)
+			common.SetContextKey(ctx, constant.ContextKeyAutoGroup, "lane-first")
+			info := &relaycommon.RelayInfo{UserId: user.Id, TokenId: token.Id, TokenKey: token.Key, UserGroup: "member", UsingGroup: "lane-first", TokenGroup: "auto", OriginModelName: "lane-text", RelayFormat: tc.format, StartTime: time.Now(), ChannelMeta: &relaycommon.ChannelMeta{}}
+			price, err := helper.ModelPriceHelper(ctx, info, 1000, &types.TokenCountMeta{})
+			require.NoError(t, err)
+			require.False(t, price.UsePrice)
+			require.Nil(t, info.TieredBillingSnapshot)
+			assert.Equal(t, 2.0, price.ModelRatio)
+			assert.Equal(t, 3.0, price.CompletionRatio)
+			assert.Equal(t, 0.8, price.GroupRatioInfo.GroupRatio)
+			assert.InDelta(t, price.CacheCreation5mRatio*1.6, price.CacheCreation1hRatio, 1e-12)
+			assert.Equal(t, price.CacheCreationRatio*2, price.CacheCreation12hRatio)
+			selected, retryErr := getChannel(ctx, info, &service.RetryParam{Ctx: ctx, TokenGroup: "auto", ModelName: "lane-text"})
+			require.Nil(t, retryErr)
+			require.NotNil(t, selected)
+			defer service.ReleaseLane(selected)
+			info.InitChannelMeta(ctx)
+			assert.Equal(t, "lane-final", info.UsingGroup)
+			wantGroup := 0.4
+			if tc.override {
+				wantGroup = 0.25
+			}
+			assert.Equal(t, wantGroup, info.PriceData.GroupRatioInfo.GroupRatio)
+			assert.Equal(t, tc.override, info.PriceData.GroupRatioInfo.HasSpecialRatio)
+			usage := &relaydto.Usage{PromptTokens: 1700, CompletionTokens: 100, TotalTokens: 1800, UsageSemantic: tc.semantic, PromptTokensDetails: relaydto.InputTokenDetails{CachedTokens: 400, CachedCreationTokens: 300}}
+			if tc.semantic == "anthropic" {
+				usage.PromptTokens, usage.TotalTokens = 1000, 1100
+				usage.ClaudeCacheCreation5mTokens, usage.ClaudeCacheCreation1hTokens = 100, 200
+			} else {
+				usage.PromptTokensDetails.CacheWriteTokens = 300
+				usage.PromptTokensDetails.CacheWriteTokensDetails = &relaydto.CacheWriteTokenDetails{TTL30mTokens: 100, TTL12hTokens: 200}
+			}
+			service.PostTextConsumeQuota(ctx, info, usage, nil)
+			value, found := common.GetContextKey(ctx, constant.ContextKeyConsumeLog)
+			require.True(t, found)
+			consumed, ok := value.(*model.RecordConsumeLogParams)
+			require.True(t, ok)
+			assert.Equal(t, tc.want, consumed.Quota)
+			assert.Equal(t, "lane-final", consumed.Group)
+			require.NoError(t, db.First(&user, user.Id).Error)
+			require.NoError(t, db.First(&token, token.Id).Error)
+			assert.Equal(t, 1000000-tc.want, user.Quota)
+			assert.Equal(t, 1000000-tc.want, token.RemainQuota)
+		})
+	}
+}
 
 func TestUpdateOptionRejectsInvalidTaskBillingExpressions(t *testing.T) {
 	const pluginKey = "billing-save-probe"

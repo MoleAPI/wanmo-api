@@ -16,7 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { History, Pencil, Trash2 } from 'lucide-react'
+import { History, Pencil, RefreshCw, Trash2 } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 
 import { DataTableRowActionMenu } from '@/components/data-table/core/row-action-menu'
@@ -40,6 +40,8 @@ interface AccessTokenItemProps {
   disabled: boolean
   /** False while the permission catalog needed for editing is unavailable. */
   canEdit: boolean
+  canRotate?: boolean
+  onRotate?: (token: AccessToken) => void
   onEdit: (token: AccessToken) => void
   onShowRecords: (token: AccessToken) => void
   onRevoke: (token: AccessToken) => void
@@ -113,6 +115,17 @@ export function AccessTokenItem(props: AccessTokenItemProps) {
             <Pencil size={16} />
           </DropdownMenuShortcut>
         </DropdownMenuItem>
+        {props.onRotate && (
+          <DropdownMenuItem
+            disabled={props.disabled || !props.canRotate}
+            onClick={() => props.onRotate?.(token)}
+          >
+            {t('Rotate token')}
+            <DropdownMenuShortcut>
+              <RefreshCw size={16} />
+            </DropdownMenuShortcut>
+          </DropdownMenuItem>
+        )}
         <DropdownMenuItem onClick={() => props.onShowRecords(token)}>
           {t('Access records')}
           <DropdownMenuShortcut>

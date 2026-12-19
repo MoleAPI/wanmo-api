@@ -26,6 +26,7 @@ import { toast } from 'sonner'
 import * as z from 'zod'
 
 import { JsonCodeEditor } from '@/components/json-code-editor'
+import { PasswordInput } from '@/components/password-input'
 import { RiskAcknowledgementDialog } from '@/components/risk-acknowledgement-dialog'
 import {
   Alert,
@@ -155,6 +156,10 @@ const paymentSchema = z.object({
       })
     }
   }),
+  LantuEnabled: z.boolean(),
+  LantuMchId: z.string(),
+  LantuSecretKey: z.string(),
+  LantuMinTopUp: z.coerce.number().int().min(1).max(Number.MAX_SAFE_INTEGER),
   StripeEnabled: z.boolean(),
   StripeApiSecret: z.string(),
   StripeWebhookSecret: z.string(),
@@ -197,6 +202,10 @@ const paymentSchema = z.object({
     }
   }),
   NowPaymentsEnabled: z.boolean(),
+  NowPaymentsCurrency: z
+    .string()
+    .trim()
+    .regex(/^[a-z]{3}$/i),
   NowPaymentsApiKey: z.string(),
   NowPaymentsIpnSecret: z.string(),
   NowPaymentsSandbox: z.boolean(),
@@ -487,6 +496,10 @@ export function PaymentSettingsSection({
       PayMethods: values.PayMethods.trim(),
       AmountOptions: values.AmountOptions.trim(),
       AmountDiscount: values.AmountDiscount.trim(),
+      LantuEnabled: values.LantuEnabled,
+      LantuMchId: values.LantuMchId.trim(),
+      LantuSecretKey: values.LantuSecretKey.trim(),
+      LantuMinTopUp: values.LantuMinTopUp,
       StripeEnabled: values.StripeEnabled,
       StripeApiSecret: values.StripeApiSecret.trim(),
       StripeWebhookSecret: values.StripeWebhookSecret.trim(),
@@ -515,6 +528,7 @@ export function PaymentSettingsSection({
       ModerationMaxInputChars: values.ModerationMaxInputChars,
       CreemProducts: values.CreemProducts.trim(),
       NowPaymentsEnabled: values.NowPaymentsEnabled,
+      NowPaymentsCurrency: values.NowPaymentsCurrency.trim().toUpperCase(),
       NowPaymentsApiKey: values.NowPaymentsApiKey.trim(),
       NowPaymentsIpnSecret: values.NowPaymentsIpnSecret.trim(),
       NowPaymentsSandbox: values.NowPaymentsSandbox,
@@ -571,6 +585,10 @@ export function PaymentSettingsSection({
       PayMethods: initialRef.current.PayMethods.trim(),
       AmountOptions: initialRef.current.AmountOptions.trim(),
       AmountDiscount: initialRef.current.AmountDiscount.trim(),
+      LantuEnabled: initialRef.current.LantuEnabled,
+      LantuMchId: initialRef.current.LantuMchId.trim(),
+      LantuSecretKey: initialRef.current.LantuSecretKey.trim(),
+      LantuMinTopUp: initialRef.current.LantuMinTopUp,
       StripeEnabled: initialRef.current.StripeEnabled,
       StripeApiSecret: initialRef.current.StripeApiSecret.trim(),
       StripeWebhookSecret: initialRef.current.StripeWebhookSecret.trim(),
@@ -603,6 +621,8 @@ export function PaymentSettingsSection({
       ModerationMaxInputChars: initialRef.current.ModerationMaxInputChars,
       CreemProducts: initialRef.current.CreemProducts.trim(),
       NowPaymentsEnabled: initialRef.current.NowPaymentsEnabled,
+      NowPaymentsCurrency:
+        initialRef.current.NowPaymentsCurrency.trim().toUpperCase(),
       NowPaymentsApiKey: initialRef.current.NowPaymentsApiKey.trim(),
       NowPaymentsIpnSecret: initialRef.current.NowPaymentsIpnSecret.trim(),
       NowPaymentsSandbox: initialRef.current.NowPaymentsSandbox,
@@ -727,6 +747,22 @@ export function PaymentSettingsSection({
         key: 'payment_setting.amount_discount',
         value: sanitized.AmountDiscount,
       })
+    }
+
+    if (sanitized.LantuMchId !== initial.LantuMchId) {
+      updates.push({ key: 'LantuMchId', value: sanitized.LantuMchId })
+    }
+    if (
+      sanitized.LantuSecretKey &&
+      sanitized.LantuSecretKey !== initial.LantuSecretKey
+    ) {
+      updates.push({ key: 'LantuSecretKey', value: sanitized.LantuSecretKey })
+    }
+    if (sanitized.LantuMinTopUp !== initial.LantuMinTopUp) {
+      updates.push({ key: 'LantuMinTopUp', value: sanitized.LantuMinTopUp })
+    }
+    if (sanitized.LantuEnabled !== initial.LantuEnabled) {
+      updates.push({ key: 'LantuEnabled', value: sanitized.LantuEnabled })
     }
 
     if (sanitized.StripeEnabled !== initial.StripeEnabled) {
@@ -930,6 +966,12 @@ export function PaymentSettingsSection({
       updates.push({ key: 'CreemProducts', value: sanitized.CreemProducts })
     }
 
+    if (sanitized.NowPaymentsCurrency !== initial.NowPaymentsCurrency) {
+      updates.push({
+        key: 'NowPaymentsCurrency',
+        value: sanitized.NowPaymentsCurrency,
+      })
+    }
     if (sanitized.NowPaymentsEnabled !== initial.NowPaymentsEnabled) {
       updates.push({
         key: 'NowPaymentsEnabled',
@@ -1247,9 +1289,12 @@ export function PaymentSettingsSection({
           />
           <Tabs defaultValue='general' className='min-w-0'>
             <div className='overflow-x-auto pb-1'>
-              <TabsList className='grid min-w-[44rem] grid-cols-7'>
+              <TabsList className='grid min-w-[56rem] grid-cols-9'>
                 <TabsTrigger value='general'>{t('General')}</TabsTrigger>
                 <TabsTrigger value='epay'>Epay</TabsTrigger>
+                <TabsTrigger value='lantu'>
+                  {t('Lantu (WeChat Pay)')}
+                </TabsTrigger>
                 <TabsTrigger value='stripe'>{t('Stripe')}</TabsTrigger>
                 <TabsTrigger value='creem'>Creem</TabsTrigger>
                 <TabsTrigger value='nowpayments'>NowPayments</TabsTrigger>
@@ -1638,6 +1683,19 @@ export function PaymentSettingsSection({
             </div>
 
             <div className='grid gap-6 md:grid-cols-2'>
+                  <FormField
+                    control={form.control}
+                    name='NowPaymentsCurrency'
+                    render={({ field }) => (
+                      <FormItem>
+                        <FormLabel>{t('Currency')}</FormLabel>
+                        <FormControl>
+                          <Input maxLength={3} placeholder='USD' {...field} />
+                        </FormControl>
+                        <FormMessage />
+                      </FormItem>
+                    )}
+                  />
               <FormField
                 control={form.control}
                 name='NowPaymentsUnitPrice'
@@ -2215,6 +2273,77 @@ export function PaymentSettingsSection({
                     />
                   </div>
                 )}
+              </div>
+            </TabsContent>
+
+            <TabsContent value='lantu' className={paymentTabContentClassName}>
+              <p className='text-muted-foreground text-sm'>
+                {t('Webhook URL')}{' '}
+                <code>{'<ServerAddress>/api/user/lantu/notify'}</code>
+              </p>
+              <FormField
+                control={form.control}
+                name='LantuEnabled'
+                render={({ field }) => (
+                  <FormItem className='flex items-center justify-between rounded-lg border p-4'>
+                    <FormLabel>{t('Enabled')}</FormLabel>
+                    <FormControl>
+                      <Switch
+                        checked={field.value}
+                        onCheckedChange={field.onChange}
+                      />
+                    </FormControl>
+                  </FormItem>
+                )}
+              />
+              <div className='grid gap-6 md:grid-cols-2'>
+                <FormField
+                  control={form.control}
+                  name='LantuMchId'
+                  render={({ field }) => (
+                    <FormItem>
+                      <FormLabel>{t('Merchant ID')}</FormLabel>
+                      <FormControl>
+                        <Input {...field} />
+                      </FormControl>
+                      <FormMessage />
+                    </FormItem>
+                  )}
+                />
+                <FormField
+                  control={form.control}
+                  name='LantuSecretKey'
+                  render={({ field }) => (
+                    <FormItem>
+                      <FormLabel>{t('Secret Key')}</FormLabel>
+                      <FormControl>
+                        <PasswordInput autoComplete='new-password' {...field} />
+                      </FormControl>
+                      <FormDescription>
+                        {t('Leave blank unless updating')}
+                      </FormDescription>
+                      <FormMessage />
+                    </FormItem>
+                  )}
+                />
+                <FormField
+                  control={form.control}
+                  name='LantuMinTopUp'
+                  render={({ field }) => (
+                    <FormItem>
+                      <FormLabel>{t('Min Top-up')}</FormLabel>
+                      <FormControl>
+                        <Input
+                          type='number'
+                          min={1}
+                          step={1}
+                          {...safeNumberFieldProps(field)}
+                        />
+                      </FormControl>
+                      <FormMessage />
+                    </FormItem>
+                  )}
+                />
               </div>
             </TabsContent>
 

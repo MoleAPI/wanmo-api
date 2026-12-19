@@ -4,6 +4,34 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 )
 
+type PublicPriceRates struct {
+	Input      *float64 `json:"input,omitempty"`
+	Output     *float64 `json:"output,omitempty"`
+	CacheRead  *float64 `json:"cache_read,omitempty"`
+	CacheWrite *float64 `json:"cache_write,omitempty"`
+	Fixed      *float64 `json:"fixed,omitempty"`
+}
+
+type PublicPriceComparison struct {
+	Kind            string           `json:"kind" enum:"wanmo_standard,provider_official"`
+	Rates           PublicPriceRates `json:"rates"`
+	SourceURL       string           `json:"source_url,omitempty"`
+	SourceCheckedAt string           `json:"source_checked_at,omitempty"`
+}
+
+type PublicPriceOffer struct {
+	Tier           string                 `json:"tier" enum:"default,discount,relay,temp"`
+	Ratio          float64                `json:"ratio"`
+	Unit           string                 `json:"unit" enum:"usd_per_million_tokens,usd_per_call,usd_per_image"`
+	Rates          PublicPriceRates       `json:"rates"`
+	Comparison     *PublicPriceComparison `json:"comparison,omitempty"`
+	SourceType     string                 `json:"source_type,omitempty"`
+	ProviderLabel  string                 `json:"provider_label,omitempty"`
+	TrainingPolicy string                 `json:"training_policy,omitempty" enum:"no_training,may_train"`
+	PriceUpdatedAt string                 `json:"price_updated_at,omitempty"`
+	EndsAt         string                 `json:"ends_at,omitempty"`
+}
+
 // PricingModel mirrors model.Pricing for OpenAPI schema generation.
 // Defined here to avoid an import cycle (dto → model → relay/common → dto).
 type PricingModel struct {
@@ -34,7 +62,9 @@ type PricingModel struct {
 	// Derived here so callers that only gate on "is this free" (the guest
 	// free-model checks on the chat/image paths) read a flag instead of
 	// re-deriving it from ratios, model_price and the group map.
-	IsFree bool `json:"is_free"`
+	IsFree       bool               `json:"is_free"`
+	PublicPrice  *PublicPriceOffer  `json:"public_price,omitempty"`
+	PublicOffers []PublicPriceOffer `json:"public_offers,omitempty"`
 }
 
 // PricingCatalogModel is the row a model PICKER needs: enough to list, group,
@@ -55,7 +85,9 @@ type PricingCatalogModel struct {
 	IsFree    bool  `json:"is_free"`
 	// False when every channel serving the model is disabled. Callers picking a
 	// default model must not land a user on one nothing can route.
-	Online bool `json:"online"`
+	Online       bool               `json:"online"`
+	PublicPrice  *PublicPriceOffer  `json:"public_price,omitempty"`
+	PublicOffers []PublicPriceOffer `json:"public_offers,omitempty"`
 
 	// Display prices in USD per million tokens, already multiplied by the
 	// cheapest servable group ratio. Derived here because the inputs (ratios,
@@ -112,8 +144,13 @@ type PricingCatalogDetail struct {
 	GroupRatio   map[string]float64 `json:"group_ratio" validate:"required"`
 	// The auto-routing chain restricted to this model's groups, cheapest first.
 	AutoChain []string `json:"auto_chain" validate:"required"`
+	// Tier of each of this model's groups that is registered as public, such
+	// as "discount" or "temp". Absent when none is.
+	GroupTiers map[string]string `json:"group_tiers,omitempty"`
 	// Data-protection profile per group, only for groups with a recorded policy.
 	GroupProviders map[string]GroupDataPolicy `json:"group_providers" validate:"required"`
+	// Client access restrictions per group, only for groups where every enabled channel is restricted.
+	GroupClientRestrictions map[string]GroupClientRestriction `json:"group_client_restrictions,omitempty"`
 	// Raw ratios behind the display prices, for the pricing breakdown.
 	ModelRatio       float64  `json:"model_ratio"`
 	CompletionRatio  float64  `json:"completion_ratio"`
@@ -131,9 +168,7 @@ type PricingCatalogDetail struct {
 	IsTiered    bool   `json:"is_tiered"`
 	CreatedTime int64  `json:"created_time,omitempty"`
 	BillingExpr string `json:"billing_expr,omitempty"`
-	// Full text, not the list's truncated blurb. Deliberately SHADOWS the embedded
-	// row's field: the outer one wins on marshal, so deleting this as a duplicate
-	// would silently serve every detail page the 200-character blurb.
+	// The outer field preserves the full description in the embedded detail response.
 	Description string `json:"description,omitempty"`
 }
 
@@ -160,6 +195,8 @@ type PricingCatalogData struct {
 	// model's callable routes. 11 keys, so it rides the list rather than needing
 	// a request of its own.
 	SupportedEndpoint map[string]EndpointInfo `json:"supported_endpoint,omitempty"`
+	// Client access restrictions per visible group, only for restricted groups.
+	GroupClientRestrictions map[string]GroupClientRestriction `json:"group_client_restrictions,omitempty"`
 }
 
 type PricingCatalogCounts struct {
@@ -204,8 +241,13 @@ type PricingModelGroupsData struct {
 	// cheapest first. Intersecting the global chain client-side meant shipping
 	// all of it to keep a handful of entries.
 	AutoChain []string `json:"auto_chain" validate:"required"`
+	// Tier of each of this model's groups that is registered as public, such
+	// as "discount" or "temp". Absent when none is.
+	GroupTiers map[string]string `json:"group_tiers,omitempty"`
 	// Data-protection profile per group, only for groups with a recorded policy.
 	GroupProviders map[string]GroupDataPolicy `json:"group_providers" validate:"required"`
+	// Client access restrictions per group, only for restricted groups.
+	GroupClientRestrictions map[string]GroupClientRestriction `json:"group_client_restrictions,omitempty"`
 	// Absent when no provider of the model trains on or retains inputs and no
 	// consent is needed.
 	OwnPurpose *OwnPurposeSummary `json:"own_purpose,omitempty"`
@@ -234,16 +276,24 @@ type EndpointInfo struct {
 	Method string `json:"method"`
 }
 
+// GroupClientRestriction describes the aggregated client and streaming
+// requirements of a billing group whose enabled channels are all restricted.
+type GroupClientRestriction struct {
+	AllowedClients []string `json:"allowed_clients,omitempty"`
+	RequireStream  bool     `json:"require_stream,omitempty"`
+}
+
 type PricingData struct {
-	Success           bool                    `json:"success"`
-	Data              []PricingModel          `json:"data" validate:"required"`
-	Vendors           []PricingVendor         `json:"vendors" validate:"required"`
-	GroupRatio        map[string]float64      `json:"group_ratio"`
-	UsableGroup       map[string]string       `json:"usable_group"`
-	SupportedEndpoint map[string]EndpointInfo `json:"supported_endpoint"`
-	AutoGroups        []string                `json:"auto_groups" validate:"required"`
-	ShowOriginalPrice bool                    `json:"show_original_price"`
-	ModelOrder        ModelSquareOrder        `json:"model_order"`
+	Success                 bool                              `json:"success"`
+	Data                    []PricingModel                    `json:"data" validate:"required"`
+	Vendors                 []PricingVendor                   `json:"vendors" validate:"required"`
+	GroupRatio              map[string]float64                `json:"group_ratio"`
+	UsableGroup             map[string]string                 `json:"usable_group"`
+	SupportedEndpoint       map[string]EndpointInfo           `json:"supported_endpoint"`
+	AutoGroups              []string                          `json:"auto_groups" validate:"required"`
+	ShowOriginalPrice       bool                              `json:"show_original_price"`
+	ModelOrder              ModelSquareOrder                  `json:"model_order"`
+	GroupClientRestrictions map[string]GroupClientRestriction `json:"group_client_restrictions,omitempty"`
 }
 
 // ModelSquareOrder is the model square's recommended order and its orders by

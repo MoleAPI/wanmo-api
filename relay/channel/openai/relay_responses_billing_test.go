@@ -706,3 +706,62 @@ func TestAzureHostedWebSearch(t *testing.T) {
 		})
 	}
 }
+
+func TestResponsesBillingToolReconciliation(t *testing.T) {
+	oldTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = oldTimeout })
+	operation_setting.SetToolPriceForTest("test_paid_tool", 4)
+	t.Cleanup(func() { operation_setting.DeleteToolPriceForTest("test_paid_tool") })
+	const search = `{"type":"web_search_call","id":"search_1","status":"completed"}`
+	const file = `{"type":"file_search_call","id":"file_1","status":"completed"}`
+	const function = `{"type":"function_call","call_id":"call_1","name":"test_paid_tool"}`
+	const queued = `{"type":"web_search_call","id":"search_2","status":"in_progress"}`
+	const item = `{"type":"response.output_item.done","output_index":0,"item":` + search + `}`
+	const terminal = `{"type":"response.completed","response":{"status":"completed","output":[` + search + `,` + file + `,` + function + `,` + queued + `]}}`
+	const reordered = `{"type":"response.completed","response":{"status":"completed","output":[{"type":"web_search_call","id":"other"}]}}`
+	const incomplete = `{"type":"response.incomplete","response":{"status":"incomplete","output":[` + search + `,` + file + `]}}`
+	for _, tc := range []struct {
+		name                  string
+		stream                []string
+		json                  string
+		vendor                *int
+		web, files, functions int
+	}{
+		{name: "JSON deduplicates IDs and ignores unfinished", json: `{"status":"completed","output":[` + search + `,` + search + `,` + file + `,` + queued + `]}`, web: 1, files: 1},
+		{name: "terminal snapshot fills gaps", stream: []string{terminal}, web: 1, files: 1, functions: 1},
+		{name: "repeat items and terminal bill once", stream: []string{item, item, terminal}, web: 1, files: 1, functions: 1},
+		{name: "compact snapshot with different tool identity", stream: []string{item, reordered}, web: 2},
+		{name: "incomplete snapshot fills gaps", stream: []string{item, incomplete}, web: 1, files: 1},
+		{name: "interrupted stream keeps observed calls", stream: []string{item, item}, web: 1},
+		{name: "vendor zero replaces protocol counts", stream: []string{item, terminal}, vendor: common.GetPointer(0), files: 1, functions: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+			info := &relaycommon.RelayInfo{DisablePing: true, RelayFormat: types.RelayFormatOpenAIResponses}
+			if tc.vendor != nil {
+				info.VendorToolUsage = func([]byte) map[string]int { return map[string]int{dto.BuildInToolWebSearchPreview: *tc.vendor} }
+			}
+			response := &http.Response{StatusCode: http.StatusOK, Header: make(http.Header)}
+			if tc.json != "" {
+				response.Body = io.NopCloser(strings.NewReader(tc.json))
+				_, apiErr := OaiResponsesHandler(c, info, response)
+				require.Nil(t, apiErr)
+			} else {
+				body := "data: " + strings.Join(tc.stream, "\n\ndata: ") + "\n\ndata: [DONE]\n\n"
+				response.Body = io.NopCloser(strings.NewReader(body))
+				_, apiErr := OaiResponsesStreamHandler(c, info, response)
+				require.Nil(t, apiErr)
+			}
+			require.NotNil(t, info.ResponsesUsageInfo)
+			for key, want := range map[string]int{dto.BuildInToolWebSearchPreview: tc.web, dto.BuildInToolFileSearch: tc.files, "test_paid_tool": tc.functions} {
+				count := 0
+				if tool := info.ResponsesUsageInfo.BuiltInTools[key]; tool != nil {
+					count = tool.CallCount
+				}
+				assert.Equal(t, want, count, key)
+			}
+		})
+	}
+}

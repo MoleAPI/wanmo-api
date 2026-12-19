@@ -11,29 +11,55 @@ import (
 
 const DefaultMaxTokenAutoGroups = 5
 
-var autoGroups = []string{
-	"default",
-}
+var autoGroups atomic.Value
 
 var DefaultUseAutoGroup = false
 
 var maxTokenAutoGroups atomic.Int64
 
 func init() {
+	autoGroups.Store([]string{"default"})
 	maxTokenAutoGroups.Store(DefaultMaxTokenAutoGroups)
 }
 
 func ContainsAutoGroup(group string) bool {
-	return slices.Contains(autoGroups, group)
+	return slices.Contains(autoGroups.Load().([]string), group)
+}
+
+func parseAutoGroups(jsonString string) ([]string, error) {
+	var items []*string
+	if err := common.UnmarshalJsonStr(jsonString, &items); err != nil {
+		return nil, err
+	}
+	if items == nil {
+		return nil, fmt.Errorf("AutoGroups must be a JSON array of strings")
+	}
+	groups := make([]string, len(items))
+	for i, item := range items {
+		if item == nil {
+			return nil, fmt.Errorf("AutoGroups must be a JSON array of strings")
+		}
+		groups[i] = *item
+	}
+	return groups, nil
+}
+
+func ValidateAutoGroupsJsonString(jsonString string) error {
+	_, err := parseAutoGroups(jsonString)
+	return err
 }
 
 func UpdateAutoGroupsByJsonString(jsonString string) error {
-	autoGroups = make([]string, 0)
-	return common.Unmarshal([]byte(jsonString), &autoGroups)
+	groups, err := parseAutoGroups(jsonString)
+	if err != nil {
+		return err
+	}
+	autoGroups.Store(groups)
+	return nil
 }
 
 func AutoGroups2JsonString() string {
-	jsonBytes, err := common.Marshal(autoGroups)
+	jsonBytes, err := common.Marshal(autoGroups.Load().([]string))
 	if err != nil {
 		return "[]"
 	}
@@ -41,7 +67,7 @@ func AutoGroups2JsonString() string {
 }
 
 func GetAutoGroups() []string {
-	return autoGroups
+	return slices.Clone(autoGroups.Load().([]string))
 }
 
 func GetMaxTokenAutoGroups() int {

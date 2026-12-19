@@ -203,6 +203,8 @@ export type RequestPluginAdminStep = {
 
 export interface LogOtherData {
   admin_info?: {
+    upstream_message?: string
+    upstream_error?: string
     request_policy?: PolicyEvent[]
     request_plugins?: RequestPluginAdminStep[]
     is_multi_key?: boolean
@@ -324,7 +326,10 @@ export interface LogOtherData {
   reasoning_effort?: string
   image?: boolean
   image_ratio?: number
+  /** Legacy name for image input tokens. */
   image_output?: number
+  image_input_tokens?: number
+  image_output_tokens?: number
   web_search?: boolean
   web_search_call_count?: number
   web_search_price?: number

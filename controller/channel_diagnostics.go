@@ -24,6 +24,7 @@ func GetChannelDiagnostics(c fuego.ContextWithParams[dto.GetChannelDiagnosticsPa
 		ModelName:      p.ModelName,
 		Keyword:        p.Keyword,
 		RowType:        p.RowType,
+		Scope:          p.Scope,
 		StartTimestamp: p.StartTimestamp,
 		EndTimestamp:   p.EndTimestamp,
 		SortBy:         p.SortBy,

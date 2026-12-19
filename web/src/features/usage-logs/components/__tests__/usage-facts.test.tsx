@@ -64,7 +64,11 @@ function makeLog(other: LogOtherData): UsageLog {
   }
 }
 
-function renderDetails(other: LogOtherData, promptTokens = 0): QueryClient {
+function renderDetails(
+  other: LogOtherData,
+  promptTokens = 0,
+  isAdmin = false
+): QueryClient {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   })
@@ -80,7 +84,7 @@ function renderDetails(other: LogOtherData, promptTokens = 0): QueryClient {
     <QueryClientProvider client={queryClient}>
       <DetailsDialog
         log={{ ...makeLog(other), prompt_tokens: promptTokens }}
-        isAdmin={false}
+        isAdmin={isAdmin}
         isRoot={false}
         open
         onOpenChange={() => undefined}
@@ -344,3 +348,33 @@ describe('usage facts billing details', () => {
     expect(screen.getByText('Total Cost')).toBeInTheDocument()
   })
 })
+
+test('labels legacy image counts as input and explicit output as output', () => {
+  const queryClient = renderDetails({
+    image_output: 512,
+    image_output_tokens: 186,
+  })
+  expect(rowValue('Image Input Tokens')).toBe('512')
+  expect(rowValue('Image Output Tokens')).toBe('186')
+  queryClient.clear()
+})
+
+test.each([false, true])(
+  'shows the upstream error only to admin viewers (admin=%s)',
+  (isAdmin) => {
+    const queryClient = renderDetails(
+      { admin_info: { upstream_message: 'provider refused the request' } },
+      0,
+      isAdmin
+    )
+    if (isAdmin) {
+      expect(screen.getByText('provider refused the request')).toBeVisible()
+      expect(
+        screen.getByRole('button', { name: 'Copy to clipboard' })
+      ).toBeVisible()
+    } else {
+      expect(screen.queryByText('provider refused the request')).toBeNull()
+    }
+    queryClient.clear()
+  }
+)

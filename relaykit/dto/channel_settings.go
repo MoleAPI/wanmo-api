@@ -51,6 +51,9 @@ type ChannelSettings struct {
 	// answered 190k requests a week with 429 for want of this.
 	MaxConcurrency       int                  `json:"max_concurrency,omitempty"`
 	MaxRPS               float64              `json:"max_rps,omitempty"`
+	AllowedClients       []string             `json:"allowed_clients,omitempty"`
+	RequireStream        bool                 `json:"require_stream,omitempty"`
+	MaxUserConcurrency   int                  `json:"max_user_concurrency,omitempty"`
 	SystemPrompt         string               `json:"system_prompt,omitempty"`
 	SystemPromptOverride bool                 `json:"system_prompt_override,omitempty"`
 	Capabilities         *ChannelCapabilities `json:"capabilities,omitempty"`
@@ -69,6 +72,8 @@ type ChannelSettings struct {
 	// HTTP2ConnectionShards spreads HTTP/2 traffic across N independent transports
 	// (1-8). Zero/unset means 1. Ignored when HTTPProtocol is "http1".
 	HTTP2ConnectionShards int `json:"http2_connection_shards,omitempty"`
+	// ReasoningContentField selects the Chat history field the upstream expects.
+	ReasoningContentField string `json:"reasoning_content_field,omitempty"`
 	// AutoTestIntervalMinutes overrides the global scheduled-test cadence for this
 	// channel. Zero/unset uses the global monitor setting. Lanes metered per exit IP
 	// (a web reverse behind a rotating tunnel) spend a scarce per-IP request budget
@@ -84,8 +89,12 @@ type ChannelSettings struct {
 	AutoTestIntervalMaxMinutes int `json:"auto_test_interval_max_minutes,omitempty"`
 	// TLSInsecureSkipVerify accepts upstream certificates that fail
 	// verification, such as self-signed ones, for this channel only.
-	TLSInsecureSkipVerify bool               `json:"tls_insecure_skip_verify,omitempty"`
-	DataPolicy            *ChannelDataPolicy `json:"data_policy,omitempty"`
+	TLSInsecureSkipVerify bool `json:"tls_insecure_skip_verify,omitempty"`
+	// NoChargeEmptyFailure refunds a stream the upstream ends without sending
+	// a single event, for upstreams that do not bill such failures. Off keeps
+	// charging the estimate.
+	NoChargeEmptyFailure bool               `json:"no_charge_empty_failure,omitempty"`
+	DataPolicy           *ChannelDataPolicy `json:"data_policy,omitempty"`
 	// RequestPlugins lists the request plugin instances the channel binds,
 	// by instance id, in run order.
 	RequestPlugins []string `json:"request_plugins,omitempty"`
@@ -117,6 +126,9 @@ func (s ChannelSettings) TaskPluginBindings() []string {
 }
 
 const (
+	ReasoningFieldContent    = "reasoning_content"
+	ReasoningFieldReasoning  = "reasoning"
+	ReasoningFieldText       = "reasoning_text"
 	HTTPProtocolAuto         = "auto"
 	HTTPProtocolHTTP1        = "http1"
 	MaxHTTP2ConnectionShards = 8
@@ -138,6 +150,11 @@ func (s *ChannelSettings) ValidateHTTPTransport() error {
 	}
 	if protocol == HTTPProtocolHTTP1 && s.HTTP2ConnectionShards > 1 {
 		return fmt.Errorf("http2_connection_shards must be 1 when http_protocol is http1")
+	}
+	switch strings.TrimSpace(s.ReasoningContentField) {
+	case "", ReasoningFieldContent, ReasoningFieldReasoning, ReasoningFieldText:
+	default:
+		return fmt.Errorf("invalid reasoning_content_field: %q", s.ReasoningContentField)
 	}
 	return nil
 }
@@ -779,4 +796,64 @@ func validateAdvancedCustomRouteAuth(index int, auth *AdvancedCustomRouteAuth) e
 	default:
 		return fmt.Errorf("advanced_custom.advanced_routes[%d].auth.type is invalid: %s", index, auth.Type)
 	}
+}
+
+const (
+	ClientPresetClaudeCode = "claude_code"
+	ClientPresetCodexCLI   = "codex_cli"
+	ClientPresetCodexIDE   = "codex_ide"
+	ClientPresetCodex      = "codex"
+	ClientPresetGeminiCLI  = "gemini_cli"
+)
+
+// IsAllowedClientPreset reports whether id is a recognized closed-set client preset.
+func IsAllowedClientPreset(id string) bool {
+	switch id {
+	case ClientPresetClaudeCode,
+		ClientPresetCodexCLI,
+		ClientPresetCodexIDE,
+		ClientPresetCodex,
+		ClientPresetGeminiCLI:
+		return true
+	default:
+		return false
+	}
+}
+
+// NormalizeAllowedClients trims, lowercases, deduplicates, and validates client preset IDs.
+func NormalizeAllowedClients(clients []string) ([]string, error) {
+	if len(clients) == 0 {
+		return nil, nil
+	}
+	seen := make(map[string]struct{}, len(clients))
+	normalized := make([]string, 0, len(clients))
+	for _, raw := range clients {
+		id := strings.ToLower(strings.TrimSpace(raw))
+		if !IsAllowedClientPreset(id) {
+			return nil, fmt.Errorf("invalid allowed_clients entry: %q", raw)
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		normalized = append(normalized, id)
+	}
+	return normalized, nil
+}
+
+// ValidateClientRestriction checks allowed_clients and max_user_concurrency,
+// normalizing allowed_clients in place when valid.
+func (s *ChannelSettings) ValidateClientRestriction() error {
+	if s == nil {
+		return nil
+	}
+	if s.MaxUserConcurrency < 0 {
+		return fmt.Errorf("invalid max_user_concurrency: %d (must be >= 0)", s.MaxUserConcurrency)
+	}
+	normalized, err := NormalizeAllowedClients(s.AllowedClients)
+	if err != nil {
+		return err
+	}
+	s.AllowedClients = normalized
+	return nil
 }

@@ -12,6 +12,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -87,7 +88,9 @@ func TestRelayErrorHandlerTruncatesInvalidJSONBodyInLog(t *testing.T) {
 	newAPIError := RelayErrorHandler(context.Background(), resp, false)
 
 	require.NotNil(t, newAPIError)
-	require.Equal(t, "bad response status code 500", newAPIError.Error())
+	require.Contains(t, newAPIError.Error(), body)
+	require.True(t, SetPublicUpstreamError(newAPIError))
+	require.NotContains(t, newAPIError.ToOpenAIError().Message, body)
 	require.Contains(t, logBuffer.String(), "[truncated")
 	require.Contains(t, logBuffer.String(), fmt.Sprintf("original_length=%d", len(body)))
 	require.NotContains(t, logBuffer.String(), strings.Repeat("b", common.LocalLogContentLimit+1))
@@ -157,4 +160,64 @@ func withDebugEnabled(t *testing.T, enabled bool) {
 	t.Cleanup(func() {
 		common.DebugEnabled = oldDebug
 	})
+}
+
+func TestPublicUpstreamErrorSeparatesProviderDetails(t *testing.T) {
+	const private = "sk-private-fragment https://provider.internal/jobs bare-provider.internal"
+	for _, tc := range []struct {
+		name         string
+		status, want int
+		publicCode   string
+		detail       string
+	}{
+		{"unauthorized", 401, 503, "upstream_unavailable", ""},
+		{"forbidden with top-level error fields", 403, 503, "upstream_unavailable", ""},
+		{"rate limited", 429, 429, "rate_limit_exceeded", ""},
+		{"server fault", 500, 503, "upstream_unavailable", ""},
+		{"bad gateway", 502, 503, "upstream_unavailable", ""},
+		{"timeout", 504, 504, "upstream_timeout", ""},
+		{"bad request with private fields", 400, 400, "invalid_request", "invalid value at "},
+		{"actionable constraint", 400, 400, "invalid_parameter_value", "n must be 1: "},
+		{"merchant window", 404, 429, "rate_limit_exceeded", "inference request per min rate reached "},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := tc.detail + private
+			upstream := types.OpenAIError{Message: raw, Type: "private-type", Code: "private-code", Param: "private-param"}
+			var payload any = map[string]any{"error": upstream}
+			if tc.status == http.StatusForbidden {
+				payload = upstream
+			}
+			body, err := common.Marshal(payload)
+			require.NoError(t, err)
+			apiErr := RelayErrorHandler(context.Background(), &http.Response{
+				StatusCode: tc.status,
+				Body:       io.NopCloser(bytes.NewReader(body)),
+			}, false)
+			require.NotNil(t, apiErr)
+			require.True(t, SetPublicUpstreamError(apiErr))
+			assert.Equal(t, tc.status, apiErr.StatusCode)
+			assert.Equal(t, raw, apiErr.Error())
+			assert.Equal(t, types.ErrorCode("private-code"), apiErr.GetErrorCode())
+			assert.Equal(t, tc.want, apiErr.PublicStatusCode())
+			public := apiErr.ToOpenAIError()
+			assert.Equal(t, tc.publicCode, public.Code)
+			assert.Equal(t, public.Message, apiErr.ToClaudeError().Message)
+			encoded, err := common.Marshal(public)
+			require.NoError(t, err)
+			for _, marker := range []string{"sk-private-fragment", "provider.internal", "private-type", "private-code", "private-param"} {
+				assert.NotContains(t, string(encoded), marker)
+			}
+		})
+	}
+}
+
+func TestPublicTaskFailureMessage(t *testing.T) {
+	for _, tc := range []struct{ raw, want string }{
+		{"", "The task failed. Please check the request and try again."},
+		{"https://queue.internal/?token=sk-private-fragment", "The task failed. Please check the request and try again."},
+		{"Invalid API key sk-private-fragment", "The upstream service is temporarily unavailable. Please try again later."},
+		{"DataInspectionFailed: https://queue.internal", "The request was blocked by the provider's safety policy. Revise the content and try again."},
+	} {
+		assert.Equal(t, tc.want, PublicTaskFailureMessage(tc.raw))
+	}
 }

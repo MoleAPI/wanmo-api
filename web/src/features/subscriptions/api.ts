@@ -211,7 +211,8 @@ export async function paySubscriptionEpay(
   const res = await api.post('/api/subscription/epay/pay', data)
   return {
     ...res.data,
-    url: res.data.url || (res as unknown as { url?: string }).url,
+    data: res.data.data?.params ?? res.data.data,
+    url: res.data.data?.url ?? res.data.url,
   }
 }
 

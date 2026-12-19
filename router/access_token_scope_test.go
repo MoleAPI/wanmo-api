@@ -65,6 +65,9 @@ var accessTokenExemptRoutes = []string{
 	"POST /api/user/auth/refresh",
 	"POST /api/user/auth/logout",
 
+	// Signed mail callbacks.
+	"POST /api/webhooks/gentlemail",
+
 	// Payment callbacks.
 	"POST /api/stripe/webhook",
 	"POST /api/creem/webhook",
@@ -75,6 +78,7 @@ var accessTokenExemptRoutes = []string{
 	"POST /api/freemius/webhook",
 	"POST /api/digistore/webhook",
 	"GET /api/user/epay/notify",
+	"POST /api/user/lantu/notify",
 	"POST /api/user/epay/notify",
 	"GET /api/subscription/epay/notify",
 	"POST /api/subscription/epay/notify",
@@ -246,5 +250,73 @@ func TestAccessTokenVerificationScopesAreAllListed(t *testing.T) {
 	for _, scope := range scopes {
 		_, listed := service.AccessTokenVerificationScope(scope)
 		assert.True(t, listed, "verification scope %s has no access token rule", scope)
+	}
+}
+
+// The IMS routes answer root and admin sessions only. A moderator (a viewer),
+// a member, a guest and every personal access token are refused before the
+// handler runs (T2-7).
+func TestIMSRoutesRequireAnAdminSession(t *testing.T) {
+	setupRelayRouterTestDB(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.UserAccessToken{}, &model.UserSession{}, &model.AuditLog{}, &model.Channel{}, &model.CasbinRule{}, &model.AuthzRole{}))
+	wasMaster := common.IsMasterNode
+	common.IsMasterNode = true
+	t.Cleanup(func() { common.IsMasterNode = wasMaster })
+	require.NoError(t, authz.Init(model.DB))
+	engine := gin.New()
+	SetApiRouter(engine, newOpenAPIEngine())
+
+	credential := func(t *testing.T, name string, role int, pat bool) string {
+		user := model.User{Username: name, AffCode: name, Role: role, Group: "default", Status: common.UserStatusEnabled, AuthVersion: 1}
+		require.NoError(t, model.DB.Create(&user).Error)
+		if !pat {
+			session, err := service.CreateLoginSession(user.Id, "password", "127.0.0.1", "test")
+			require.NoError(t, err)
+			return session.AccessToken
+		}
+		suffix, err := common.GenerateRandomCharsKey(43)
+		require.NoError(t, err)
+		raw := model.AccessTokenPrefix + suffix
+		token := model.UserAccessToken{Name: name, TokenHash: model.AccessTokenFingerprint(raw), TokenHint: model.AccessTokenHint(raw)}
+		require.NoError(t, token.SetScopes([]string{service.AccessTokenScopeOf(authz.ChannelOperate)}))
+		require.NoError(t, model.CreateUserAccessToken(user.Id, &token, service.AccessTokenMaxPerUser))
+		return raw
+	}
+	callers := []struct {
+		name string
+		role int
+		pat  bool
+		want int
+	}{
+		{name: "guest", want: http.StatusUnauthorized},
+		{name: "member", role: common.RoleCommonUser, want: http.StatusForbidden},
+		{name: "viewer", role: common.RoleModUser, want: http.StatusForbidden},
+		{name: "admin-pat", role: common.RoleAdminUser, pat: true, want: http.StatusForbidden},
+		{name: "admin", role: common.RoleAdminUser, want: http.StatusOK},
+		{name: "root", role: common.RoleRootUser, want: http.StatusOK},
+	}
+	tokens := map[string]string{}
+	for _, caller := range callers {
+		if caller.role != 0 {
+			tokens[caller.name] = credential(t, "ims-"+caller.name, caller.role, caller.pat)
+		}
+	}
+	for _, route := range []struct{ method, path, body string }{
+		{http.MethodGet, "/api/ims/v1/capabilities", ""},
+		{http.MethodGet, "/api/ims/v1/group-tiers", ""},
+		{http.MethodPost, "/api/channel/999999/status", `{"status":2}`},
+	} {
+		for _, caller := range callers {
+			t.Run(route.method+" "+route.path+"/"+caller.name, func(t *testing.T) {
+				req := httptest.NewRequest(route.method, route.path, strings.NewReader(route.body))
+				req.Header.Set("Content-Type", "application/json")
+				if token := tokens[caller.name]; token != "" {
+					req.Header.Set("Authorization", "Bearer "+token)
+				}
+				recorder := httptest.NewRecorder()
+				engine.ServeHTTP(recorder, req)
+				assert.Equal(t, caller.want, recorder.Code, recorder.Body.String())
+			})
+		}
 	}
 }

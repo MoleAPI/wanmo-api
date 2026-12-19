@@ -1,11 +1,15 @@
 package middleware
 
 import (
+	"bytes"
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -118,6 +122,97 @@ func TestRedisEmailVerificationRateLimiterPreservesResponseAndTTL(t *testing.T) 
 	assert.Equal(t, time.Duration(EmailVerificationDuration)*time.Second, redisServer.TTL(key))
 }
 
+func TestEmailRecipientRateLimit(t *testing.T) {
+	for _, store := range []string{"memory", "redis"} {
+		t.Run(store, func(t *testing.T) {
+			previousEnabled := common.RedisEnabled
+			common.RedisEnabled = false
+			t.Cleanup(func() { common.RedisEnabled = previousEnabled })
+			if store == "redis" {
+				useRateLimitMiniRedis(t)
+			}
+			router := gin.New()
+			require.NoError(t, router.SetTrustedProxies(nil))
+			send := func(c *gin.Context) { c.Status(http.StatusNoContent) }
+			router.GET("/verification", EmailRecipientRateLimit(), send)
+			router.GET("/reset_password", EmailRecipientRateLimit(), send)
+			name := "recipient." + store
+			for i, request := range []struct {
+				path, email string
+			}{
+				{"/verification", name + "+one@GMAIL.com"},
+				{"/reset_password", name + "@googlemail.com"},
+				{"/verification", name + "+two@gmail.com"},
+				{"/reset_password", name + "@gmail.com"},
+				{"/verification", name + "other@gmail.com"},
+			} {
+				response := performRateLimitRequest(router, request.path+"?email="+url.QueryEscape(request.email), "192.0.2."+strconv.Itoa(40+i)+":12345")
+				if i == 3 {
+					assert.Equal(t, http.StatusTooManyRequests, response.Code)
+					assert.Equal(t, "600", response.Header().Get("Retry-After"))
+				} else {
+					assert.Equal(t, http.StatusNoContent, response.Code)
+				}
+			}
+		})
+	}
+}
+
+func TestPasswordLoginCooldown(t *testing.T) {
+	for _, store := range []string{"memory", "redis", "redis-server"} {
+		t.Run(store, func(t *testing.T) {
+			ctx := context.Background()
+			previousEnabled, previousClient := common.RedisEnabled, common.RDB
+			common.RedisEnabled = false
+			t.Cleanup(func() { common.RedisEnabled, common.RDB = previousEnabled, previousClient })
+			var clock *miniredis.Miniredis
+			switch store {
+			case "redis":
+				clock, _ = useRateLimitMiniRedis(t)
+			case "redis-server":
+				addr := os.Getenv("TEST_AUTH_REDIS_ADDR")
+				if addr == "" {
+					t.Skip("TEST_AUTH_REDIS_ADDR is not set")
+				}
+				client := redis.NewClient(&redis.Options{Addr: addr})
+				t.Cleanup(func() { _ = client.Close() })
+				require.NoError(t, client.Ping(ctx).Err())
+				common.RedisEnabled, common.RDB = true, client
+			}
+			now := time.Now()
+			cooldown := func(attempt *passwordLoginAttempt, fail bool) time.Duration {
+				if store == "memory" {
+					return attempt.memoryCooldown(now, fail)
+				}
+				return attempt.cooldown(ctx, fail)
+			}
+			prefix := "test-login:" + common.NewRequestId()
+			attempt := &passwordLoginAttempt{pairKey: prefix + ":pair", ipKey: prefix + ":ip"}
+			for range 4 {
+				assert.Zero(t, cooldown(attempt, true))
+			}
+			assert.Greater(t, cooldown(attempt, true), 14*time.Minute)
+			assert.Greater(t, cooldown(attempt, false), 14*time.Minute)
+			other := &passwordLoginAttempt{pairKey: prefix + ":other", ipKey: attempt.ipKey}
+			assert.Zero(t, cooldown(other, false))
+			for i := range 15 {
+				other.pairKey = prefix + ":other:" + strconv.Itoa(i)
+				cooldown(other, true)
+			}
+			assert.Greater(t, cooldown(other, false), 29*time.Minute)
+			assert.Greater(t, cooldown(attempt, false), 29*time.Minute)
+			if clock != nil {
+				clock.FastForward(30 * time.Minute)
+			}
+			now = now.Add(30 * time.Minute)
+			if store != "redis-server" {
+				assert.Zero(t, cooldown(attempt, false))
+				assert.Zero(t, cooldown(attempt, true))
+			}
+		})
+	}
+}
+
 func TestRedisFixedWindowIsAtomicUnderConcurrency(t *testing.T) {
 	redisServer, _ := useRateLimitMiniRedis(t)
 	const (
@@ -224,6 +319,71 @@ func TestRedisFailurePolicies(t *testing.T) {
 	assert.Equal(t, http.StatusNoContent, performRateLimitRequest(router, "/user", "192.0.2.61:12345").Code)
 	assert.Equal(t, http.StatusTooManyRequests, performRateLimitRequest(router, "/user", "192.0.2.61:12345").Code)
 	assert.Equal(t, http.StatusNoContent, performRateLimitRequest(router, "/email", "192.0.2.62:12345").Code)
+}
+
+func TestRedisRateLimiterRequestContextErrors(t *testing.T) {
+	useRateLimitMiniRedis(t)
+
+	canceledContext := func() context.Context {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		return ctx
+	}
+	expiredContext := func() context.Context {
+		ctx, cancel := context.WithDeadline(context.Background(), time.Unix(0, 0))
+		cancel()
+		return ctx
+	}
+
+	tests := []struct {
+		name       string
+		path       string
+		requestCtx func() context.Context
+		wantStatus int
+		wantLogged bool
+	}{
+		{name: "IP limiter client canceled", path: "/ip", requestCtx: canceledContext, wantStatus: 499},
+		{name: "user limiter client canceled", path: "/user", requestCtx: canceledContext, wantStatus: 499},
+		// Prod falls back to the per-pod limiter when Redis fails, so the request goes on.
+		{name: "IP limiter deadline exceeded", path: "/ip", requestCtx: expiredContext, wantStatus: http.StatusNoContent, wantLogged: true},
+		{name: "user limiter deadline exceeded", path: "/user", requestCtx: expiredContext, wantStatus: http.StatusNoContent, wantLogged: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var logs bytes.Buffer
+			common.LogWriterMu.Lock()
+			previousErrorWriter := gin.DefaultErrorWriter
+			gin.DefaultErrorWriter = &logs
+			common.LogWriterMu.Unlock()
+			restoreErrorWriter := func() {
+				common.LogWriterMu.Lock()
+				gin.DefaultErrorWriter = previousErrorWriter
+				common.LogWriterMu.Unlock()
+			}
+			t.Cleanup(restoreErrorWriter)
+
+			downstreamCalled := false
+			downstream := func(c *gin.Context) {
+				downstreamCalled = true
+				c.Status(http.StatusNoContent)
+			}
+			router := gin.New()
+			require.NoError(t, router.SetTrustedProxies(nil))
+			router.GET("/ip", rateLimitFactory(1, 30, "CTX-IP"), downstream)
+			router.GET("/user", func(c *gin.Context) { c.Set("id", 9) }, userRateLimitFactory(1, 30, "CTX-USER"), downstream)
+
+			recorder := httptest.NewRecorder()
+			request := httptest.NewRequestWithContext(tt.requestCtx(), http.MethodGet, tt.path, nil)
+			request.RemoteAddr = "192.0.2.63:12345"
+			router.ServeHTTP(recorder, request)
+			restoreErrorWriter()
+
+			assert.Equal(t, tt.wantStatus, recorder.Code)
+			assert.Empty(t, recorder.Body.String())
+			assert.Equal(t, tt.wantStatus == http.StatusNoContent, downstreamCalled)
+			assert.Equal(t, tt.wantLogged, strings.Contains(logs.String(), "rate limit check failed"), logs.String())
+		})
+	}
 }
 
 func TestGlobalWebRateLimitCountsFrontendFilesInStaticBucket(t *testing.T) {

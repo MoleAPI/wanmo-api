@@ -3,7 +3,9 @@ package helper
 import (
 	"context"
 	"fmt"
+	"strings"
 
+	"github.com/QuantumNous/new-api/common"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/requestplugin"
 	"github.com/QuantumNous/new-api/relaykit/dto"
@@ -22,9 +24,8 @@ import (
 // synced here because info.Request is the original, not that copy. Explicit
 // model modifiers override request fields; mapped-model modifiers override
 // origin-model modifiers. It also runs the request stage of the request
-// plugins. Pass-through (global or channel) is a no-op so the request body
-// stays byte-identical. c carries the request plugin plan and correlates
-// diagnostics.
+// plugins. Pass-through (global or channel) retains native reasoning controls.
+// c carries the request plugin plan and correlates diagnostics.
 func ApplyReasoningModelSuffix(c *gin.Context, info *relaycommon.RelayInfo, outbound ...dto.Request) error {
 	if info == nil {
 		return nil
@@ -121,11 +122,20 @@ func ApplyReasoningModelSuffix(c *gin.Context, info *relaycommon.RelayInfo, outb
 		}
 	}
 
-	// Handlers DeepCopy before this helper; info.Request is the original.
-	// Sync every outbound copy the caller is about to send upstream.
+	// Keep the client's original controls for retries that choose another channel.
 	for _, outbound := range outbound {
 		if outbound == nil {
 			continue
+		}
+		switch request := outbound.(type) {
+		case *dto.GeneralOpenAIRequest:
+			if err := normalizeChatReasoningConflict(request); err != nil {
+				return reasoning.AsClientError(err)
+			}
+		case *dto.OpenAIResponsesRequest:
+			if request.Reasoning != nil {
+				request.Reasoning.Effort = string(reasoning.ParseClientEffort(request.Reasoning.Effort))
+			}
 		}
 		if err := applyModelControls(outbound, selected); err != nil {
 			return reasoning.AsClientError(err)
@@ -147,6 +157,35 @@ func ApplyReasoningModelSuffix(c *gin.Context, info *relaycommon.RelayInfo, outb
 	}
 	info.RecordConversionDiagnostics(diagnosticContext, diagnostics)
 	return nil
+}
+
+// normalizeChatReasoningConflict gives explicit Chat effort precedence over
+// contradictory OpenRouter controls while retaining visibility and extensions.
+func normalizeChatReasoningConflict(chat *dto.GeneralOpenAIRequest) error {
+	if chat == nil || strings.TrimSpace(chat.ReasoningEffort) == "" {
+		return nil
+	}
+	effort := reasoning.ParseClientEffort(chat.ReasoningEffort)
+	chat.ReasoningEffort = string(effort)
+	if effort == "" || len(chat.Reasoning) == 0 {
+		return nil
+	}
+	nested, _, err := reasoning.FromOpenAIChat(&dto.GeneralOpenAIRequest{Reasoning: chat.Reasoning})
+	if err != nil {
+		return err
+	}
+	if !nested.HasStrength() || (effort == reasoning.EffortNone) == (nested.Mode == reasoning.ModeDisabled) {
+		return nil
+	}
+	var config map[string]common.RawMessage
+	if err := common.Unmarshal(chat.Reasoning, &config); err != nil {
+		return err
+	}
+	delete(config, "enabled")
+	delete(config, "effort")
+	delete(config, "max_tokens")
+	chat.Reasoning, err = common.Marshal(config)
+	return err
 }
 
 // ModelModifierEffort is the reasoning effort the modifiers of a model name

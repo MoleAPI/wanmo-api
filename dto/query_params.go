@@ -18,6 +18,7 @@ type GetChannelDiagnosticsParams struct {
 	ModelName      string `query:"model_name"      description:"Filter by triggering model name"`
 	Keyword        string `query:"keyword"         description:"Search channel name / base url / reason substring"`
 	RowType        string `query:"row_type"        description:"Row type: all (default) | transitions | probe"`
+	Scope          string `query:"scope"           description:"Scope: all (default) | channel | key | model"`
 	StartTimestamp int64  `query:"start_timestamp"`
 	EndTimestamp   int64  `query:"end_timestamp"`
 	SortBy         string `query:"sort_by"         description:"Sort column: created_at|first_seen_at|status_code|occurrence_count|channel_id|seconds_in_prev_status"`
@@ -56,6 +57,7 @@ type GenerateOAuthCodeParams struct {
 	TermsVersion string `query:"terms_version" description:"Terms of use version the signup page showed (YYYY-MM-DD), recorded as accepted on an account this login creates"`
 	TermsLocale  string `query:"terms_locale" description:"Locale of the terms notice shown"`
 	TermsText    string `query:"terms_text" description:"The terms notice exactly as shown"`
+	Attr         string `query:"attr" description:"Optional first-party attribution JSON, accepted for login flows only"`
 }
 
 type WeChatBindParams struct {

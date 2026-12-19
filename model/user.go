@@ -77,6 +77,7 @@ func resolveUserSortOptions(sortOptions []UserSortOptions) UserSortOptions {
 // User if you add sensitive fields, don't forget to clean them in setupLogin function.
 // Otherwise, the sensitive information will be saved on local storage in plain text!
 type User struct {
+	EnterpriseVerified        bool           `json:"enterprise_verified" gorm:"default:false"`
 	Id                        int            `json:"id"`
 	Username                  string         `json:"username" gorm:"unique;index" validate:"max=20"`
 	Password                  string         `json:"password" gorm:"not null;" validate:"omitempty,min=8,max=128"`
@@ -713,7 +714,7 @@ func GetSelfUserById(id int) (*User, error) {
 		"github_id", "discord_id", "google_id", "oidc_id", "wechat_id", "telegram_id",
 		"group", "quota", "used_quota", "request_count", "aff_code", "aff_count",
 		"aff_quota", "aff_history", "inviter_id", "linux_do_id", "setting",
-		"stripe_customer", "creem_customer", "referral_commission_percent", "topup_bonus_percent",
+		"stripe_customer", "creem_customer", "referral_commission_percent", "topup_bonus_percent", "enterprise_verified",
 		"created_at", "last_login_at", "register_ip", "auth_version",
 		"CASE WHEN password <> '' THEN 1 ELSE 0 END AS has_password",
 	}).First(&profile, "id = ?", id).Error
@@ -910,7 +911,11 @@ func (user *User) TransferAffQuotaToQuota(quota int) error {
 	}
 
 	// 提交事务
-	return tx.Commit().Error
+	if err := tx.Commit().Error; err != nil {
+		return err
+	}
+	rearmWalletQuotaReminderIfRecovered(user.Id)
+	return nil
 }
 
 // ErrInsufficientQuota signals the sender's balance is below the transfer amount.
@@ -1199,6 +1204,7 @@ func (user *User) UpdateWithTx(tx *gorm.DB, updatePassword bool) error {
 		}
 	}
 	if err = tx.Model(&current).Omit(
+		"enterprise_verified",
 		"access_token",
 		// GetUser hands moderators the whole model.User including register_ip, so a
 		// plain admin save round-trips it back. Without these two an edit can rewrite
@@ -1262,6 +1268,7 @@ func (user *User) EditWithTx(tx *gorm.DB, updatePassword bool) error {
 		// NULL rather than being skipped.
 		"referral_commission_percent": newUser.ReferralCommissionPercent,
 		"topup_bonus_percent":         newUser.TopUpBonusPercent,
+		"enterprise_verified":         newUser.EnterpriseVerified,
 	}
 	if updatePassword {
 		updates["password"] = newUser.Password
@@ -1466,18 +1473,20 @@ func (user *User) ValidateAndFill() (err error) {
 	if username == "" || password == "" {
 		return ErrUserEmptyCredentials
 	}
-	// find by username or email
-	err = DB.Where("username = ? OR email = ?", username, username).First(user).Error
+	// Preserve username lookup semantics; email must identify one exact account.
+	err = DB.Where("username = ?", username).First(user).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) && strings.Contains(username, "@") {
+		user.Email = username
+		err = user.FillUserByEmail()
+	}
 	if err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
+		if errors.Is(err, gorm.ErrRecordNotFound) || errors.Is(err, ErrEmailNotFound) || errors.Is(err, ErrEmailAmbiguous) {
+			common.VerifyLoginPassword(password, "")
 			return ErrInvalidCredentials
 		}
 		return fmt.Errorf("%w: %v", ErrDatabase, err)
 	}
-	if user.Password == "" {
-		return ErrInvalidCredentials
-	}
-	if !common.ValidatePasswordAndHash(password, user.Password) {
+	if !common.VerifyLoginPassword(password, user.Password) {
 		return ErrInvalidCredentials
 	}
 	// Only a caller who proved the password learns the account is suspended: a
@@ -1500,7 +1509,11 @@ func (user *User) FillUserByEmail() error {
 	if user.Email == "" {
 		return errors.New("email is empty")
 	}
-	DB.Where(User{Email: user.Email}).First(user)
+	matched, err := GetUniqueUserByEmail(user.Email)
+	if err != nil {
+		return err
+	}
+	*user = *matched
 	return nil
 }
 
@@ -1572,18 +1585,26 @@ func GetUniqueUserByEmail(email string) (*User, error) {
 	if email == "" {
 		return nil, ErrEmailNotFound
 	}
-	var users []User
-	if err := DB.Where("LOWER(email) = ?", email).Limit(2).Find(&users).Error; err != nil {
+	var candidates []User
+	if err := DB.Where("LOWER(email) = ?", email).Find(&candidates).Error; err != nil {
 		return nil, err
 	}
-	switch len(users) {
-	case 0:
-		return nil, ErrEmailNotFound
-	case 1:
-		return &users[0], nil
-	default:
-		return nil, ErrEmailAmbiguous
+	// Compare normalized emails in Go so accent-insensitive database collations
+	// (such as MySQL's utf8mb4_0900_ai_ci) cannot match look-alike addresses.
+	var matched *User
+	for i := range candidates {
+		if NormalizeEmail(candidates[i].Email) != email {
+			continue
+		}
+		if matched != nil {
+			return nil, ErrEmailAmbiguous
+		}
+		matched = &candidates[i]
 	}
+	if matched == nil {
+		return nil, ErrEmailNotFound
+	}
+	return matched, nil
 }
 
 // GetUniqueUserForPasswordReset resolves the recipient of a reset mail. It
@@ -1752,7 +1773,7 @@ func GetUserGroup(id int, fromDB bool) (group string, err error) {
 		// Don't return error - fall through to DB
 	}
 	fromDB = true
-	err = DB.Model(&User{}).Where("id = ?", id).Select(commonGroupCol).Find(&group).Error
+	err = DB.Model(&User{}).Where("id = ?", id).Select("group").Find(&group).Error
 	if err != nil {
 		return "", err
 	}
@@ -1807,22 +1828,18 @@ func IncreaseUserQuota(id int, quota int, db bool) (err error) {
 	}
 	if !db && common.BatchUpdateEnabled {
 		addNewRecord(BatchUpdateTypeUserQuota, id, quota)
-		gopool.Go(func() {
-			if err := cacheIncrUserQuota(id, int64(quota)); err != nil {
-				common.SysLog(common.LogText("failed to increase user quota: %s", err.Error()))
-			}
-		})
+		if cacheErr := cacheIncrUserQuota(id, int64(quota)); cacheErr != nil {
+			common.SysLog(common.LogText("failed to increase user quota: %s", cacheErr.Error()))
+		}
 		reArmLowBalanceWarnings(id)
 		return nil
 	}
 	if err := increaseUserQuota(id, quota); err != nil {
 		return err
 	}
-	gopool.Go(func() {
-		if err := cacheIncrUserQuota(id, int64(quota)); err != nil {
-			common.SysLog(common.LogText("failed to increase user quota: %s", err.Error()))
-		}
-	})
+	if cacheErr := cacheIncrUserQuota(id, int64(quota)); cacheErr != nil {
+		common.SysLog(common.LogText("failed to increase user quota: %s", cacheErr.Error()))
+	}
 	reArmLowBalanceWarnings(id)
 	return nil
 }
@@ -1923,17 +1940,20 @@ func DecreaseUserQuota(id int, quota int, db bool) (err error) {
 	if quota < 0 {
 		return errors.New("quota cannot be negative")
 	}
-	gopool.Go(func() {
-		err := cacheDecrUserQuota(id, int64(quota))
-		if err != nil {
-			common.SysLog(common.LogText("failed to decrease user quota: %s", err.Error()))
-		}
-	})
 	if !db && common.BatchUpdateEnabled {
 		addNewRecord(BatchUpdateTypeUserQuota, id, -quota)
+		if cacheErr := cacheDecrUserQuota(id, int64(quota)); cacheErr != nil {
+			common.SysLog(common.LogText("failed to decrease user quota: %s", cacheErr.Error()))
+		}
 		return nil
 	}
-	return decreaseUserQuota(id, quota)
+	if err := decreaseUserQuota(id, quota); err != nil {
+		return err
+	}
+	if cacheErr := cacheDecrUserQuota(id, int64(quota)); cacheErr != nil {
+		common.SysLog(common.LogText("failed to decrease user quota: %s", cacheErr.Error()))
+	}
+	return nil
 }
 
 func decreaseUserQuota(id int, quota int) (err error) {

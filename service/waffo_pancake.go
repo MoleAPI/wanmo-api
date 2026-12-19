@@ -3,10 +3,14 @@ package service
 import (
 	"context"
 	"fmt"
+	"math"
+	"net/url"
 	"strings"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/setting"
+	"github.com/shopspring/decimal"
 	pancake "github.com/waffo-com/waffo-pancake-sdk-go"
 )
 
@@ -62,6 +66,22 @@ type WaffoPancakeWebhookData struct {
 	TaxAmount                     string
 	ProductName                   string
 	MerchantProvidedBuyerIdentity string
+	InvoiceURL                    string
+}
+
+type waffoPancakeWebhookData struct {
+	pancake.WebhookEventData
+	InvoiceURL common.RawMessage `json:"invoiceUrl"`
+}
+
+// WaffoPancakeInvoiceURL accepts only links on the provider's invoice origin.
+func WaffoPancakeInvoiceURL(value string) string {
+	value = strings.TrimSpace(value)
+	parsed, err := url.Parse(value)
+	if err != nil || parsed.Scheme != "https" || parsed.Host != "pancake.waffo.ai" || parsed.User != nil || len(parsed.String()) > 512 {
+		return ""
+	}
+	return parsed.String()
 }
 
 // NormalizedEventType returns the event type or empty string for a nil event.
@@ -165,7 +185,7 @@ func WaffoPancakeBuyerIdentityFromUserID(userID int) string {
 // VerifyConfiguredWaffoPancakeWebhook verifies the signature header. The SDK
 // picks the matching test / prod public key from the payload's `mode` field.
 func VerifyConfiguredWaffoPancakeWebhook(payload string, signatureHeader string) (*WaffoPancakeWebhookEvent, error) {
-	evt, err := pancake.VerifyWebhookTyped[pancake.WebhookEventData](payload, signatureHeader, nil)
+	evt, err := pancake.VerifyWebhookTyped[waffoPancakeWebhookData](payload, signatureHeader, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -179,6 +199,10 @@ func VerifyConfiguredWaffoPancakeWebhook(payload string, signatureHeader string)
 	externalID := ""
 	if evt.Data.OrderMerchantExternalID != nil {
 		externalID = *evt.Data.OrderMerchantExternalID
+	}
+	var invoiceURL string
+	if len(evt.Data.InvoiceURL) > 0 && common.Unmarshal(evt.Data.InvoiceURL, &invoiceURL) != nil {
+		invoiceURL = ""
 	}
 	return &WaffoPancakeWebhookEvent{
 		ID:        evt.ID,
@@ -196,8 +220,22 @@ func VerifyConfiguredWaffoPancakeWebhook(payload string, signatureHeader string)
 			TaxAmount:                     evt.Data.TaxAmount,
 			ProductName:                   evt.Data.ProductName,
 			MerchantProvidedBuyerIdentity: identity,
+			InvoiceURL:                    WaffoPancakeInvoiceURL(invoiceURL),
 		},
 	}, nil
+}
+
+func validatePancakeCheckout(event *WaffoPancakeWebhookEvent, expected float64) error {
+	if event.Data.OrderID == "" || !strings.EqualFold(event.Data.Currency, "USD") ||
+		expected < 0.01 || math.IsNaN(expected) || math.IsInf(expected, 0) ||
+		len(event.Data.Amount) > 32 || strings.ContainsAny(event.Data.Amount, "eE") {
+		return fmt.Errorf("invalid Waffo Pancake order, amount or currency")
+	}
+	amount, err := decimal.NewFromString(event.Data.Amount)
+	if err != nil || !amount.Equal(decimal.NewFromFloat(expected).Round(2)) {
+		return fmt.Errorf("Waffo Pancake payment amount mismatch")
+	}
+	return nil
 }
 
 // ResolveWaffoPancakeTradeNo maps a verified webhook event to a local TopUp
@@ -213,6 +251,9 @@ func ResolveWaffoPancakeTradeNo(event *WaffoPancakeWebhookEvent) (string, error)
 	topUp := model.GetTopUpByTradeNo(tradeNo)
 	if topUp == nil || topUp.PaymentProvider != model.PaymentProviderWaffoPancake {
 		return "", fmt.Errorf("waffo pancake order not found for tradeNo=%s", tradeNo)
+	}
+	if err := validatePancakeCheckout(event, topUp.Money); err != nil {
+		return "", err
 	}
 	expectedIdentity := WaffoPancakeBuyerIdentityFromUserID(topUp.UserId)
 	actualIdentity := strings.TrimSpace(event.Data.MerchantProvidedBuyerIdentity)
@@ -240,6 +281,9 @@ func ResolveWaffoPancakeSubscriptionTradeNo(event *WaffoPancakeWebhookEvent) (st
 	order := model.GetSubscriptionOrderByTradeNo(tradeNo)
 	if order == nil || order.PaymentProvider != model.PaymentProviderWaffoPancake {
 		return "", fmt.Errorf("waffo pancake subscription order not found for tradeNo=%s", tradeNo)
+	}
+	if err := validatePancakeCheckout(event, order.Money); err != nil {
+		return "", err
 	}
 	expectedIdentity := WaffoPancakeBuyerIdentityFromUserID(order.UserId)
 	actualIdentity := strings.TrimSpace(event.Data.MerchantProvidedBuyerIdentity)

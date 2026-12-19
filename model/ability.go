@@ -11,6 +11,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/notify"
+	"github.com/QuantumNous/new-api/pkg/channelprobe"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 
 	"github.com/samber/lo"
@@ -30,13 +31,15 @@ type Ability struct {
 
 type AbilityWithChannel struct {
 	Ability
-	ChannelType int `json:"channel_type"`
+	ChannelType    int     `json:"channel_type"`
+	ChannelStatus  int     `json:"-"`
+	ChannelSetting *string `json:"-"`
 }
 
 func GetAllEnableAbilityWithChannels() ([]AbilityWithChannel, error) {
 	var abilities []AbilityWithChannel
 	err := DB.Table("abilities").
-		Select("abilities.*, channels.type as channel_type").
+		Select("abilities.*, channels.type as channel_type, channels.status as channel_status, channels.setting as channel_setting").
 		Joins("left join channels on abilities.channel_id = channels.id").
 		Where("abilities.enabled = ?", true).
 		Scan(&abilities).Error
@@ -48,7 +51,7 @@ func GetAllEnableAbilityWithChannels() ([]AbilityWithChannel, error) {
 func GetAllAbilityWithChannels() ([]AbilityWithChannel, error) {
 	var abilities []AbilityWithChannel
 	err := DB.Table("abilities").
-		Select("abilities.*, channels.type as channel_type").
+		Select("abilities.*, channels.type as channel_type, channels.status as channel_status, channels.setting as channel_setting").
 		Joins("left join channels on abilities.channel_id = channels.id").
 		Scan(&abilities).Error
 	return abilities, err
@@ -221,43 +224,60 @@ func GetChannel(
 	filters []dto.ChannelFilter,
 	skipIDs ...map[int]bool,
 ) (*Channel, error) {
+	ch, _, _, err := GetChannelWithReason(group, model, retry, filters, skipIDs...)
+	return ch, err
+}
+
+func GetChannelWithReason(
+	group string,
+	model string,
+	retry int,
+	filters []dto.ChannelFilter,
+	skipIDs ...map[int]bool,
+) (*Channel, dto.ChannelFilterKind, bool, error) {
 	var abilities []Ability
 	err := DB.Where(commonGroupCol+" = ? and model = ? and enabled = ?", group, model, true).Order("priority DESC, weight DESC").Find(&abilities).Error
 	if err != nil {
-		return nil, err
+		return nil, "", false, err
 	}
-	abilities = filterAbilitiesByConstraints(abilities, model, filters)
+	abilities, emptiedBy := filterAbilitiesByConstraintsWithReason(abilities, model, filters)
 	// Like the memory cache, retry with the routing name (for example without
 	// @ modifiers) when no channel serves the exact name.
 	if normalized := ratio_setting.RoutingMatchModelName(model); len(abilities) == 0 && normalized != "" && normalized != model {
-		err = DB.Where(commonGroupCol+" = ? and model = ? and enabled = ?", group, normalized, true).Order("priority DESC, weight DESC").Find(&abilities).Error
+		var normAbilities []Ability
+		err = DB.Where(commonGroupCol+" = ? and model = ? and enabled = ?", group, normalized, true).Order("priority DESC, weight DESC").Find(&normAbilities).Error
 		if err != nil {
-			return nil, err
+			return nil, "", false, err
 		}
-		abilities = filterAbilitiesByConstraints(abilities, model, filters)
+		var normEmptied dto.ChannelFilterKind
+		abilities, normEmptied = filterAbilitiesByConstraintsWithReason(normAbilities, model, filters)
+		if len(abilities) == 0 && emptiedBy == "" {
+			emptiedBy = normEmptied
+		}
 	}
-	if len(abilities) > 0 {
-		priorities := make([]int64, 0)
-		seen := make(map[int64]bool)
-		for _, ability := range abilities {
-			priority := int64(0)
-			if ability.Priority != nil {
-				priority = *ability.Priority
-			}
-			if !seen[priority] {
-				seen[priority] = true
-				priorities = append(priorities, priority)
-			}
-		}
-		sort.Slice(priorities, func(i, j int) bool { return priorities[i] > priorities[j] })
-		if retry >= len(priorities) {
-			retry = len(priorities) - 1
-		}
-		targetPriority := priorities[retry]
-		abilities = lo.Filter(abilities, func(ability Ability, _ int) bool {
-			return ability.Priority == nil && targetPriority == 0 || ability.Priority != nil && *ability.Priority == targetPriority
-		})
+	if len(abilities) == 0 {
+		return nil, emptiedBy, false, nil
 	}
+	priorities := make([]int64, 0)
+	seen := make(map[int64]bool)
+	for _, ability := range abilities {
+		priority := int64(0)
+		if ability.Priority != nil {
+			priority = *ability.Priority
+		}
+		if !seen[priority] {
+			seen[priority] = true
+			priorities = append(priorities, priority)
+		}
+	}
+	sort.Slice(priorities, func(i, j int) bool { return priorities[i] > priorities[j] })
+	if retry >= len(priorities) {
+		retry = len(priorities) - 1
+	}
+	targetPriority := priorities[retry]
+	abilities = lo.Filter(abilities, func(ability Ability, _ int) bool {
+		return ability.Priority == nil && targetPriority == 0 || ability.Priority != nil && *ability.Priority == targetPriority
+	})
 	if len(skipIDs) > 0 && len(skipIDs[0]) > 0 {
 		filtered := make([]Ability, 0, len(abilities))
 		for _, ability_ := range abilities {
@@ -285,18 +305,24 @@ func GetChannel(
 			}
 		}
 	} else {
-		return nil, nil
+		return nil, "", true, nil
 	}
 	err = DB.First(&channel, "id = ?", channel.Id).Error
-	return &channel, err
+	return &channel, "", true, err
 }
 
 // filterAbilitiesByConstraints applies the same ChannelSatisfiesFilters
 // predicate used by the memory-cache path. A failed channel lookup fails
-// closed when a task-plugin identity is required and fails open otherwise.
+// closed when a task-plugin identity, own-purpose objection, or client profile
+// filter is required and fails open otherwise.
 func filterAbilitiesByConstraints(abilities []Ability, modelName string, filters []dto.ChannelFilter) []Ability {
+	kept, _ := filterAbilitiesByConstraintsWithReason(abilities, modelName, filters)
+	return kept
+}
+
+func filterAbilitiesByConstraintsWithReason(abilities []Ability, modelName string, filters []dto.ChannelFilter) ([]Ability, dto.ChannelFilterKind) {
 	if len(abilities) == 0 {
-		return nil
+		return nil, ""
 	}
 
 	channelIds := make([]int, 0, len(abilities))
@@ -312,11 +338,11 @@ func filterAbilitiesByConstraints(abilities []Ability, modelName string, filters
 	var channels []*Channel
 	if err := DB.Where("id IN ?", channelIds).Find(&channels).Error; err != nil {
 		if identityFilterRequiresKey(filters) || slices.ContainsFunc(filters, func(f dto.ChannelFilter) bool {
-			return f.Kind == dto.FilterOwnPurposeObjection
+			return f.Kind == dto.FilterOwnPurposeObjection || f.Kind == dto.FilterClientProfile
 		}) {
-			return nil
+			return nil, ""
 		}
-		return abilities
+		return abilities, ""
 	}
 
 	channelsByID := make(map[int]*Channel, len(channels))
@@ -324,14 +350,25 @@ func filterAbilitiesByConstraints(abilities []Ability, modelName string, filters
 		channelsByID[channel.Id] = channel
 	}
 
-	filtered := make([]Ability, 0, len(abilities))
-	for _, ability := range abilities {
-		channel := channelsByID[ability.ChannelId]
-		if ok, _ := ChannelSatisfiesFilters(channel, modelName, filters); ok {
-			filtered = append(filtered, ability)
+	kept := abilities
+	for _, kind := range filterEvalOrder {
+		kindFilters := filtersByKind(filters, kind)
+		if len(kindFilters) == 0 {
+			continue
 		}
+		next := make([]Ability, 0, len(kept))
+		for _, ability := range kept {
+			channel, exists := channelsByID[ability.ChannelId]
+			if candidatePassesKindFilters(channel, exists, modelName, kind, kindFilters) {
+				next = append(next, ability)
+			}
+		}
+		if len(kept) > 0 && len(next) == 0 {
+			return next, kind
+		}
+		kept = next
 	}
-	return filtered
+	return kept, ""
 }
 
 func identityFilterRequiresKey(filters []dto.ChannelFilter) bool {
@@ -346,6 +383,7 @@ func identityFilterRequiresKey(filters []dto.ChannelFilter) bool {
 func (channel *Channel) AddAbilities(tx *gorm.DB) error {
 	models_ := strings.Split(channel.Models, ",")
 	groups_ := strings.Split(channel.Group, ",")
+	probeState := channelprobe.StateFromOtherInfo(channel.OtherInfo)
 	abilitySet := make(map[string]struct{})
 	abilities := make([]Ability, 0, len(models_))
 	for _, model := range models_ {
@@ -359,7 +397,7 @@ func (channel *Channel) AddAbilities(tx *gorm.DB) error {
 				Group:     group,
 				Model:     model,
 				ChannelId: channel.Id,
-				Enabled:   channel.Status == common.ChannelStatusEnabled,
+				Enabled:   channel.Status == common.ChannelStatusEnabled && !probeState.IsBlocked(model),
 				Priority:  channel.Priority,
 				Weight:    uint(channel.GetWeight()),
 				Tag:       channel.Tag,
@@ -405,6 +443,16 @@ func (channel *Channel) UpdateAbilities(tx *gorm.DB) error {
 			}
 		}()
 	}
+	// The stored probe state decides which models stay routed: the channel
+	// passed in may come from an edit form that carries no other_info.
+	var stored Channel
+	if err := tx.Select("other_info").First(&stored, channel.Id).Error; err != nil {
+		if isNewTx {
+			tx.Rollback()
+		}
+		return err
+	}
+	probeState := channelprobe.StateFromOtherInfo(stored.OtherInfo)
 
 	// First delete all abilities of this channel
 	err := tx.Where("channel_id = ?", channel.Id).Delete(&Ability{}).Error
@@ -431,7 +479,7 @@ func (channel *Channel) UpdateAbilities(tx *gorm.DB) error {
 				Group:     group,
 				Model:     model,
 				ChannelId: channel.Id,
-				Enabled:   channel.Status == common.ChannelStatusEnabled,
+				Enabled:   channel.Status == common.ChannelStatusEnabled && !probeState.IsBlocked(model),
 				Priority:  channel.Priority,
 				Weight:    uint(channel.GetWeight()),
 				Tag:       channel.Tag,
@@ -460,20 +508,75 @@ func (channel *Channel) UpdateAbilities(tx *gorm.DB) error {
 	return nil
 }
 
+// UpdateAbilityStatus disables every ability of the channel, or enables the
+// abilities of the models its probe state does not block.
 func UpdateAbilityStatus(channelId int, status bool) error {
-	err := DB.Model(&Ability{}).Where("channel_id = ?", channelId).Select("enabled").Update("enabled", status).Error
+	var err error
+	if status {
+		var channel Channel
+		err = DB.Select("id", "status", "other_info").First(&channel, channelId).Error
+		if err == nil {
+			err = DB.Transaction(func(tx *gorm.DB) error {
+				return syncChannelAbilityStatus(tx, &channel, channelprobe.StateFromOtherInfo(channel.OtherInfo))
+			})
+		}
+	} else {
+		err = DB.Model(&Ability{}).Where("channel_id = ?", channelId).Select("enabled").Update("enabled", false).Error
+	}
 	if err == nil {
 		notify.MarkDirty("ability_status")
 	}
 	return err
 }
 
+// UpdateAbilityStatusByTag is UpdateAbilityStatus for every channel of a tag.
 func UpdateAbilityStatusByTag(tag string, status bool) error {
-	err := DB.Model(&Ability{}).Where("tag = ?", tag).Select("enabled").Update("enabled", status).Error
+	var err error
+	if status {
+		var channels []*Channel
+		err = DB.Select("id", "status", "other_info").Where("tag = ?", tag).Find(&channels).Error
+		if err == nil {
+			err = DB.Transaction(func(tx *gorm.DB) error {
+				for _, channel := range channels {
+					if err := syncChannelAbilityStatus(tx, channel, channelprobe.StateFromOtherInfo(channel.OtherInfo)); err != nil {
+						return err
+					}
+				}
+				return nil
+			})
+		}
+	} else {
+		err = DB.Model(&Ability{}).Where("tag = ?", tag).Select("enabled").Update("enabled", false).Error
+	}
 	if err == nil {
 		notify.MarkDirty("ability_status_tag")
 	}
 	return err
+}
+
+// syncChannelAbilityStatus sets each ability of the channel to whether it may
+// route: the channel is enabled and its probe state does not block the model.
+// Run it inside a transaction; it writes the enabled models before the
+// blocked ones.
+func syncChannelAbilityStatus(tx *gorm.DB, channel *Channel, state channelprobe.State) error {
+	abilities := tx.Model(&Ability{}).Where("channel_id = ?", channel.Id).Select("enabled")
+	if channel.Status != common.ChannelStatusEnabled {
+		return abilities.Update("enabled", false).Error
+	}
+	if err := abilities.Update("enabled", true).Error; err != nil {
+		return err
+	}
+	blocked := make([]string, 0)
+	for modelName := range state.Models {
+		if state.IsBlocked(modelName) {
+			blocked = append(blocked, modelName)
+		}
+	}
+	if len(blocked) == 0 {
+		return nil
+	}
+	return tx.Model(&Ability{}).Where("channel_id = ? AND model IN ?", channel.Id, blocked).
+		Select("enabled").Update("enabled", false).Error
 }
 
 func UpdateAbilityByTag(tag string, newTag *string, priority *int64, weight *uint) error {

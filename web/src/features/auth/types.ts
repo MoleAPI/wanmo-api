@@ -92,6 +92,9 @@ export interface SystemStatus {
   message?: string
   data?: {
     version?: string
+    project_version?: string
+    upstream_version?: string
+    upstream_repo?: string
     system_name?: string
     logo?: string
     github_oauth?: boolean
@@ -141,6 +144,9 @@ export interface SystemStatus {
   }
   // Allow direct access to common properties
   version?: string
+  project_version?: string
+  upstream_version?: string
+  upstream_repo?: string
   system_name?: string
   logo?: string
   github_oauth?: boolean

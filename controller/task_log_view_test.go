@@ -105,17 +105,23 @@ func TestTaskLogDTOReplacesLegacyVideoURLWithAvailabilityFlag(t *testing.T) {
 	assert.Contains(t, string(encoded), "legacy_video_available")
 }
 
-func TestTaskLogDTOKeepsFailureReasonAndDoesNotMarkPluginTaskLegacy(t *testing.T) {
+func TestTaskFailureLogDTOKeepsRawReasonForAdminOnly(t *testing.T) {
 	failed := &model.Task{
 		TaskID:     "task_failed",
 		Platform:   "jimeng",
 		Action:     constant.TaskActionTextToVideo,
 		Status:     model.TaskStatusFailure,
-		FailReason: "provider rejected the request",
+		FailReason: "provider rejected the request at https://provider.internal/?key=sk-private-fragment",
+		Data:       []byte(`{"error":"sk-private-fragment"}`),
 	}
 	failedView := tasksToDto([]*model.Task{failed}, false, common.RoleCommonUser)[0]
-	assert.Equal(t, "provider rejected the request", failedView.FailReason)
+	assert.Equal(t, "The task failed. Please check the request and try again.", failedView.FailReason)
+	assert.Empty(t, failedView.ResultURL)
+	assert.Empty(t, failedView.Data)
 	assert.False(t, failedView.LegacyVideoAvailable)
+	adminView := tasksToDto([]*model.Task{failed}, false, common.RoleAdminUser)[0]
+	assert.Equal(t, failed.FailReason, adminView.FailReason)
+	assert.Equal(t, failed.Data, adminView.Data)
 
 	pluginTask := &model.Task{
 		TaskID:     "task_plugin_video",

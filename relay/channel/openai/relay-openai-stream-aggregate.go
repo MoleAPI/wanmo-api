@@ -2,7 +2,6 @@ package openai
 
 import (
 	"errors"
-	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"net/http"
 	"strings"
 	"time"
@@ -15,6 +14,7 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 
 	"github.com/gin-gonic/gin"
 )
@@ -27,6 +27,7 @@ type choiceAggregator struct {
 	role             string
 	content          strings.Builder
 	reasoningContent strings.Builder
+	reasoningDetails []common.RawMessage
 	finishReason     string
 	// toolCalls maps tool-call index -> accumulated call. Order preserved in
 	// toolCallOrder so output matches the sequence upstream streamed.
@@ -117,6 +118,12 @@ func OaiStreamToJsonHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *h
 			}
 			if s := choice.Delta.GetReasoningContent(); s != "" {
 				agg.reasoningContent.WriteString(s)
+			}
+			if len(choice.Delta.ReasoningDetails) > 0 {
+				var details []common.RawMessage
+				if common.Unmarshal(choice.Delta.ReasoningDetails, &details) == nil {
+					agg.reasoningDetails = append(agg.reasoningDetails, details...)
+				}
 			}
 			if choice.FinishReason != nil && *choice.FinishReason != "" {
 				info.ObserveFinishReason(*choice.FinishReason)
@@ -228,6 +235,9 @@ func OaiStreamToJsonHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *h
 		if agg.reasoningContent.Len() > 0 {
 			rc := agg.reasoningContent.String()
 			msg.ReasoningContent = &rc
+		}
+		if len(agg.reasoningDetails) > 0 {
+			msg.ReasoningDetails, _ = common.Marshal(agg.reasoningDetails)
 		}
 		if len(agg.toolCallOrder) > 0 {
 			toolCalls := make([]dto.ToolCallRequest, 0, len(agg.toolCallOrder))

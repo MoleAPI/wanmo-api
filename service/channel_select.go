@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
+	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -16,6 +18,59 @@ import (
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/gin-gonic/gin"
 )
+
+// TokenPriceCap is the price a key's ceiling turned away, in USD per 1M tokens.
+type TokenPriceCap struct {
+	Input, Output       float64
+	MaxInput, MaxOutput float64
+}
+
+// LaneExceedsTokenPriceCap reports whether serving modelName from group costs more
+// than the key's price ceiling. Per-call priced models have no token price to
+// compare and always pass. The first (cheapest, groups are ordered by price) lane
+// turned away is kept for the error message.
+func LaneExceedsTokenPriceCap(c *gin.Context, group, modelName string) bool {
+	maxIn, _ := common.GetContextKey(c, constant.ContextKeyTokenMaxInputPrice)
+	maxOut, _ := common.GetContextKey(c, constant.ContextKeyTokenMaxOutputPrice)
+	capIn, _ := maxIn.(float64)
+	capOut, _ := maxOut.(float64)
+	if capIn <= 0 && capOut <= 0 {
+		return false
+	}
+	if _, perCall := ratio_setting.GetModelPrice(modelName, false); perCall {
+		return false
+	}
+	modelRatio, ok, _ := ratio_setting.GetModelRatio(modelName)
+	if !ok {
+		return false
+	}
+	input := modelRatio * ratio_setting.GetGroupRatio(group) * 1e6 / common.QuotaPerUnit
+	output := input * ratio_setting.GetCompletionRatio(modelName)
+	if (capIn <= 0 || input <= capIn) && (capOut <= 0 || output <= capOut) {
+		return false
+	}
+	if _, seen := common.GetContextKey(c, constant.ContextKeyTokenPriceCapped); !seen {
+		common.SetContextKey(c, constant.ContextKeyTokenPriceCapped, TokenPriceCap{Input: input, Output: output, MaxInput: capIn, MaxOutput: capOut})
+	}
+	return true
+}
+
+// TokenPriceCapMessage explains a request refused only because every lane that
+// could serve it costs more than the key's price ceiling.
+func TokenPriceCapMessage(c *gin.Context, modelName string) (string, bool) {
+	capped, ok := common.GetContextKeyType[TokenPriceCap](c, constant.ContextKeyTokenPriceCapped)
+	if !ok {
+		return "", false
+	}
+	var limit []string
+	if capped.MaxInput > 0 {
+		limit = append(limit, fmt.Sprintf("$%g input", capped.MaxInput))
+	}
+	if capped.MaxOutput > 0 {
+		limit = append(limit, fmt.Sprintf("$%g output", capped.MaxOutput))
+	}
+	return fmt.Sprintf("Your API key's price limit blocked this request and nothing was charged. The cheapest available provider for %q costs $%.2f input / $%.2f output per 1M tokens, above your limit of %s per 1M tokens. Raise or clear the limit in your key settings to use it.", modelName, capped.Input, capped.Output, strings.Join(limit, " / ")), true
+}
 
 func GetChannelConstraints(c *gin.Context) *dto.ChannelConstraints {
 	if c == nil {
@@ -124,6 +179,7 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam, skipIDs ...map[int]bool) 
 	userGroup := common.GetContextKeyString(param.Ctx, constant.ContextKeyUserGroup)
 	filters := GetChannelConstraints(param.Ctx).Filters
 	affinityRetryOffset := param.Ctx.GetInt(ginKeyChannelAffinityRetryOffset)
+	common.SetContextKey(param.Ctx, constant.ContextKeyChannelFilteredBy, dto.ChannelFilterKind(""))
 
 	// A composite pinned group ("vip,discount") behaves like a scoped auto:
 	// iterate only the pinned groups, cheapest ratio first.
@@ -144,6 +200,8 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam, skipIDs ...map[int]bool) 
 			}
 		}
 
+		sawClientFiltered := false
+		sawEligibleCandidate := false
 		for i := startGroupIndex; i < len(autoGroups); i++ {
 			autoGroup := autoGroups[i]
 			// Calculate priorityRetry for current group
@@ -156,19 +214,30 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam, skipIDs ...map[int]bool) 
 			priorityRetry := max(groupRetry-affinityRetryOffset, 0)
 			logger.LogDebug(param.Ctx, "Auto selecting group: %s, priorityRetry: %d", autoGroup, priorityRetry)
 
-			channel, _ = model.GetRandomSatisfiedChannel(
+			var emptiedBy dto.ChannelFilterKind
+			var hadEligible bool
+			channel, emptiedBy, hadEligible, _ = model.GetRandomSatisfiedChannelWithReason(
 				autoGroup,
 				param.ModelName,
 				priorityRetry,
 				filters,
 				skipIDs...,
 			)
+			if emptiedBy == dto.FilterClientProfile {
+				sawClientFiltered = true
+			}
+			if hadEligible {
+				sawEligibleCandidate = true
+			}
+			if channel != nil && LaneExceedsTokenPriceCap(param.Ctx, autoGroup, param.ModelName) {
+				channel = nil
+			}
 			if channel != nil && param.TokenGroup == "auto" && common.AutoGroupFailoverMaxRatio > 0 {
-				ratio := ratio_setting.GetGroupRatio(autoGroup)
+				ratio := GetUserGroupRatio(userGroup, autoGroup)
 				anchor, anchored := common.GetContextKey(param.Ctx, constant.ContextKeyAutoGroupAnchorRatio)
 				if !anchored {
 					common.SetContextKey(param.Ctx, constant.ContextKeyAutoGroupAnchorRatio, ratio)
-				} else if a, ok := anchor.(float64); ok && a > 0 && ratio > a*common.AutoGroupFailoverMaxRatio {
+				} else if a, ok := anchor.(float64); ok && a >= 0 && ratio > a*common.AutoGroupFailoverMaxRatio {
 					common.SetContextKey(param.Ctx, constant.ContextKeyAutoGroupPriceCapped, true)
 					channel = nil
 				}
@@ -212,8 +281,12 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam, skipIDs ...map[int]bool) 
 			}
 			break
 		}
+		if channel == nil && sawClientFiltered && !sawEligibleCandidate {
+			common.SetContextKey(param.Ctx, constant.ContextKeyChannelFilteredBy, dto.FilterClientProfile)
+		}
 	} else {
-		channel, err = model.GetRandomSatisfiedChannel(
+		var emptiedBy dto.ChannelFilterKind
+		channel, emptiedBy, _, err = model.GetRandomSatisfiedChannelWithReason(
 			param.TokenGroup,
 			param.ModelName,
 			max(param.GetRetry()-affinityRetryOffset, 0),
@@ -222,6 +295,15 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam, skipIDs ...map[int]bool) 
 		)
 		if err != nil {
 			return nil, param.TokenGroup, err
+		}
+		if channel == nil && emptiedBy == dto.FilterClientProfile {
+			common.SetContextKey(param.Ctx, constant.ContextKeyChannelFilteredBy, dto.FilterClientProfile)
+		}
+		if channel != nil && LaneExceedsTokenPriceCap(param.Ctx, param.TokenGroup, param.ModelName) {
+			channel = nil
+		}
+		if channel != nil && slices.Contains(RequestBlockedGroups(param.Ctx), param.TokenGroup) {
+			channel = nil
 		}
 	}
 	return channel, selectGroup, nil
@@ -332,6 +414,12 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 			return nil, "", pinnedChannelUnavailable(pin, http.StatusForbidden, i18n.MsgDistributorChannelDisabled)
 		}
 		if ok, kind := model.ChannelSatisfiesFilters(channel, modelName, constraints.Filters); !ok {
+			if kind == dto.FilterClientProfile {
+				return nil, "", &ChannelSelectError{
+					StatusCode: http.StatusForbidden, Code: types.ErrorCodeClientNotAllowed, Message: dto.ClientNotAllowedMessage,
+					FilterKind: kind, Channel: channel,
+				}
+			}
 			return nil, "", &ChannelSelectError{
 				StatusCode: http.StatusBadRequest, Code: types.ErrorCode(kind), MessageID: i18n.MsgDistributorNoAvailableChannel,
 				Params:     map[string]any{"Group": common.GetContextKeyString(c, constant.ContextKeyUsingGroup), "Model": modelName},
@@ -356,16 +444,21 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 				if usingGroup == "auto" {
 					userGroup := common.GetContextKeyString(c, constant.ContextKeyUserGroup)
 					for _, g := range GetRequestAutoGroups(c, userGroup) {
-						if model.IsChannelEnabledForGroupModel(g, modelName, preferred.Id) {
+						if model.IsChannelEnabledForGroupModel(g, modelName, preferred.Id) && !LaneExceedsTokenPriceCap(c, g, modelName) {
 							selectGroup = g
 							common.SetContextKey(c, constant.ContextKeyAutoGroup, g)
+							if common.AutoGroupFailoverMaxRatio > 0 {
+								if _, anchored := common.GetContextKey(c, constant.ContextKeyAutoGroupAnchorRatio); !anchored {
+									common.SetContextKey(c, constant.ContextKeyAutoGroupAnchorRatio, GetUserGroupRatio(userGroup, g))
+								}
+							}
 							channel = preferred
 							affinityUsable = true
 							MarkChannelAffinityUsed(c, g, preferred.Id)
 							break
 						}
 					}
-				} else if model.IsChannelEnabledForGroupModel(usingGroup, modelName, preferred.Id) {
+				} else if model.IsChannelEnabledForGroupModel(usingGroup, modelName, preferred.Id) && !LaneExceedsTokenPriceCap(c, usingGroup, modelName) {
 					channel = preferred
 					selectGroup = usingGroup
 					affinityUsable = true
@@ -395,6 +488,12 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 			}
 		}
 		if channel == nil {
+			if filteredBy, _ := common.GetContextKeyType[dto.ChannelFilterKind](c, constant.ContextKeyChannelFilteredBy); filteredBy == dto.FilterClientProfile {
+				return nil, selectGroup, &ChannelSelectError{
+					StatusCode: http.StatusForbidden, Code: types.ErrorCodeClientNotAllowed, Message: dto.ClientNotAllowedMessage,
+					FilterKind: dto.FilterClientProfile,
+				}
+			}
 			return nil, selectGroup, &ChannelSelectError{
 				StatusCode: http.StatusServiceUnavailable, Code: types.ErrorCodeModelNotFound, MessageID: i18n.MsgDistributorNoAvailableChannel,
 				Params: map[string]any{"Group": usingGroup, "Model": modelName}, NoAvailableChannel: true,
@@ -402,6 +501,12 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 		}
 	}
 	if ok, kind := model.ChannelSatisfiesFilters(channel, modelName, constraints.Filters); !ok {
+		if kind == dto.FilterClientProfile {
+			return nil, selectGroup, &ChannelSelectError{
+				StatusCode: http.StatusForbidden, Code: types.ErrorCodeClientNotAllowed, Message: dto.ClientNotAllowedMessage,
+				FilterKind: kind, Channel: channel,
+			}
+		}
 		return nil, selectGroup, &ChannelSelectError{
 			StatusCode: http.StatusServiceUnavailable, Code: types.ErrorCodeModelNotFound, MessageID: i18n.MsgDistributorNoAvailableChannel,
 			Params:     map[string]any{"Group": common.GetContextKeyString(c, constant.ContextKeyUsingGroup), "Model": modelName},

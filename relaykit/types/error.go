@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"slices"
 	"strings"
 
 	kitutil "github.com/QuantumNous/new-api/relaykit/relayconvert/kitutil"
@@ -72,6 +73,7 @@ const (
 	ErrorCodeReadRequestBodyFailed ErrorCode = "read_request_body_failed"
 	ErrorCodeConvertRequestFailed  ErrorCode = "convert_request_failed"
 	ErrorCodeAccessDenied          ErrorCode = "access_denied"
+	ErrorCodeClientNotAllowed      ErrorCode = "client_not_allowed"
 
 	// request error
 	ErrorCodeBadRequestBody ErrorCode = "bad_request_body"
@@ -112,6 +114,8 @@ type NewAPIError struct {
 	errorCode       ErrorCode
 	StatusCode      int
 	Metadata        json.RawMessage
+	publicError     *OpenAIError
+	publicStatus    int
 }
 
 // Unwrap enables errors.Is / errors.As to work with NewAPIError by exposing the underlying error.
@@ -170,8 +174,49 @@ func (e *NewAPIError) MaskSensitiveError(upstreamURLs ...string) string {
 	if e.Err == nil {
 		return string(e.errorCode)
 	}
-	errStr := e.Err.Error()
-	return kitutil.MaskSensitiveInfo(errStr, upstreamURLs...)
+	return e.publicMessage(e.Err.Error(), upstreamURLs)
+}
+
+func (e *NewAPIError) publicMessage(message string, upstreamURLs []string) string {
+	if kitutil.IsNetworkError(e.Err) || kitutil.PublicErrorText(message) != message {
+		return kitutil.NetworkErrorMessage
+	}
+	// Providers can put the address and port in separate metadata fields.
+	// WithOpenAIError also includes that metadata in the formatted message.
+	if len(e.Metadata) != 0 {
+		var detail any
+		if kitutil.Unmarshal(e.Metadata, &detail) != nil || containsNetworkErrorDetail(detail) {
+			return kitutil.NetworkErrorMessage
+		}
+	}
+	if e.errorCode == ErrorCodeCountTokenFailed {
+		return message
+	}
+	return kitutil.MaskSensitiveInfo(message, upstreamURLs...)
+}
+
+func containsNetworkErrorDetail(detail any) bool {
+	switch value := detail.(type) {
+	case string:
+		return kitutil.PublicErrorText(value) != value
+	case []any:
+		for _, item := range value {
+			if containsNetworkErrorDetail(item) {
+				return true
+			}
+		}
+	case map[string]any:
+		for key, item := range value {
+			switch strings.ToLower(key) {
+			case "ip", "hostname", "host", "address", "port":
+				return true
+			}
+			if containsNetworkErrorDetail(item) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (e *NewAPIError) MaskSensitiveErrorWithStatusCode(upstreamURLs ...string) string {
@@ -192,9 +237,26 @@ func (e *NewAPIError) SetMessage(message string) {
 	e.Err = errors.New(message)
 }
 
+// SetPublicError sets the client response without changing the error used for routing and logs.
+func (e *NewAPIError) SetPublicError(statusCode int, publicError OpenAIError) {
+	publicError.Metadata = nil
+	e.publicError = &publicError
+	e.publicStatus = statusCode
+}
+
+func (e *NewAPIError) PublicStatusCode() int {
+	if e.publicStatus != 0 {
+		return e.publicStatus
+	}
+	return e.StatusCode
+}
+
 // ToOpenAIError masks the upstream addresses in the message; pass those of the
 // channel that produced the error, or none when no channel did.
 func (e *NewAPIError) ToOpenAIError(upstreamURLs ...string) OpenAIError {
+	if e.publicError != nil {
+		return *e.publicError
+	}
 	var result OpenAIError
 	switch e.errorType {
 	case ErrorTypeOpenAIError:
@@ -223,10 +285,22 @@ func (e *NewAPIError) ToOpenAIError(upstreamURLs ...string) OpenAIError {
 			Code:    e.errorCode,
 		}
 	}
-	result.Message = kitutil.MaskSensitiveInfo(result.Message, upstreamURLs...)
+	result.Message = e.publicMessage(result.Message, upstreamURLs)
 	// The message already carries the upstream metadata, masked; the raw copy
-	// named the relay behind the channel and its unmasked links.
+	// named the relay behind the channel and its unmarked links.
 	result.Metadata = nil
+	if result.Message == kitutil.NetworkErrorMessage {
+		result.Param = ""
+	}
+	if kitutil.PublicErrorText(result.Param) != result.Param {
+		result.Param = ""
+	}
+	if kitutil.PublicErrorText(result.Type) != result.Type {
+		result.Type = string(ErrorTypeUpstreamError)
+	}
+	if code := fmt.Sprint(result.Code); kitutil.PublicErrorText(code) != code || containsNetworkErrorDetail(result.Code) {
+		result.Code = ErrorCodeBadResponseStatusCode
+	}
 	if result.Message == "" {
 		result.Message = string(e.errorType)
 	}
@@ -235,6 +309,20 @@ func (e *NewAPIError) ToOpenAIError(upstreamURLs ...string) OpenAIError {
 
 // ToClaudeError masks the upstream addresses like ToOpenAIError.
 func (e *NewAPIError) ToClaudeError(upstreamURLs ...string) ClaudeError {
+	if e.publicError != nil {
+		errorType := e.publicError.Type
+		switch e.publicStatus {
+		case http.StatusServiceUnavailable:
+			errorType = "overloaded_error"
+		case http.StatusNotFound:
+			errorType = "not_found_error"
+		default:
+			if e.publicStatus >= http.StatusInternalServerError {
+				errorType = "api_error"
+			}
+		}
+		return ClaudeError{Message: e.publicError.Message, Type: errorType}
+	}
 	var result ClaudeError
 	switch e.errorType {
 	case ErrorTypeOpenAIError:
@@ -242,6 +330,9 @@ func (e *NewAPIError) ToClaudeError(upstreamURLs ...string) ClaudeError {
 			result = ClaudeError{
 				Message: e.Error(),
 				Type:    fmt.Sprintf("%v", openAIError.Code),
+			}
+			if containsNetworkErrorDetail(openAIError.Code) {
+				result.Type = string(ErrorTypeUpstreamError)
 			}
 		}
 	case ErrorTypeClaudeError:
@@ -254,7 +345,10 @@ func (e *NewAPIError) ToClaudeError(upstreamURLs ...string) ClaudeError {
 			Type:    string(e.errorType),
 		}
 	}
-	result.Message = kitutil.MaskSensitiveInfo(result.Message, upstreamURLs...)
+	result.Message = e.publicMessage(result.Message, upstreamURLs)
+	if kitutil.PublicErrorText(result.Type) != result.Type {
+		result.Type = string(ErrorTypeUpstreamError)
+	}
 	if result.Message == "" {
 		result.Message = string(e.errorType)
 	}
@@ -901,4 +995,53 @@ func openRouterErrorDetail(metadata json.RawMessage) string {
 		return detail
 	}
 	return meta.ProviderName + ": " + detail
+}
+
+// imageInputClientErrorStatusCodes are the statuses an upstream uses when it
+// refuses an image the client attached. The same text under a 5xx is the
+// upstream failing, not the request, so the markers only count under these.
+var imageInputClientErrorStatusCodes = []int{
+	http.StatusBadRequest,            // 400
+	http.StatusRequestEntityTooLarge, // 413
+	http.StatusUnprocessableEntity,   // 422
+}
+
+// imageInputClientErrorMarkers name an attached image the upstream cannot
+// take: its size, dimensions or format. Every sibling receives the same image,
+// so none of these is a fault of the channel, key or model that answered.
+var imageInputClientErrorMarkers = []string{
+	"image dimensions",
+	"unsupported image",
+	"invalid image",
+	"image too large",
+}
+
+// gifInputClientErrorMarkers pair with "gif": a GIF whose frames or size the
+// upstream refuses ("GIF frame size exceeds limit").
+var gifInputClientErrorMarkers = []string{"frame", "size", "exceed"}
+
+// IsImageInputClientError reports an upstream refusal of an image or GIF the
+// client attached (dimensions, size, frames or format) under 400, 413 or 422.
+func IsImageInputClientError(err *NewAPIError) bool {
+	if err == nil || err.errorType == ErrorTypeNewAPIError {
+		return false
+	}
+	if !slices.Contains(imageInputClientErrorStatusCodes, err.StatusCode) {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	for _, marker := range imageInputClientErrorMarkers {
+		if strings.Contains(msg, marker) {
+			return true
+		}
+	}
+	if !strings.Contains(msg, "gif") {
+		return false
+	}
+	for _, marker := range gifInputClientErrorMarkers {
+		if strings.Contains(msg, marker) {
+			return true
+		}
+	}
+	return false
 }

@@ -11,6 +11,10 @@ func isPaymentComplianceConfirmed() bool {
 	return operation_setting.IsPaymentComplianceConfirmed()
 }
 
+func isLanTuTopUpEnabled() bool {
+	return isPaymentComplianceConfirmed() && setting.LantuEnabled && getLanTuConfig() != nil
+}
+
 func isStripeTopUpEnabled() bool {
 	if !isPaymentComplianceConfirmed() {
 		return false
@@ -106,7 +110,7 @@ func isEpayTopUpEnabled() bool {
 }
 
 func isEpayWebhookConfigured() bool {
-	if strings.TrimSpace(operation_setting.PayAddress) == "" || strings.TrimSpace(operation_setting.EpayId) == "" {
+	if !validHostedPaymentURL(operation_setting.PayAddress) || strings.TrimSpace(operation_setting.EpayId) == "" {
 		return false
 	}
 	if paymentSetting := operation_setting.GetPaymentSetting(); paymentSetting.EpaySignType == operation_setting.EpaySignTypeRSA {

@@ -27,6 +27,7 @@ import { Label } from '@/components/ui/label'
 export function AccessTokenDialog(props: {
   token: string
   onClose: () => void
+  onRevokeOld?: () => void
 }) {
   const { t } = useTranslation()
   return (
@@ -39,7 +40,16 @@ export function AccessTokenDialog(props: {
       description={t('Copy this token now. It will not be shown again.')}
       contentClassName='sm:max-w-md'
       contentHeight='auto'
-      footer={<Button onClick={props.onClose}>{t('Close')}</Button>}
+      footer={
+        <>
+          {props.onRevokeOld && (
+            <Button variant='outline' onClick={props.onRevokeOld}>
+              {t('Revoke old token')}
+            </Button>
+          )}
+          <Button onClick={props.onClose}>{t('Close')}</Button>
+        </>
+      }
     >
       <div className='space-y-2 py-2'>
         <Label htmlFor='generated-access-token'>{t('Token')}</Label>

@@ -2,8 +2,10 @@ package common
 
 import (
 	"bytes"
+	stdjson "encoding/json"
 	"errors"
 	"io"
+	"unicode/utf8"
 
 	"github.com/MoeForge/moego/json"
 	kitutil "github.com/QuantumNous/new-api/relaykit/relayconvert/kitutil"
@@ -58,6 +60,42 @@ func UnmarshalJsonStr(data string, v any) error {
 	return kitutil.UnmarshalJsonStr(data, v)
 }
 
+// UnmarshalUniqueObject rejects duplicate decoded keys instead of silently choosing a value.
+func UnmarshalUniqueObject(data []byte) (map[string]RawMessage, error) {
+	if !utf8.Valid(data) {
+		return nil, errors.New("invalid UTF-8 JSON")
+	}
+	decoder := stdjson.NewDecoder(bytes.NewReader(data))
+	start, err := decoder.Token()
+	if err != nil || start != stdjson.Delim('{') {
+		return nil, errors.New("expected a JSON object")
+	}
+	fields := make(map[string]RawMessage)
+	for decoder.More() {
+		key, err := decoder.Token()
+		if err != nil {
+			return nil, err
+		}
+		name, ok := key.(string)
+		if _, exists := fields[name]; !ok || exists {
+			return nil, errors.New("duplicate JSON key")
+		}
+		var value RawMessage
+		if err := decoder.Decode(&value); err != nil {
+			return nil, err
+		}
+		fields[name] = value
+	}
+	if _, err := decoder.Token(); err != nil {
+		return nil, err
+	}
+	var extra RawMessage
+	if decoder.Decode(&extra) != io.EOF {
+		return nil, errors.New("expected one JSON object")
+	}
+	return fields, nil
+}
+
 func DecodeJson(reader io.Reader, v any) error {
 	return kitutil.DecodeJson(reader, v)
 }
@@ -93,6 +131,28 @@ func DecodeJsonWithValidation(reader io.Reader, v any) error {
 
 func Marshal(v any) ([]byte, error) {
 	return kitutil.Marshal(v)
+}
+
+// CanonicalPaymentJSON preserves numbers and encodes sorted object keys without
+// HTML escaping to match NowPayments' signed payload format.
+func CanonicalPaymentJSON(data []byte) ([]byte, error) {
+	var object map[string]any
+	decoder := stdjson.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	if err := decoder.Decode(&object); err != nil {
+		return nil, err
+	}
+	var extra any
+	if object == nil || decoder.Decode(&extra) != io.EOF {
+		return nil, errors.New("expected one JSON object")
+	}
+	var output bytes.Buffer
+	encoder := stdjson.NewEncoder(&output)
+	encoder.SetEscapeHTML(false)
+	if err := encoder.Encode(object); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSuffix(output.Bytes(), []byte("\n")), nil
 }
 
 func IndentJson(data []byte) ([]byte, error) {

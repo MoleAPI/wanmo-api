@@ -4,8 +4,8 @@ import (
 	"encoding/base64"
 	"fmt"
 	"net/http"
-	"sort"
 	"slices"
+	"sort"
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
@@ -288,8 +288,13 @@ func appendStreamStatus(relayInfo *relaycommon.RelayInfo, other *model.LogOther)
 	}
 	ss := relayInfo.StreamStatus
 	status := "ok"
-	if !ss.IsNormalEnd() || ss.HasErrors() || ss.ResponseFailed() {
+	emptyFailure := ss.EndedWithoutEvent()
+	if !ss.IsNormalEnd() || ss.HasErrors() || ss.ResponseFailed() || emptyFailure {
 		status = "error"
+	}
+	if emptyFailure {
+		// Charged on a channel that bills streams without output.
+		other.SetPublic("empty_failure", true)
 	}
 	streamInfo := map[string]any{
 		"status":     status,
@@ -299,13 +304,13 @@ func appendStreamStatus(relayInfo *relaycommon.RelayInfo, other *model.LogOther)
 		streamInfo["response_status"] = outcome
 	}
 	if ss.EndError != nil {
-		streamInfo["end_error"] = ss.EndError.Error()
+		streamInfo["end_error"] = common.PublicError(ss.EndError).Error()
 	}
 	if ss.ErrorCount > 0 {
 		streamInfo["error_count"] = ss.ErrorCount
 		messages := make([]string, 0, len(ss.Errors))
 		for _, e := range ss.Errors {
-			messages = append(messages, e.Message)
+			messages = append(messages, common.PublicErrorText(e.Message))
 		}
 		streamInfo["errors"] = messages
 	}
@@ -324,6 +329,13 @@ func appendBillingInfo(relayInfo *relaycommon.RelayInfo, other *model.LogOther) 
 		other.SetPublic("billing_preference", relayInfo.UserSetting.BillingPreference)
 	}
 	if relayInfo.BillingSource == "subscription" {
+		var funding model.SubscriptionPreConsumeRecord
+		if relayInfo.RequestId != "" {
+			if err := model.DB.Select("wallet_consumed").Where("request_id = ? AND user_subscription_id = ?", relayInfo.RequestId, relayInfo.SubscriptionId).Find(&funding).Error; err != nil {
+				other.SetAdmin("subscription_funding_unavailable", true)
+			}
+		}
+
 		if relayInfo.SubscriptionId != 0 {
 			other.SetPublic("subscription_id", relayInfo.SubscriptionId)
 		}
@@ -332,7 +344,7 @@ func appendBillingInfo(relayInfo *relaycommon.RelayInfo, other *model.LogOther) 
 		}
 		// post_delta: settlement delta applied after actual usage is known (can be negative for refund)
 		if relayInfo.SubscriptionPostDelta != 0 {
-			other.SetPublic("subscription_post_delta", relayInfo.SubscriptionPostDelta)
+			other.SetPublic("subscription_post_delta", relayInfo.SubscriptionPostDelta-funding.WalletConsumed)
 		}
 		if relayInfo.SubscriptionPlanId != 0 {
 			other.SetPublic("subscription_plan_id", relayInfo.SubscriptionPlanId)
@@ -341,8 +353,8 @@ func appendBillingInfo(relayInfo *relaycommon.RelayInfo, other *model.LogOther) 
 			other.SetPublic("subscription_plan_title", relayInfo.SubscriptionPlanTitle)
 		}
 		// Compute "this request" subscription consumed + remaining
-		consumed := relayInfo.SubscriptionPreConsumed + relayInfo.SubscriptionPostDelta
-		usedFinal := relayInfo.SubscriptionAmountUsedAfterPreConsume + relayInfo.SubscriptionPostDelta
+		consumed := relayInfo.SubscriptionPreConsumed + relayInfo.SubscriptionPostDelta - funding.WalletConsumed
+		usedFinal := relayInfo.SubscriptionAmountUsedAfterPreConsume + relayInfo.SubscriptionPostDelta - funding.WalletConsumed
 		if consumed < 0 {
 			consumed = 0
 		}
@@ -358,8 +370,7 @@ func appendBillingInfo(relayInfo *relaycommon.RelayInfo, other *model.LogOther) 
 		if consumed > 0 {
 			other.SetPublic("subscription_consumed", consumed)
 		}
-		// Wallet quota is not deducted when billed from subscription.
-		other.SetPublic("wallet_quota_deducted", 0)
+		other.SetPublic("wallet_quota_deducted", funding.WalletConsumed)
 	}
 }
 

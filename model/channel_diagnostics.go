@@ -21,6 +21,27 @@ const (
 	ChannelStatusTriggerBalance       = "balance"
 )
 
+// Trigger sources of a model-scope diagnostic row (Scope ==
+// ChannelDiagnosticScopeModel).
+const (
+	ModelTriggerSuspect       = "model_suspect"
+	ModelTriggerAutoPause     = "model_auto_pause"
+	ModelTriggerAutoRecover   = "model_auto_recover"
+	ModelTriggerManualDisable = "model_manual_disable"
+	ModelTriggerManualEnable  = "model_manual_enable"
+	ModelTriggerClearAuto     = "model_clear_auto"
+	ModelTriggerManualRetest  = "model_manual_retest"
+	ModelTriggerEscalated     = "model_escalated"
+)
+
+// What a diagnostic row is about. An empty scope is a row written before the
+// column existed and reads as channel.
+const (
+	ChannelDiagnosticScopeChannel = "channel"
+	ChannelDiagnosticScopeKey     = "key"
+	ChannelDiagnosticScopeModel   = "model"
+)
+
 // ChannelDiagnostic holds two kinds of row for one channel, distinguished by
 // ProbeOnly:
 //   - a status TRANSITION (ProbeOnly=false): one append-only row per enable<->disable
@@ -60,6 +81,17 @@ type ChannelDiagnostic struct {
 	// 0 for normal transition rows (they are point-in-time, use CreatedAt).
 	FirstSeenAt int64 `json:"first_seen_at"`
 	CreatedAt   int64 `json:"created_at" gorm:"bigint;index:idx_cd_created_channel,priority:1"`
+	// Scope is channel, key or model. Model rows are probe-only, so every
+	// transition and uptime query skips them already; the channel queries that
+	// read probe-only rows filter them out with channelScopeRows. No default
+	// tag: an empty value (rows from before the column) means channel.
+	Scope string `json:"scope" gorm:"type:varchar(16)"`
+}
+
+// channelScopeRows keeps the rows about the channel itself, written before
+// or after the scope column existed.
+func channelScopeRows(db *gorm.DB) *gorm.DB {
+	return db.Where("(scope IS NULL OR scope = ? OR scope = ?)", "", ChannelDiagnosticScopeChannel)
 }
 
 func (ChannelDiagnostic) TableName() string {
@@ -99,7 +131,7 @@ func ParseStatusReason(reason string) (int, string) {
 // row.
 func lastDiagnosticCreatedAt(channelId int) int64 {
 	var ts int64
-	DB.Model(&ChannelDiagnostic{}).
+	channelScopeRows(DB.Model(&ChannelDiagnostic{})).
 		Where("channel_id = ?", channelId).
 		Order("created_at DESC").
 		Limit(1).
@@ -176,6 +208,48 @@ func RecordChannelProbeFailure(channel *Channel, statusCode int, errorCode, reas
 	gopool.Go(func() { upsertChannelProbeFailure(row) })
 }
 
+// RecordModelDiagnostic writes one model-scope row: a model of the channel
+// paused, recovered, was disabled or enabled by an operator, or would have
+// paused while the breaker only observes. The row is probe-only and the
+// channel status stays in from/to, so channel transition analytics never
+// count it. Each event is its own row; they are rare by construction.
+func RecordModelDiagnostic(channel *Channel, modelName, triggerSource, reason string, statusCode int, errorCode string) {
+	if channel == nil || DB == nil {
+		return
+	}
+	baseURL := ""
+	if channel.BaseURL != nil {
+		baseURL = *channel.BaseURL
+	}
+	if len(errorCode) > 64 {
+		errorCode = errorCode[:64]
+	}
+	now := common.GetTimestamp()
+	row := &ChannelDiagnostic{
+		ChannelId:       channel.Id,
+		ChannelName:     channel.Name,
+		BaseURL:         baseURL,
+		FromStatus:      channel.Status,
+		ToStatus:        channel.Status,
+		StatusReason:    reason,
+		StatusCode:      statusCode,
+		ErrorCode:       errorCode,
+		ModelName:       modelName,
+		TriggerSource:   triggerSource,
+		ProbeOnly:       true,
+		OccurrenceCount: 1,
+		FirstSeenAt:     now,
+		CreatedAt:       now,
+		// SecondsInPrevStatus describes channel transitions; a model row
+		// leaves it unset and InsertChannelDiagnostic would fill it, so the
+		// row is created directly.
+		Scope: ChannelDiagnosticScopeModel,
+	}
+	if err := DB.Create(row).Error; err != nil {
+		common.SysLog("failed to insert model diagnostic: " + err.Error())
+	}
+}
+
 // upsertChannelProbeFailure is the synchronous core of RecordChannelProbeFailure:
 // bump the matching probe-only row's occurrence_count if one exists for the same
 // stable (status_code, error_code) signature, else insert a fresh one. Split out so
@@ -183,7 +257,7 @@ func RecordChannelProbeFailure(channel *Channel, statusCode int, errorCode, reas
 func upsertChannelProbeFailure(row *ChannelDiagnostic) {
 	now := common.GetTimestamp()
 	var existing ChannelDiagnostic
-	err := DB.Where(
+	err := channelScopeRows(DB).Where(
 		"channel_id = ? AND probe_only = ? AND status_code = ? AND error_code = ?",
 		row.ChannelId, true, row.StatusCode, row.ErrorCode,
 	).Order("created_at DESC, id DESC").Limit(1).Find(&existing).Error
@@ -360,6 +434,7 @@ type ChannelDiagnosticFilter struct {
 	ModelName      string
 	Keyword        string
 	RowType        string // "" = all, "transitions" = real flips, "probe" = probe failures
+	Scope          string // "" = all, "channel" (also rows from before the column), "key", "model"
 	StartTimestamp int64
 	EndTimestamp   int64
 	SortBy         string
@@ -375,6 +450,13 @@ func (f ChannelDiagnosticFilter) apply(db *gorm.DB) *gorm.DB {
 		db = db.Where("probe_only = ?", false)
 	case "probe":
 		db = db.Where("probe_only = ?", true)
+	}
+	switch f.Scope {
+	case "":
+	case ChannelDiagnosticScopeChannel:
+		db = channelScopeRows(db)
+	default:
+		db = db.Where("scope = ?", f.Scope)
 	}
 	if f.ToStatus != 0 {
 		db = db.Where("to_status = ?", f.ToStatus)
@@ -527,10 +609,10 @@ type GroupUptimeRow struct {
 // span), joined through abilities so a channel's history counts toward every
 // group that publishes it.
 //
-// A group with no transitions in the window is absent from the result rather
-// than 0: silence means "never flipped", which is 100%, and the caller defaults
-// it. Deliberately omits the per-row last_to_status lookup that
-// ChannelDiagnosticStats does, since that is an N+1 and nothing here needs it.
+// Transitions only cover the span BEFORE each flip, so every serving channel also
+// adds its trailing span, from its last transition in the window (or the window
+// start) to now, in its current status. A channel that never flipped therefore
+// counts the whole window, up when enabled and down when disabled.
 func GroupUptimeForModel(modelName string, since int64) (map[string]float64, error) {
 	enabled := common.ChannelStatusEnabled
 	autoDis := common.ChannelStatusAutoDisabled
@@ -553,16 +635,64 @@ func GroupUptimeForModel(modelName string, since int64) (map[string]float64, err
 		return nil, err
 	}
 
-	out := make(map[string]float64, len(rows))
+	var lanes []*groupLaneState
+	err = DB.Table("abilities AS a").
+		Select(`
+			a.`+commonGroupCol+` AS `+commonGroupCol+`,
+			a.channel_id AS channel_id,
+			c.status AS status,
+			COALESCE(MAX(d.created_at), 0) AS last_at
+		`).
+		Joins("JOIN channels AS c ON c.id = a.channel_id").
+		Joins("LEFT JOIN channel_diagnostics AS d ON d.channel_id = a.channel_id AND d.created_at >= ? AND d.probe_only = ?", since, false).
+		Where("a.model = ?", modelName).
+		Group("a." + commonGroupCol + ", a.channel_id, c.status").
+		Scan(&lanes).Error
+	if err != nil {
+		return nil, err
+	}
+
+	up := make(map[string]int64, len(lanes))
+	down := make(map[string]int64, len(lanes))
 	for _, r := range rows {
-		total := r.SecondsUp + r.SecondsDown
-		if total <= 0 {
-			out[r.Group] = 100
+		up[r.Group] += r.SecondsUp
+		down[r.Group] += r.SecondsDown
+	}
+	now := common.GetTimestamp()
+	for _, l := range lanes {
+		span := now - max(since, l.LastAt)
+		if span <= 0 {
 			continue
 		}
-		out[r.Group] = float64(r.SecondsUp) * 100 / float64(total)
+		if l.Status == enabled {
+			up[l.Group] += span
+		} else {
+			down[l.Group] += span
+		}
+	}
+
+	out := make(map[string]float64, len(up)+len(down))
+	for group := range up {
+		out[group] = uptimePercent(up[group], down[group])
+	}
+	for group := range down {
+		out[group] = uptimePercent(up[group], down[group])
 	}
 	return out, nil
+}
+
+type groupLaneState struct {
+	Group     string `gorm:"column:group"`
+	ChannelId int    `gorm:"column:channel_id"`
+	Status    int    `gorm:"column:status"`
+	LastAt    int64  `gorm:"column:last_at"`
+}
+
+func uptimePercent(up, down int64) float64 {
+	if up+down <= 0 {
+		return 100
+	}
+	return float64(up) * 100 / float64(up+down)
 }
 
 func sortDiagnosticStatRows(rows []*ChannelDiagnosticStatRow, orderBy string) {
@@ -625,4 +755,26 @@ func ChannelIdsWithRecentTransition(since int64) map[int]bool {
 		out[id] = true
 	}
 	return out
+}
+
+// LatestTransitionTriggers maps each of the channels to the trigger source of
+// its most recent status transition. Channels with none are absent.
+func LatestTransitionTriggers(channelIds []int) (map[int]string, error) {
+	out := make(map[int]string, len(channelIds))
+	if len(channelIds) == 0 {
+		return out, nil
+	}
+	latest := DB.Model(&ChannelDiagnostic{}).Select("MAX(id)").
+		Where("probe_only = ? AND channel_id IN ?", false, channelIds).Group("channel_id")
+	var rows []struct {
+		ChannelId     int
+		TriggerSource string
+	}
+	if err := DB.Model(&ChannelDiagnostic{}).Select("channel_id", "trigger_source").Where("id IN (?)", latest).Scan(&rows).Error; err != nil {
+		return nil, err
+	}
+	for _, row := range rows {
+		out[row.ChannelId] = row.TriggerSource
+	}
+	return out, nil
 }

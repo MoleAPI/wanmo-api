@@ -1,7 +1,6 @@
 package controller
 
 import (
-	"strings"
 	"testing"
 
 	"github.com/QuantumNous/new-api/constant"
@@ -40,6 +39,35 @@ func TestCatalogModality(t *testing.T) {
 		gotType, gotChat := catalogModality(model.Pricing{}, dto.ModelMetadata{OutputModalities: c.modalites})
 		assert.Equal(t, c.wantType, gotType, c.name)
 		assert.Equal(t, c.wantChat, gotChat, c.name)
+	}
+}
+
+func TestCatalogModalityInfersMissingMetadataFromModelName(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		want string
+	}{
+		{"veo-3", "video"}, {"gpt-image-1", "image"}, {"seedream-4", "image"},
+		{"whisper-1", "audio"}, {"text-embedding-3-small", "embedding"}, {"gpt-5", "text"},
+	} {
+		got, chat := catalogModality(model.Pricing{ModelName: tc.name}, dto.ModelMetadata{})
+		assert.Equal(t, tc.want, got, tc.name)
+		assert.False(t, chat, tc.name)
+	}
+}
+
+func TestCatalogVendorInfersKnownPrefixesWhenUnknown(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		want string
+	}{
+		{"veo-3", "Google"},
+		{"doubao-seed-1", "ByteDance"},
+		{"seedream-4", "ByteDance"},
+		{"seedance-1", "ByteDance"},
+		{"gpt-5", "Unknown"},
+	} {
+		assert.Equal(t, tc.want, inferCatalogVendor(tc.name), tc.name)
 	}
 }
 
@@ -169,20 +197,6 @@ func TestModelMetadataCoversSyncedKeys(t *testing.T) {
 	assert.Equal(t, []string{"low", "high"}, md.ReasoningEfforts)
 	require.NotNil(t, md.DefaultParameters["temperature"])
 	assert.Equal(t, float64(1), *md.DefaultParameters["temperature"])
-}
-
-func TestTruncateDescription(t *testing.T) {
-	assert.Equal(t, "short", truncateDescription("short"))
-
-	long := strings.Repeat("word ", 80) // 400 chars
-	got := truncateDescription(long)
-	assert.LessOrEqual(t, len(got), catalogDescriptionChars+3)
-	assert.True(t, strings.HasSuffix(got, "..."))
-	// Cuts on a space, so the blurb does not end mid-word.
-	assert.False(t, strings.HasSuffix(strings.TrimSuffix(got, "..."), " "))
-
-	// A single unbroken token has no space to cut on; it must still truncate.
-	assert.True(t, strings.HasSuffix(truncateDescription(strings.Repeat("x", 500)), "..."))
 }
 
 func TestListMetadataDropsSendPathFields(t *testing.T) {

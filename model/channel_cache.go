@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -14,6 +15,7 @@ import (
 	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/notify"
+	"github.com/QuantumNous/new-api/pkg/channelprobe"
 	kitdto "github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 )
@@ -63,6 +65,9 @@ func InitChannelCache() {
 		if channel.Status != common.ChannelStatusEnabled {
 			continue // skip disabled channels
 		}
+		// A model paused or disabled on this channel is not routed to it, as
+		// its ability row says (see syncChannelAbilityStatus).
+		probeState := channelprobe.StateFromOtherInfo(channel.OtherInfo)
 		groups := strings.SplitSeq(channel.Group, ",")
 		for group := range groups {
 			if newGroup2model2channels[group] == nil {
@@ -70,6 +75,9 @@ func InitChannelCache() {
 			}
 			models := channel.GetModels()
 			for _, model := range models {
+				if probeState.IsBlocked(model) {
+					continue
+				}
 				if _, ok := newGroup2model2channels[group][model]; !ok {
 					newGroup2model2channels[group][model] = make([]int, 0)
 				}
@@ -133,25 +141,40 @@ func GetRandomSatisfiedChannel(
 	filters []dto.ChannelFilter,
 	skipIDs ...map[int]bool,
 ) (*Channel, error) {
+	ch, _, _, err := GetRandomSatisfiedChannelWithReason(group, model, retry, filters, skipIDs...)
+	return ch, err
+}
+
+func GetRandomSatisfiedChannelWithReason(
+	group string,
+	model string,
+	retry int,
+	filters []dto.ChannelFilter,
+	skipIDs ...map[int]bool,
+) (*Channel, dto.ChannelFilterKind, bool, error) {
 	// if memory cache is disabled, get channel directly from database
 	if !common.MemoryCacheEnabled {
-		return GetChannel(group, model, retry, filters, skipIDs...)
+		return GetChannelWithReason(group, model, retry, filters, skipIDs...)
 	}
 
 	channelSyncLock.RLock()
 	defer channelSyncLock.RUnlock()
 
 	// First, try to find channels with the exact model name.
-	channels, _ := filterCandidateIDs(group2model2channels[group][model], model, filters)
+	channels, emptiedBy := filterCandidateIDs(group2model2channels[group][model], model, filters)
 
 	// If no channels found, try to find channels with the normalized model name.
 	if len(channels) == 0 {
 		normalizedModel := ratio_setting.RoutingMatchModelName(model)
-		channels, _ = filterCandidateIDs(group2model2channels[group][normalizedModel], model, filters)
+		var normEmptied dto.ChannelFilterKind
+		channels, normEmptied = filterCandidateIDs(group2model2channels[group][normalizedModel], model, filters)
+		if len(channels) == 0 && emptiedBy == "" {
+			emptiedBy = normEmptied
+		}
 	}
 
 	if len(channels) == 0 {
-		return nil, nil
+		return nil, emptiedBy, false, nil
 	}
 
 	// helper to check if a channel ID should be skipped
@@ -161,12 +184,12 @@ func GetRandomSatisfiedChannel(
 
 	if len(channels) == 1 {
 		if shouldSkip(channels[0]) {
-			return nil, nil
+			return nil, "", true, nil
 		}
 		if channel, ok := channelsIDM[channels[0]]; ok {
-			return channel, nil
+			return channel, "", true, nil
 		}
-		return nil, fmt.Errorf("database consistency error: channel# %d does not exist, please contact the administrator to fix", channels[0])
+		return nil, "", true, fmt.Errorf("database consistency error: channel# %d does not exist, please contact the administrator to fix", channels[0])
 	}
 
 	uniquePriorities := make(map[int]bool)
@@ -174,7 +197,7 @@ func GetRandomSatisfiedChannel(
 		if channel, ok := channelsIDM[channelId]; ok {
 			uniquePriorities[int(channel.GetPriority())] = true
 		} else {
-			return nil, fmt.Errorf("database consistency error: channel# %d does not exist, please contact the administrator to fix", channelId)
+			return nil, "", true, fmt.Errorf("database consistency error: channel# %d does not exist, please contact the administrator to fix", channelId)
 		}
 	}
 	var sortedUniquePriorities []int
@@ -201,12 +224,12 @@ func GetRandomSatisfiedChannel(
 				targetChannels = append(targetChannels, channel)
 			}
 		} else {
-			return nil, fmt.Errorf("database consistency error: channel# %d does not exist, please contact the administrator to fix", channelId)
+			return nil, "", true, fmt.Errorf("database consistency error: channel# %d does not exist, please contact the administrator to fix", channelId)
 		}
 	}
 
 	if len(targetChannels) == 0 {
-		return nil, errors.New(fmt.Sprintf("no channel found, group: %s, model: %s, priority: %d", group, model, targetPriority))
+		return nil, "", true, errors.New(fmt.Sprintf("no channel found, group: %s, model: %s, priority: %d", group, model, targetPriority))
 	}
 
 	// smoothing factor and adjustment
@@ -233,11 +256,11 @@ func GetRandomSatisfiedChannel(
 	for _, channel := range targetChannels {
 		randomWeight -= channel.GetWeight()*smoothingFactor + smoothingAdjustment
 		if randomWeight < 0 {
-			return channel, nil
+			return channel, "", true, nil
 		}
 	}
 	// return null if no channel is not found
-	return nil, errors.New("channel not found")
+	return nil, "", true, errors.New("channel selection failed")
 }
 
 // GetChannelForLog resolves a channel serving the model for log attribution only,
@@ -455,6 +478,50 @@ func CacheUpdateChannelStatus(id int, status int) {
 				}
 			}
 		}
+	}
+}
+
+// CacheSetChannelModelBlocked takes one model of a channel out of the routing
+// cache, or puts it back, without a full InitChannelCache. Putting it back
+// needs the channel enabled and still serving the model; the full reload
+// remains the fallback that corrects anything this misses.
+func CacheSetChannelModelBlocked(channelID int, modelName string, blocked bool) {
+	if !common.MemoryCacheEnabled {
+		return
+	}
+	channelSyncLock.Lock()
+	defer channelSyncLock.Unlock()
+	channel, ok := channelsIDM[channelID]
+	if !ok {
+		return
+	}
+	if !blocked && (channel.Status != common.ChannelStatusEnabled || !slices.Contains(channel.GetModels(), modelName)) {
+		return
+	}
+	if group2model2channels == nil {
+		group2model2channels = make(map[string]map[string][]int)
+	}
+	for group := range strings.SplitSeq(channel.Group, ",") {
+		current := group2model2channels[group][modelName]
+		if blocked {
+			if !slices.Contains(current, channelID) {
+				continue
+			}
+			// A new slice: a reader may still hold the old one.
+			group2model2channels[group][modelName] = slices.DeleteFunc(slices.Clone(current), func(id int) bool { return id == channelID })
+			continue
+		}
+		if slices.Contains(current, channelID) {
+			continue
+		}
+		if group2model2channels[group] == nil {
+			group2model2channels[group] = make(map[string][]int)
+		}
+		ids := append(slices.Clone(current), channelID)
+		sort.SliceStable(ids, func(i, j int) bool {
+			return channelsIDM[ids[i]].GetPriority() > channelsIDM[ids[j]].GetPriority()
+		})
+		group2model2channels[group][modelName] = ids
 	}
 }
 

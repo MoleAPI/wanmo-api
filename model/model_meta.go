@@ -35,7 +35,7 @@ type BoundChannel struct {
 type Model struct {
 	Id          int    `json:"id"`
 	ModelName   string `json:"model_name" gorm:"size:128;not null;uniqueIndex:uk_model_name_delete_at,priority:1"`
-	Description string `json:"description,omitempty" gorm:"type:text"`
+	Description string `json:"description" gorm:"type:text"`
 	Icon        string `json:"icon,omitempty" gorm:"type:varchar(128)"`
 	Tags        string `json:"tags,omitempty" gorm:"type:varchar(255)"`
 	VendorID    int    `json:"vendor_id,omitempty" gorm:"index"`
@@ -257,6 +257,15 @@ func GetRankingModelVendors() []RankingModelVendor {
 
 func (mi *Model) Insert() error {
 	return metadataTransaction(func(tx *gorm.DB) error {
+		var rows []Model
+		if err := lockForUpdate(tx).Select("id", "model_name").Order("id").Find(&rows).Error; err != nil {
+			return err
+		}
+		if collision, err := modelNameCollision(tx, rows, mi.ModelName); err != nil {
+			return err
+		} else if collision {
+			return ErrModelMetadataConflict
+		}
 		if err := validateModelVendor(tx, mi.VendorID); err != nil {
 			return err
 		}

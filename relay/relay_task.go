@@ -511,7 +511,7 @@ var fetchRespBuilders = map[int]func(c *gin.Context) (respBody []byte, taskResp 
 func RelayTaskFetch(c *gin.Context, relayMode int) (taskResp *dto.TaskError) {
 	respBuilder, ok := fetchRespBuilders[relayMode]
 	if !ok {
-		taskResp = service.TaskErrorWrapperLocal(errors.New("invalid_relay_mode"), "invalid_relay_mode", http.StatusBadRequest)
+		return service.TaskErrorWrapperLocal(errors.New("invalid_relay_mode"), "invalid_relay_mode", http.StatusBadRequest)
 	}
 
 	respBody, taskErr := respBuilder(c)
@@ -684,9 +684,10 @@ func tryRealtimeFetch(task *model.Task, isOpenAIVideoAPI bool) []byte {
 		"task_id":  task.TaskID,
 		"url":      task.GetResultURL(),
 	}
-	// 多输出任务（ComfyUI batch_size>1）暴露完整列表。GetResultURLs 返回的列表
-	// 长度 >=2 时才显式写入 result_urls 字段，避免在单输出场景造成无意义的冗余。
-	if urls := task.GetResultURLs(); len(urls) > 1 {
+	if task.Status == model.TaskStatusFailure {
+		out["url"] = ""
+		out["error"] = map[string]any{"code": "task_failed", "message": service.PublicTaskFailureMessage(task.FailReason)}
+	} else if urls := task.GetResultURLs(); len(urls) > 1 {
 		out["result_urls"] = urls
 	}
 	respBody, _ := common.Marshal(dto.TaskResponse[any]{
@@ -736,7 +737,7 @@ func mapTaskStatusToSimple(status model.TaskStatus) string {
 }
 
 func TaskModel2Dto(task *model.Task) *dto.TaskDto {
-	return &dto.TaskDto{
+	view := &dto.TaskDto{
 		ID:         task.ID,
 		CreatedAt:  task.CreatedAt,
 		UpdatedAt:  task.UpdatedAt,
@@ -748,7 +749,7 @@ func TaskModel2Dto(task *model.Task) *dto.TaskDto {
 		Quota:      task.Quota,
 		Action:     constant.NormalizeTaskAction(task.Action),
 		Status:     string(task.Status),
-		FailReason: task.FailReason,
+		FailReason: task.PublicFailReason(),
 		ResultURL:  task.GetResultURL(),
 		ResultURLs: task.GetResultURLs(),
 		SubmitTime: task.SubmitTime,
@@ -757,6 +758,11 @@ func TaskModel2Dto(task *model.Task) *dto.TaskDto {
 		Progress:   task.Progress,
 		Properties: task.Properties,
 		Username:   task.Username,
-		Data:       task.Data,
+		Data:       task.PublicData(),
 	}
+	if task.Status == model.TaskStatusFailure {
+		view.FailReason = service.PublicTaskFailureMessage(task.FailReason)
+		view.ResultURL, view.ResultURLs, view.Data = "", nil, nil
+	}
+	return view
 }

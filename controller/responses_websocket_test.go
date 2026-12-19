@@ -877,6 +877,66 @@ func TestResponsesWebSocketInitialUpstreamRejectionRefundsReservation(t *testing
 	}
 }
 
+func TestClaudeResponsesFailureFixedPrice(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		output bool
+		quotas []int
+	}{
+		{name: "refund after creation"},
+		{name: "charge once after output", output: true, quotas: []int{1000}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := newResponsesWSBillingTest(t, `tier("request", fixed(0.002))`, nil)
+			require.NoError(t, model.DB.Model(fixture.channel).Update("type", constant.ChannelTypeAnthropic).Error)
+			var attempts atomic.Int32
+			fixture.httpUpstream = func(w http.ResponseWriter, r *http.Request) {
+				attempts.Add(1)
+				var token model.Token
+				if assert.NoError(t, model.DB.First(&token, fixture.token.Id).Error) {
+					assert.Equal(t, 2000, token.RemainQuota, "the fixed price is reserved before the request")
+				}
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = fmt.Fprint(w, `data: {"type":"message_start","message":{"id":"m1","model":"claude-test","usage":{"input_tokens":12,"output_tokens":1}}}`+"\n\n")
+				if tc.output {
+					_, _ = fmt.Fprint(w, `data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":"hello"}}`+"\n\n")
+				}
+				_, _ = fmt.Fprint(w, `data: {"type":"error","error":{"type":"overloaded_error","message":"dial tcp backend.test:8080: i/o timeout"}}`+"\n\n")
+			}
+			request, err := http.NewRequest(http.MethodPost, fixture.gatewayURL+"/v1/responses", strings.NewReader(`{"model":"ws-billing","input":"hello","stream":true}`))
+			require.NoError(t, err)
+			request.Header.Set("Authorization", "Bearer sk-"+fixture.token.Key)
+			request.Header.Set("Content-Type", "application/json")
+			response, err := (&http.Client{Timeout: 3 * time.Second}).Do(request)
+			require.NoError(t, err)
+			body, err := io.ReadAll(response.Body)
+			require.NoError(t, err)
+			require.NoError(t, response.Body.Close())
+			require.Equal(t, http.StatusOK, response.StatusCode, string(body))
+			assert.Equal(t, int32(1), attempts.Load())
+			assert.Equal(t, 1, strings.Count(string(body), "event: error\n"))
+			assert.Equal(t, 1, strings.Count(string(body), "event: response.failed\n"))
+			assert.NotContains(t, string(body), "[DONE]")
+			assert.NotContains(t, string(body), "backend.test")
+			assert.Equal(t, 2, strings.Count(string(body), "The upstream service is temporarily unavailable. Please try again later."))
+			if tc.output {
+				var log model.Log
+				require.NoError(t, model.LOG_DB.Where("token_id = ? AND type = ?", fixture.token.Id, model.LogTypeConsume).Take(&log).Error)
+				assert.NotContains(t, log.Other, "backend.test")
+				assert.Contains(t, log.Other, "Network connection failed or server not responding")
+			} else {
+				// Refund runs asynchronously and restores the token after the wallet.
+				require.EventuallyWithT(t, func(check *assert.CollectT) {
+					var token model.Token
+					require.NoError(check, model.DB.First(&token, fixture.token.Id).Error)
+					assert.Equal(check, 3000, token.RemainQuota)
+				}, 3*time.Second, 10*time.Millisecond)
+			}
+			assertResponsesWSAccounting(t, fixture, tc.quotas)
+		})
+	}
+}
+
 // TEST_RESPONSES_SQL_DSN / TEST_RESPONSES_LOG_SQL_DSN optionally run these
 // entry-point regressions against isolated real MySQL/PostgreSQL databases.
 func TestResponsesStreamOutcomesPreserveAccounting(t *testing.T) {
@@ -1006,14 +1066,13 @@ func TestResponsesStreamOutcomesPreserveAccounting(t *testing.T) {
 
 func TestResponsesHTTPHealthCountsFinalResult(t *testing.T) {
 	for _, tc := range []struct {
-		name, code            string
-		firstStatus, attempts int
-		success               bool
-		ignored               bool
+		name, code                          string
+		firstStatus, publicStatus, attempts int
+		ignored                             bool
 	}{
-		{"business rejection", "context_length_exceeded", 400, 1, false, true},
-		{"credentials rejected as 400", "invalid_api_key", 400, 1, false, false},
-		{"retry succeeds", "server_error", 500, 2, true, false},
+		{"business rejection", "context_length_exceeded", http.StatusBadRequest, http.StatusBadRequest, 1, true},
+		{"credentials rejected as 400", "invalid_api_key", http.StatusBadRequest, http.StatusServiceUnavailable, 1, false},
+		{"retry succeeds", "server_error", http.StatusInternalServerError, http.StatusOK, 2, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fixture := newResponsesWSBillingTest(t, `tier("request", fixed(0.002))`, func(*websocket.Conn, *http.Request) {})
@@ -1048,11 +1107,7 @@ func TestResponsesHTTPHealthCountsFinalResult(t *testing.T) {
 			}
 			fixture.closeAndWait(t)
 			assert.Equal(t, int64(tc.attempts), attempts.Load())
-			if !tc.success {
-				assert.Equal(t, tc.firstStatus, response.StatusCode)
-			} else {
-				assert.Equal(t, http.StatusOK, response.StatusCode)
-			}
+			assert.Equal(t, tc.publicStatus, response.StatusCode)
 			if tc.ignored {
 				keys, err := common.RDB.Keys(context.Background(), "perf:ws-billing:*").Result()
 				require.NoError(t, err)
@@ -1061,7 +1116,7 @@ func TestResponsesHTTPHealthCountsFinalResult(t *testing.T) {
 			}
 			requests, successes := waitPerfCounters(t, 1)
 			assert.Equal(t, int64(1), requests)
-			if tc.success {
+			if tc.publicStatus == http.StatusOK {
 				assert.Equal(t, int64(1), successes)
 			} else {
 				assert.Zero(t, successes)

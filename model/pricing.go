@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -27,6 +28,22 @@ type PricingPluginVariant struct {
 	BillingMode          string                               `json:"billing_mode"`
 	BillingUsageSchema   map[string]jsplugin.UsageFieldSchema `json:"billing_usage_schema"`
 	BillingUsageExamples []jsplugin.UsageExample              `json:"billing_usage_examples,omitempty"`
+}
+
+type PublicPriceRoute struct {
+	FlatRate       bool
+	TrainingPolicy string
+}
+
+func MergePublicTrainingPolicies(a, b string) string {
+	switch {
+	case a == b:
+		return a
+	case a == "may_train" || b == "may_train":
+		return "may_train"
+	default:
+		return ""
+	}
 }
 
 type Pricing struct {
@@ -60,7 +77,15 @@ type Pricing struct {
 	// OrdinaryPricing reports that requests outside the plugin variants still
 	// pay the model-level price: chat requests to a plugin relaying the model,
 	// or requests to ordinary channels.
-	OrdinaryPricing bool `json:"ordinary_pricing,omitempty"`
+	OrdinaryPricing   bool                        `json:"ordinary_pricing,omitempty"`
+	PublicPriceRoutes map[string]PublicPriceRoute `json:"-"`
+	HasPublicBaseRate bool                        `json:"-"`
+	PublicPerImage    bool                        `json:"-"`
+}
+
+type GroupClientRestriction struct {
+	AllowedClients []string `json:"allowed_clients,omitempty"`
+	RequireStream  bool     `json:"require_stream,omitempty"`
 }
 
 type PricingVendor struct {
@@ -83,16 +108,20 @@ var (
 	lastGetPricingWithOfflineTime time.Time
 	updatePricingWithOfflineLock  sync.Mutex
 
-	// 缓存映射：模型名 -> 启用分组 / 计费类型
-	modelEnableGroups     = make(map[string][]string)
-	modelQuotaTypeMap     = make(map[string]int)
-	modelEnableGroupsLock = sync.RWMutex{}
+	// 缓存映射：模型名 -> 启用分组 / 计费类型 / 分组客户端限制
+	modelEnableGroups       = make(map[string][]string)
+	modelQuotaTypeMap       = make(map[string]int)
+	groupClientRestrictions = make(map[string]GroupClientRestriction)
+	modelEnableGroupsLock   = sync.RWMutex{}
 )
 
 var (
 	modelSupportEndpointTypes = make(map[string][]constant.EndpointType)
 	modelSupportEndpointsLock = sync.RWMutex{}
+	pricingCacheRevision      atomic.Uint64
 )
+
+func PricingCacheRevision() uint64 { return pricingCacheRevision.Load() }
 
 func GetPricing() []Pricing {
 	if time.Since(lastGetPricingTime) > time.Minute*1 || len(pricingMap) == 0 {
@@ -133,6 +162,7 @@ func InvalidatePricingCache() {
 	pricingMapWithOffline = nil
 	lastGetPricingWithOfflineTime = time.Time{}
 
+	pricingCacheRevision.Add(1)
 	notify.MarkDirty("pricing")
 }
 
@@ -391,7 +421,18 @@ func buildPricing(enableAbilities []AbilityWithChannel, hasEnabled map[string]bo
 		}
 	}
 
+	type groupRestrictionAcc struct {
+		seenChannels     map[int]struct{}
+		allHaveClients   bool
+		allRequireStream bool
+		allowedSet       map[string]struct{}
+	}
+	groupRestrictionsAcc := make(map[string]*groupRestrictionAcc)
+	channelSettingsCache := make(map[int]dto.ChannelSettings)
+
 	modelGroupsMap := make(map[string]*types.Set[string])
+	publicPriceRoutes := make(map[string]map[string]PublicPriceRoute)
+	channelPricingRoutes := make(map[int]PublicPriceRoute)
 	pluginGeneration := jsplugin.DefaultRegistry.Generation()
 	// Models an ordinary channel serves: neither a task plugin channel nor a
 	// legacy channel type that one of the model's plugins claims.
@@ -412,25 +453,81 @@ func buildPricing(enableAbilities []AbilityWithChannel, hasEnabled map[string]bo
 			modelGroupsMap[ability.Model] = groups
 		}
 		groups.Add(ability.Group)
-		if ability.ChannelType == constant.ChannelTypeTaskPlugin || ordinaryChannelModels[ability.Model] {
-			continue
+		taskPlugin := ability.ChannelType == constant.ChannelTypeTaskPlugin
+		if !taskPlugin {
+			taskPlugin = slices.ContainsFunc(pluginGeneration.PluginsByModel(ability.Model), func(plugin *jsplugin.LoadedPlugin) bool {
+				return slices.Contains(plugin.Meta.ChannelTypes, ability.ChannelType)
+			})
 		}
-		claimed := slices.ContainsFunc(pluginGeneration.PluginsByModel(ability.Model), func(plugin *jsplugin.LoadedPlugin) bool {
-			return slices.Contains(plugin.Meta.ChannelTypes, ability.ChannelType)
-		})
-		if !claimed {
+		if !taskPlugin {
 			ordinaryChannelModels[ability.Model] = true
 		}
+		if ability.ChannelStatus != common.ChannelStatusEnabled {
+			continue
+		}
+		if publishGlobals {
+			acc := groupRestrictionsAcc[ability.Group]
+			if acc == nil {
+				acc = &groupRestrictionAcc{
+					seenChannels:     make(map[int]struct{}),
+					allHaveClients:   true,
+					allRequireStream: true,
+					allowedSet:       make(map[string]struct{}),
+				}
+				groupRestrictionsAcc[ability.Group] = acc
+			}
+			if _, seen := acc.seenChannels[ability.ChannelId]; !seen {
+				acc.seenChannels[ability.ChannelId] = struct{}{}
+				cs, parsed := channelSettingsCache[ability.ChannelId]
+				if !parsed {
+					if ability.ChannelSetting != nil && strings.TrimSpace(*ability.ChannelSetting) != "" {
+						_ = common.UnmarshalJsonStr(*ability.ChannelSetting, &cs)
+					}
+					channelSettingsCache[ability.ChannelId] = cs
+				}
+				if len(cs.AllowedClients) == 0 {
+					acc.allHaveClients = false
+				} else {
+					for _, raw := range cs.AllowedClients {
+						id := strings.ToLower(strings.TrimSpace(raw))
+						if dto.IsAllowedClientPreset(id) {
+							acc.allowedSet[id] = struct{}{}
+						}
+					}
+				}
+				if !cs.RequireStream {
+					acc.allRequireStream = false
+				}
+			}
+		}
+		route, checked := channelPricingRoutes[ability.ChannelId]
+		if !checked {
+			route = publicPriceChannelRoute(ability.ChannelType, ability.ChannelSetting)
+			channelPricingRoutes[ability.ChannelId] = route
+		}
+		route.FlatRate = route.FlatRate && !taskPlugin
+		if publicPriceRoutes[ability.Model] == nil {
+			publicPriceRoutes[ability.Model] = make(map[string]PublicPriceRoute)
+		}
+		if other, seen := publicPriceRoutes[ability.Model][ability.Group]; seen {
+			route.FlatRate = route.FlatRate && other.FlatRate
+			route.TrainingPolicy = MergePublicTrainingPolicies(route.TrainingPolicy, other.TrainingPolicy)
+		}
+		publicPriceRoutes[ability.Model][ability.Group] = route
 	}
 
 	//这里使用切片而不是Set，因为一个模型可能支持多个端点类型，并且第一个端点是优先使用端点
 	modelSupportEndpointsStr := make(map[string][]string)
+	publicPerImage := make(map[string]bool)
 	advancedCustomConfigs := loadPricingAdvancedCustomConfigs(enableAbilities)
 
 	// 先根据已有能力填充原生端点
 	for _, ability := range enableAbilities {
 		endpoints := modelSupportEndpointsStr[ability.Model]
 		channelTypes := getPricingEndpointTypesForAbility(ability, advancedCustomConfigs)
+		if ability.Enabled && ability.ChannelStatus == common.ChannelStatusEnabled && slices.Contains(channelTypes, constant.EndpointTypeImageGeneration) {
+			publicPerImage[ability.Model] = true
+		}
 		for _, channelType := range channelTypes {
 			if !common.StringsContains(endpoints, string(channelType)) {
 				endpoints = append(endpoints, string(channelType))
@@ -537,6 +634,8 @@ func buildPricing(enableAbilities []AbilityWithChannel, hasEnabled map[string]bo
 			EnableGroup:            enableGroup,
 			SupportedEndpointTypes: endpointTypesByModel[model],
 			Online:                 hasEnabled[model],
+			PublicPriceRoutes:      publicPriceRoutes[model],
+			PublicPerImage:         publicPerImage[model],
 		}
 
 		// 补充模型元数据（描述、标签、供应商、状态）
@@ -628,6 +727,26 @@ func buildPricing(enableAbilities []AbilityWithChannel, hasEnabled map[string]bo
 
 	// 刷新缓存映射，供高并发快速查询
 	if publishGlobals {
+		newGroupClientRestrictions := make(map[string]GroupClientRestriction)
+		for group, acc := range groupRestrictionsAcc {
+			if len(acc.seenChannels) == 0 {
+				continue
+			}
+			var clients []string
+			if acc.allHaveClients && len(acc.allowedSet) > 0 {
+				clients = make([]string, 0, len(acc.allowedSet))
+				for id := range acc.allowedSet {
+					clients = append(clients, id)
+				}
+				slices.Sort(clients)
+			}
+			if len(clients) > 0 || acc.allRequireStream {
+				newGroupClientRestrictions[group] = GroupClientRestriction{
+					AllowedClients: clients,
+					RequireStream:  acc.allRequireStream,
+				}
+			}
+		}
 		modelEnableGroupsLock.Lock()
 		modelEnableGroups = make(map[string][]string)
 		modelQuotaTypeMap = make(map[string]int)
@@ -635,6 +754,7 @@ func buildPricing(enableAbilities []AbilityWithChannel, hasEnabled map[string]bo
 			modelEnableGroups[p.ModelName] = p.EnableGroup
 			modelQuotaTypeMap[p.ModelName] = p.QuotaType
 		}
+		groupClientRestrictions = newGroupClientRestrictions
 		modelEnableGroupsLock.Unlock()
 	}
 
@@ -658,6 +778,14 @@ func applyPricingRatios(model string, pricing *Pricing) {
 	// Override with custom quota type if set (e.g. 3=flat custom, 4=grid pricing)
 	if override, ok := ratio_setting.GetModelQuotaTypeOverride(model); ok {
 		pricing.QuotaType = override
+	}
+	switch pricing.QuotaType {
+	case 0:
+		configured := ratio_setting.HasConfiguredModelRatio(model) ||
+			strings.HasSuffix(model, ratio_setting.CompactModelSuffix) && ratio_setting.HasConfiguredModelRatio(ratio_setting.CompactWildcardModelKey)
+		pricing.HasPublicBaseRate = !findPrice && (configured || ratio_setting.IsFreeModelName(model))
+	case 1, 3:
+		pricing.HasPublicBaseRate = findPrice
 	}
 	// Attach grid pricing if available (works with any quota type)
 	if gridInfo := ratio_setting.GetGridPricingInfo(model); gridInfo != nil {
@@ -717,6 +845,13 @@ func GetPricingByModelName(modelName string) (Pricing, bool) {
 	if meta.Status != 1 {
 		return Pricing{}, false
 	}
+	metadata := map[string]*Model{modelName: &meta}
+	vendors := make(map[int]*Vendor)
+	for _, vendor := range GetVendors() {
+		vendors[vendor.ID] = &Vendor{Id: vendor.ID, Name: vendor.Name, Icon: vendor.Icon}
+	}
+	initDefaultVendorMapping(metadata, vendors, []AbilityWithChannel{{Ability: Ability{Model: modelName}}})
+	meta = *metadata[modelName]
 	pricing := Pricing{
 		ModelName:              modelName,
 		Description:            meta.Description,
@@ -736,4 +871,44 @@ func GetPricingByModelName(modelName string) (Pricing, bool) {
 // GetSupportedEndpointMap 返回全局端点到路径的映射
 func GetSupportedEndpointMap() map[string]common.EndpointInfo {
 	return supportedEndpointMap
+}
+
+// publicPriceChannelRoute keeps upstream-cost and malformed settings out of flat sale prices.
+func publicPriceChannelRoute(channelType int, raw *string) PublicPriceRoute {
+	route := PublicPriceRoute{FlatRate: channelType != constant.ChannelTypeRunware}
+	if raw == nil || *raw == "" {
+		return route
+	}
+	var settings dto.ChannelSettings
+	if common.UnmarshalJsonStr(*raw, &settings) != nil {
+		route.FlatRate = false
+		return route
+	}
+	route.FlatRate = route.FlatRate && settings.UpstreamCostMarkup <= 0
+	switch settings.DataPolicy.Practice() {
+	case dto.DataPolicyPromptsNone:
+		route.TrainingPolicy = "no_training"
+	case dto.DataPolicyPromptsTrains:
+		route.TrainingPolicy = "may_train"
+	}
+	return route
+}
+
+// GetGroupClientRestrictions returns a copy of aggregated client restrictions
+// for groups where every enabled channel enforces client or streaming limits.
+func GetGroupClientRestrictions() map[string]GroupClientRestriction {
+	_ = GetPricing()
+	modelEnableGroupsLock.RLock()
+	defer modelEnableGroupsLock.RUnlock()
+	if len(groupClientRestrictions) == 0 {
+		return nil
+	}
+	out := make(map[string]GroupClientRestriction, len(groupClientRestrictions))
+	for group, r := range groupClientRestrictions {
+		out[group] = GroupClientRestriction{
+			AllowedClients: slices.Clone(r.AllowedClients),
+			RequireStream:  r.RequireStream,
+		}
+	}
+	return out
 }

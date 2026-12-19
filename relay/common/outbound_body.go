@@ -1,10 +1,85 @@
 package common
 
 import (
+	"bytes"
+	"fmt"
 	"io"
+	"regexp"
+	"strconv"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/QuantumNous/new-api/common"
 )
+
+var samplingModelPattern = regexp.MustCompile(`(?i)(?:^|[/.:])(?:claude(?:[-.@:/]|$)|gpt-([0-9]+)(?:[-.@:/]|$))`)
+
+// FilterModelSamplingBody removes legacy parameters after overrides, including
+// on passthrough requests. The caller still owns the original body storage.
+func FilterModelSamplingBody(body io.Reader, info *RelayInfo) (io.Reader, io.Closer, error) {
+	unchanged := io.NopCloser(body)
+	if body == nil || info == nil {
+		return body, unchanged, nil
+	}
+	dropSampling, dropStop := false, false
+	models := [2]string{info.OriginModelName, ""}
+	if info.ChannelMeta != nil {
+		models[1] = info.UpstreamModelName
+	}
+	for _, model := range models {
+		match := samplingModelPattern.FindStringSubmatch(model)
+		if match == nil {
+			continue
+		}
+		if match[1] == "" {
+			dropSampling = true
+			continue
+		}
+		if major, err := strconv.Atoi(match[1]); err == nil && major >= 5 {
+			dropSampling, dropStop = true, true
+		}
+	}
+	if !dropSampling {
+		return body, unchanged, nil
+	}
+	source := body
+	replayable, ok := body.(common.ReplayableBody)
+	if ok {
+		reader, err := replayable.NewReader()
+		if err != nil {
+			return nil, nil, err
+		}
+		defer reader.Close()
+		source = reader
+	}
+	data, err := io.ReadAll(source)
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(data) == 0 {
+		return bytes.NewReader(data), unchanged, nil
+	}
+	if !ojson.ValidBytes(data) || !ojson.GetBytesNoCopy(data, "@this").IsObject() {
+		return nil, nil, fmt.Errorf("filter model sampling parameters: expected a JSON object")
+	}
+	doc := ojson.NewDoc(data)
+	for _, key := range []string{"temperature", "top_p", "top_k", "frequency_penalty", "presence_penalty", "repetition_penalty", "seed", "logit_bias", "logprobs", "top_logprobs"} {
+		if err := DeleteJSONMember(doc, key); err != nil {
+			return nil, nil, err
+		}
+	}
+	if dropStop {
+		if err := DeleteJSONMember(doc, "stop"); err != nil {
+			return nil, nil, err
+		}
+	}
+	if doc.Len() == len(data) {
+		if ok {
+			return body, unchanged, nil
+		}
+		return bytes.NewReader(data), unchanged, nil
+	}
+	return NewOutboundJSONBody(doc.Bytes())
+}
 
 // NewOutboundJSONBody wraps the already-marshaled upstream request body into a
 // BodyStorage. When disk cache is enabled and the payload exceeds the configured

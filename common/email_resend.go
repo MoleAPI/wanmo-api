@@ -10,7 +10,7 @@ import (
 	"time"
 )
 
-var resendEmailClient = &http.Client{
+var emailAPIClient = &http.Client{
 	Timeout: 20 * time.Second,
 	CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
 		return http.ErrUseLastResponse
@@ -37,14 +37,14 @@ func ValidateResendConfiguration(apiKey, from string) error {
 // OWASP Authentication / Session Management / Forgot Password cheat sheets:
 // do not expose credentials, verification codes or reset links in errors/logs.
 // This transport does not change token expiry, single-use or session rules.
-func sendResendEmail(apiKey, from, subject, receiver, content string) error {
+func sendResendEmail(apiKey, from, systemName, subject, receiver, content string) error {
 	if err := ValidateResendConfiguration(apiKey, from); err != nil {
 		return err
 	}
 	apiKey = strings.TrimSpace(apiKey)
 	sender, _ := mail.ParseAddress(strings.TrimSpace(from))
 	if sender.Name == "" {
-		sender.Name = SystemName
+		sender.Name = systemName
 	}
 	to := make([]string, 0)
 	for address := range strings.SplitSeq(receiver, ";") {
@@ -71,7 +71,7 @@ func sendResendEmail(apiKey, from, subject, receiver, content string) error {
 	}
 	req.Header.Set("Authorization", "Bearer "+apiKey)
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := resendEmailClient.Do(req)
+	resp, err := emailAPIClient.Do(req)
 	if err != nil {
 		SysError(LogText("Resend request failed: error=%q", err))
 		return NewMessage("Resend request failed")

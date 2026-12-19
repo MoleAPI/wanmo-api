@@ -1,21 +1,34 @@
 package controller
 
 import (
+	"crypto/hmac"
+	"crypto/sha256"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
+	"testing/synctest"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/dto"
+	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/setting/system_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/driver/mysql"
+	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 )
 
@@ -164,7 +177,7 @@ func TestEmailProviderOptionRejectsInvalidValues(t *testing.T) {
 			context.Request = httptest.NewRequest(http.MethodPut, "/api/option/", strings.NewReader(string(body)))
 			fuegoWithBody(UpdateOption)(context)
 			assert.Contains(t, response.Body.String(), `"success":false`)
-			assert.Contains(t, response.Body.String(), `"message":"Email sending method must be SMTP or Resend"`)
+			assert.Contains(t, response.Body.String(), `"message":"Email sending method must be SMTP, Resend, or GentleMail"`)
 			assert.Equal(t, "smtp", common.OptionMap["EmailProvider"])
 		})
 	}
@@ -249,4 +262,481 @@ func TestEmailKeyStatusIsDerivedAndReadOnly(t *testing.T) {
 	fuegoWithBody(UpdateOption)(context)
 	assert.Contains(t, response.Body.String(), `"success":false`)
 	assert.Contains(t, response.Body.String(), "read-only")
+}
+
+func TestGentleMailSendsHTMLThroughSelectedProvider(t *testing.T) {
+	for _, status := range []int{201, 200, 307, 401} {
+		t.Run(strconv.Itoa(status), func(t *testing.T) {
+			var requests atomic.Int32
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests.Add(1)
+				assert.Equal(t, http.MethodPost, r.Method)
+				assert.Equal(t, "/api/v1/send", r.URL.Path)
+				assert.Equal(t, "Bearer gm_test-only", r.Header.Get("Authorization"))
+				assert.Equal(t, "application/json", r.Header.Get("Content-Type"))
+				body, err := io.ReadAll(r.Body)
+				if assert.NoError(t, err) {
+					assert.JSONEq(t, `{"from":"notify@example.com","to":["one@example.com","two@example.com"],"subject":"验证码","html":"<p>test-code</p>"}`, string(body))
+				}
+				w.Header().Set("Location", "/must-not-follow")
+				w.WriteHeader(status)
+				_, _ = io.WriteString(w, `{"message":"gm_test-only test-code"}`)
+			}))
+			defer server.Close()
+			configureEmailDelivery(t, map[string]string{
+				"EmailProvider": "gentlemail", "GentleMailApiKey": "gm_test-only",
+				"GentleMailFrom": "notify@example.com", "GentleMailBaseURL": server.URL + "///",
+			})
+			http.DefaultTransport = server.Client().Transport
+			err := common.SendEmail("验证码", "one@example.com; two@example.com", "<p>test-code</p>")
+			if status == http.StatusCreated {
+				require.NoError(t, err)
+			} else {
+				require.EqualError(t, err, fmt.Sprintf("GentleMail email delivery failed (HTTP %d)", status))
+			}
+			assert.EqualValues(t, 1, requests.Load())
+		})
+	}
+}
+
+func TestPublicEmailResponsesDoNotWaitForDelivery(t *testing.T) {
+	db := setupManageUserTestDB(t)
+	const signup, reset = "new@example.org", "existing@example.org"
+	require.NoError(t, db.Create(&model.User{Username: "existing", Email: reset, Status: common.UserStatusEnabled}).Error)
+	register, password := common.RegisterEnabled, common.PasswordRegisterEnabled
+	verification, login := common.EmailVerificationEnabled, common.PasswordLoginEnabled
+	common.RegisterEnabled, common.PasswordRegisterEnabled = true, true
+	common.EmailVerificationEnabled, common.PasswordLoginEnabled = true, true
+	t.Cleanup(func() {
+		common.RegisterEnabled, common.PasswordRegisterEnabled = register, password
+		common.EmailVerificationEnabled, common.PasswordLoginEnabled = verification, login
+		common.DeleteKey(signup, common.EmailVerificationPurpose)
+		common.DeleteKey(reset, common.PasswordResetPurpose)
+	})
+	configureEmailDelivery(t, map[string]string{"EmailProvider": "resend", "ResendApiKey": "test-key", "ResendFrom": "sender@example.org"})
+	engine := gin.New()
+	engine.GET("/api/verification", fuegoWithParams(SendEmailVerification))
+	engine.GET("/api/reset_password", fuegoWithParams(SendPasswordResetEmail))
+	for _, path := range []string{"/api/verification?email=" + signup, "/api/reset_password?email=" + reset} {
+		t.Run(path, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				release := make(chan struct{})
+				defer close(release)
+				var delivering bool
+				http.DefaultTransport = emailHTTPTransport(func(req *http.Request) (*http.Response, error) {
+					delivering = true
+					<-release
+					return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"id":"sent"}`))}, nil
+				})
+				var result *httptest.ResponseRecorder
+				go func() {
+					rec := httptest.NewRecorder()
+					engine.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+					result = rec
+				}()
+				synctest.Wait()
+				require.True(t, delivering)
+				require.NotNil(t, result, "the handler must return while the provider is still blocked")
+				assert.Equal(t, http.StatusOK, result.Code)
+				assert.JSONEq(t, `{"success":true,"message":""}`, result.Body.String())
+			})
+		})
+	}
+}
+
+func TestGentleMailOptionsGuardActivationAndRedactCredentials(t *testing.T) {
+	settings := map[string]string{
+		"EmailProvider": "smtp", "GentleMailBaseURL": common.DefaultGentleMailBaseURL,
+		"GentleMailFrom": common.DefaultGentleMailFrom, "GentleMailWebhookSecret": "whsec_test-only",
+		"GentleMailKeyConfigured": "true",
+	}
+	configureEmailDelivery(t, settings)
+	update := func(key, value string) string {
+		t.Helper()
+		body, err := common.Marshal(dto.OptionUpdateRequest{Key: key, Value: value})
+		require.NoError(t, err)
+		recorder := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(recorder)
+		ctx.Request = httptest.NewRequest(http.MethodPut, "/api/option/", strings.NewReader(string(body)))
+		fuegoWithBody(UpdateOption)(ctx)
+		return recorder.Body.String()
+	}
+	read := func() string {
+		recorder := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(recorder)
+		ctx.Request = httptest.NewRequest(http.MethodGet, "/api/option/", nil)
+		fuegoNoBody(GetOptions)(ctx)
+		return recorder.Body.String()
+	}
+	assert.Contains(t, read(), `"key":"GentleMailKeyConfigured","value":"false"`)
+	assert.Contains(t, update("EmailProvider", "gentlemail"), "GentleMail API key is not configured or invalid")
+	assert.Contains(t, update("GentleMailKeyConfigured", "true"), "read-only")
+	assert.Contains(t, update("GentleMailWebhookSecret", "invalid"), "Enter a valid GentleMail webhook signing secret")
+
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, sqlDB.Close()) })
+	require.NoError(t, db.AutoMigrate(&model.Option{}))
+	previousDB, previousRedis := model.DB, common.RedisEnabled
+	model.DB, common.RedisEnabled = db, false
+	t.Cleanup(func() { model.DB, common.RedisEnabled = previousDB, previousRedis })
+	assert.Contains(t, update("GentleMailApiKey", "gm_test-only"), `"success":true`)
+	assert.Contains(t, update("GentleMailFrom", ""), `"success":true`)
+	assert.Contains(t, update("EmailProvider", "gentlemail"), "Enter a valid sender email address")
+	assert.Contains(t, update("GentleMailFrom", "notify@example.com"), `"success":true`)
+	assert.Contains(t, update("EmailProvider", "gentlemail"), "Enter a valid HTTPS base URL")
+	assert.Contains(t, update("GentleMailBaseURL", "https://mail.example.com"), `"success":true`)
+	assert.Contains(t, update("EmailProvider", "gentlemail"), `"success":true`)
+	assert.Contains(t, update("GentleMailFrom", ""), "Enter a valid sender email address")
+	assert.Contains(t, update("GentleMailApiKey", ""), "GentleMail API key is not configured or invalid")
+	assert.Contains(t, update("GentleMailBaseURL", ""), "Enter a valid HTTPS base URL")
+	assert.Contains(t, update("GentleMailBaseURL", "http://mail.example.com"), "Enter a valid HTTPS base URL")
+	result := read()
+	assert.Contains(t, result, `"key":"GentleMailKeyConfigured","value":"true"`)
+	for _, secret := range []string{"GentleMailApiKey", "GentleMailWebhookSecret", "gm_test-only", "whsec_test-only"} {
+		assert.NotContains(t, result, secret)
+	}
+}
+
+func postGentleMailWebhook(body, secret, timestamp, event, id string) int {
+	mac := hmac.New(sha256.New, []byte(secret))
+	_, _ = io.WriteString(mac, timestamp+"."+body)
+	recorder := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(recorder)
+	ctx.Request = httptest.NewRequest(http.MethodPost, "/api/webhooks/gentlemail", strings.NewReader(body))
+	ctx.Request.Header.Set("X-GentleMail-Timestamp", timestamp)
+	ctx.Request.Header.Set("X-GentleMail-Signature", fmt.Sprintf("v1=%x", mac.Sum(nil)))
+	ctx.Request.Header.Set("X-GentleMail-Event", event)
+	ctx.Request.Header.Set("X-GentleMail-Delivery", id)
+	GentleMailWebhook(ctx)
+	ctx.Writer.WriteHeaderNow()
+	return recorder.Code
+}
+
+func TestGentleMailWebhookChecksSignatureAndTimestampBeforeParsing(t *testing.T) {
+	const secret = "whsec_test-only"
+	configureEmailDelivery(t, map[string]string{"GentleMailWebhookSecret": secret})
+	now := time.Now()
+	timestamp := strconv.FormatInt(now.Unix(), 10)
+	ping := "{\n  \"data\": { \"webhook\": \"Test\" }\n}"
+	assert.Equal(t, http.StatusNoContent, postGentleMailWebhook(ping, secret, timestamp, "ping", "test-ping"))
+	assert.Equal(t, http.StatusUnauthorized, postGentleMailWebhook("{bad JSON", strings.TrimPrefix(secret, "whsec_"), timestamp, "ping", "test-ping"))
+	assert.Equal(t, http.StatusBadRequest, postGentleMailWebhook("{bad JSON", secret, timestamp, "ping", "test-ping"))
+	for _, offset := range []time.Duration{-6 * time.Minute, 6 * time.Minute} {
+		assert.Equal(t, http.StatusUnauthorized, postGentleMailWebhook(ping, secret, strconv.FormatInt(now.Add(offset).Unix(), 10), "ping", "test-ping"))
+	}
+	assert.Equal(t, http.StatusUnauthorized, postGentleMailWebhook(ping, secret, "", "ping", "test-ping"))
+}
+
+func TestGentleMailWebhookStoresInboundOnce(t *testing.T) {
+	const secret = "whsec_test-only"
+	configureEmailDelivery(t, map[string]string{"GentleMailWebhookSecret": secret})
+	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
+		t.Run(dialect, func(t *testing.T) {
+			var driver gorm.Dialector
+			switch dialect {
+			case "sqlite":
+				driver = sqlite.Open(":memory:")
+			case "mysql":
+				dsn := os.Getenv("TEST_MYSQL_DSN")
+				if dsn == "" {
+					t.Skip("TEST_MYSQL_DSN is not configured")
+				}
+				driver = mysql.Open(dsn)
+			case "postgres":
+				dsn := os.Getenv("TEST_POSTGRES_DSN")
+				if dsn == "" {
+					t.Skip("TEST_POSTGRES_DSN is not configured")
+				}
+				driver = postgres.Open(dsn)
+			}
+			db, err := gorm.Open(driver, &gorm.Config{})
+			require.NoError(t, err)
+			sqlDB, err := db.DB()
+			require.NoError(t, err)
+			t.Cleanup(func() { assert.NoError(t, sqlDB.Close()) })
+			previousDB := model.DB
+			model.DB = db
+			t.Cleanup(func() { model.DB = previousDB })
+			require.NoError(t, db.AutoMigrate(&model.GentleMailDelivery{}))
+			var version string
+			if dialect == "sqlite" {
+				require.NoError(t, db.Raw("SELECT sqlite_version()").Scan(&version).Error)
+			} else {
+				require.NoError(t, db.Raw("SELECT version()").Scan(&version).Error)
+			}
+			t.Log(version)
+			deliveryID := fmt.Sprintf("gentlemail-test-%d", time.Now().UnixNano())
+			t.Cleanup(func() {
+				assert.NoError(t, db.Delete(&model.GentleMailDelivery{DeliveryID: deliveryID}).Error)
+			})
+			body := fmt.Sprintf(`{"id":%q,"event":"message.received","created_at":"2026-11-13T09:46:02Z","data":{"id":"message-test","thread_id":"thread-test","mailbox":{"id":"mailbox-test","address":"inbox@example.com"},"folder":"inbox","from":{"address":"sender@example.com"},"to":[{"address":"inbox@example.com"}],"subject":"Test","snippet":"A sample message","text":"%s","has_html":true,"attachments":[{"filename":"test.pdf","size":321,"content_type":"application/pdf"}]}}`, deliveryID, strings.Repeat("sample text ", 6000))
+			timestamp := strconv.FormatInt(time.Now().Unix(), 10)
+			assert.Equal(t, http.StatusBadRequest, postGentleMailWebhook(body, secret, timestamp, "message.sent", deliveryID))
+			assert.Equal(t, http.StatusBadRequest, postGentleMailWebhook(body, secret, timestamp, "message.received", "wrong-id"))
+			var deliveries []model.GentleMailDelivery
+			require.NoError(t, db.Where("delivery_id = ?", deliveryID).Find(&deliveries).Error)
+			require.Empty(t, deliveries)
+			require.Equal(t, http.StatusNoContent, postGentleMailWebhook(body, secret, timestamp, "message.received", deliveryID))
+			require.NoError(t, db.AutoMigrate(&model.GentleMailDelivery{}))
+			require.Equal(t, http.StatusNoContent, postGentleMailWebhook(strings.Replace(body, "A sample message", "Duplicate", 1), secret, timestamp, "message.received", deliveryID))
+			require.NoError(t, db.Where("delivery_id = ?", deliveryID).Find(&deliveries).Error)
+			require.Len(t, deliveries, 1)
+			assert.Equal(t, "message-test", deliveries[0].MessageID)
+			assert.Equal(t, "thread-test", deliveries[0].ThreadID)
+			assert.Equal(t, "inbox@example.com", deliveries[0].Mailbox)
+			assert.False(t, deliveries[0].ReceivedAt.IsZero())
+			assert.True(t, string(deliveries[0].Payload) == body, "stored payload preserves the original message and attachment metadata")
+		})
+	}
+}
+
+func TestRegistrationEmailRequiresSuccessfulLookupAndSingleUseCode(t *testing.T) {
+	db := setupManageUserTestDB(t)
+	const email = "signup@example.org"
+	register, password, verification := common.RegisterEnabled, common.PasswordRegisterEnabled, common.EmailVerificationEnabled
+	common.RegisterEnabled, common.PasswordRegisterEnabled, common.EmailVerificationEnabled = true, true, true
+	t.Cleanup(func() {
+		common.RegisterEnabled, common.PasswordRegisterEnabled, common.EmailVerificationEnabled = register, password, verification
+		common.DeleteKey(email, common.EmailVerificationPurpose)
+	})
+	configureEmailDelivery(t, map[string]string{"EmailProvider": "resend", "ResendApiKey": "test-key", "ResendFrom": "sender@example.org"})
+	var code string
+	codePattern := regexp.MustCompile(`<strong>([0-9a-f]{6})</strong>`)
+	failDelivery := true
+	http.DefaultTransport = emailHTTPTransport(func(req *http.Request) (*http.Response, error) {
+		var mail struct{ HTML string }
+		if err := common.DecodeJson(req.Body, &mail); err != nil {
+			return nil, err
+		}
+		match := codePattern.FindStringSubmatch(mail.HTML)
+		if len(match) != 2 {
+			return nil, errors.New("missing verification code")
+		}
+		code = match[1]
+		if failDelivery {
+			return nil, errors.New("delivery unavailable")
+		}
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"id":"test-email"}`))}, nil
+	})
+	engine := gin.New()
+	engine.GET("/api/verification", fuegoWithParams(SendEmailVerification))
+	engine.POST("/api/user/register", fuegoWithBody(Register))
+	const path = "/api/verification?email=" + email
+	const accepted = `{"success":true,"message":""}`
+
+	model.DB = db.Session(&gorm.Session{})
+	model.DB.AddError(errors.New("lookup unavailable"))
+	rec := httptest.NewRecorder()
+	engine.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+	require.NoError(t, WaitForAccountEmails(t.Context()))
+	model.DB = db
+	assert.JSONEq(t, accepted, rec.Body.String())
+	assert.Empty(t, code, "lookup failures must not trigger delivery")
+
+	rec = httptest.NewRecorder()
+	engine.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+	require.NoError(t, WaitForAccountEmails(t.Context()))
+	require.NotEmpty(t, code)
+	assert.JSONEq(t, accepted, rec.Body.String())
+	assert.False(t, common.VerifyCodeWithKey(email, code, common.EmailVerificationPurpose))
+
+	failDelivery = false
+	rec = httptest.NewRecorder()
+	engine.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+	require.NoError(t, WaitForAccountEmails(t.Context()))
+	require.JSONEq(t, accepted, rec.Body.String())
+	available := rec
+	body, err := common.Marshal(model.User{Username: "signup", Password: "Test-password-123", Email: email, VerificationCode: code})
+	require.NoError(t, err)
+	rec = httptest.NewRecorder()
+	engine.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/user/register", strings.NewReader(string(body))))
+	require.Contains(t, rec.Body.String(), `"success":true`)
+	rec = httptest.NewRecorder()
+	engine.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/user/register", strings.NewReader(string(body))))
+	assert.Contains(t, rec.Body.String(), `"message":"Verification code is incorrect or has expired"`)
+
+	// The same request after registration must look identical, without issuing a new code.
+	code = ""
+	common.RegisterVerificationCodeWithKey(email, "previous", common.EmailVerificationPurpose)
+	rec = httptest.NewRecorder()
+	engine.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/verification?email=Signup@Example.ORG", nil))
+	require.NoError(t, WaitForAccountEmails(t.Context()))
+	assert.Equal(t, available.Code, rec.Code)
+	assert.Equal(t, available.Header(), rec.Header())
+	assert.Equal(t, available.Body.String(), rec.Body.String())
+	assert.Empty(t, code)
+	assert.True(t, common.VerifyCodeWithKey(email, "previous", common.EmailVerificationPurpose))
+}
+
+func TestPasswordResetUsesStoredEmailAndSingleUseToken(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	require.NoError(t, db.AutoMigrate(&model.User{}, &model.UserSession{}))
+	previousDB, previousRedis, previousServerAddress, previousValidMinutes := model.DB, common.RedisEnabled, system_setting.ServerAddress, common.VerificationValidMinutes
+	previousLogin := common.PasswordLoginEnabled
+	common.PasswordLoginEnabled = true
+	model.DB, common.RedisEnabled, system_setting.ServerAddress = db, false, "https://gateway.example"
+	t.Cleanup(func() {
+		common.DeleteKey("victim+tag@example.com", common.PasswordResetPurpose)
+		common.DeleteKey("victim+tag@exámple.com", common.PasswordResetPurpose)
+		model.DB = previousDB
+		common.RedisEnabled = previousRedis
+		system_setting.ServerAddress = previousServerAddress
+		common.VerificationValidMinutes = previousValidMinutes
+		common.PasswordLoginEnabled = previousLogin
+	})
+
+	originalHash, err := common.HashAccountPassword("OriginalPass123!")
+	require.NoError(t, err)
+	victim := model.User{
+		Username:    "victim",
+		Password:    originalHash,
+		Email:       "Victim+Tag@Example.com",
+		AffCode:     "vic1",
+		Status:      common.UserStatusEnabled,
+		AuthVersion: 1,
+	}
+	require.NoError(t, db.Create(&victim).Error)
+	// Also ensure a look-alike email stored alongside does not confuse lookup.
+	require.NoError(t, db.Create(&model.User{
+		Username: "other",
+		Password: originalHash,
+		Email:    "victim+tag@exàmple.com",
+		AffCode:  "oth1",
+		Status:   common.UserStatusEnabled,
+	}).Error)
+
+	type deliveredEmail struct {
+		To   []string
+		HTML string
+	}
+	var delivered []deliveredEmail
+	failDelivery := false
+	var replacementCode string
+	configureEmailDelivery(t, map[string]string{
+		"EmailProvider": "resend",
+		"ResendApiKey":  "test-key",
+		"ResendFrom":    "sender@example.com",
+	})
+	http.DefaultTransport = emailHTTPTransport(func(request *http.Request) (*http.Response, error) {
+		var body struct {
+			To   []string `json:"to"`
+			HTML string   `json:"html"`
+		}
+		if err := common.DecodeJson(request.Body, &body); err != nil {
+			return nil, err
+		}
+		delivered = append(delivered, deliveredEmail{To: body.To, HTML: body.HTML})
+		if failDelivery {
+			if replacementCode != "" {
+				common.RegisterVerificationCodeWithKey(model.NormalizeEmail(victim.Email), replacementCode, common.PasswordResetPurpose)
+			}
+			return &http.Response{StatusCode: http.StatusInternalServerError, Body: io.NopCloser(strings.NewReader(`{"message":"smtp down"}`)), Header: make(http.Header)}, nil
+		}
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"id":"email-1"}`)), Header: make(http.Header)}, nil
+	})
+
+	tokenRe := regexp.MustCompile(`https://gateway\.example/user/reset\?email=([^&'"<\s]+)&token=([0-9a-f]+)`)
+
+	// 1. Accent look-alike address does not match victim and sends no mail.
+	resp := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(resp)
+	ctx.Request = httptest.NewRequest(http.MethodGet, "/api/reset_password?email="+url.QueryEscape("victim+tag@exámple.com"), nil)
+	fuegoWithParams(SendPasswordResetEmail)(ctx)
+	require.NoError(t, WaitForAccountEmails(t.Context()))
+	require.Equal(t, http.StatusOK, resp.Code)
+	assert.Contains(t, resp.Body.String(), `"success":true`)
+	assert.Empty(t, delivered)
+
+	// 2. Preserve the mailbox on file for delivery, but use the normalized key in the URL.
+	resp = httptest.NewRecorder()
+	ctx, _ = gin.CreateTestContext(resp)
+	ctx.Request = httptest.NewRequest(http.MethodGet, "/api/reset_password?email="+url.QueryEscape("VICTIM+TAG@EXAMPLE.COM"), nil)
+	fuegoWithParams(SendPasswordResetEmail)(ctx)
+	require.NoError(t, WaitForAccountEmails(t.Context()))
+	require.Equal(t, http.StatusOK, resp.Code)
+	require.Len(t, delivered, 1)
+	assert.Equal(t, []string{victim.Email}, delivered[0].To)
+	matches := tokenRe.FindStringSubmatch(delivered[0].HTML)
+	require.Len(t, matches, 3)
+	assert.Equal(t, url.QueryEscape("victim+tag@example.com"), matches[1])
+	token := matches[2]
+
+	// Closing password login must also block redemption of a previously issued link.
+	common.PasswordLoginEnabled = false
+	resp = httptest.NewRecorder()
+	ctx, _ = gin.CreateTestContext(resp)
+	ctx.Request = httptest.NewRequest(http.MethodPost, "/api/user/reset", strings.NewReader(`{"email":"victim+tag@example.com","token":"`+token+`"}`))
+	fuegoWithBody(ResetPassword)(ctx)
+	require.Contains(t, resp.Body.String(), `"message":"Password login has been disabled by administrator"`)
+	common.PasswordLoginEnabled = true
+
+	// 3. Redeeming with look-alike email fails even with the real token.
+	resp = httptest.NewRecorder()
+	ctx, _ = gin.CreateTestContext(resp)
+	ctx.Request = httptest.NewRequest(http.MethodPost, "/api/user/reset", strings.NewReader(`{"email":"victim+tag@exámple.com","token":"`+token+`"}`))
+	fuegoWithBody(ResetPassword)(ctx)
+	assert.Contains(t, resp.Body.String(), `"success":false`)
+
+	// 4. Redeeming once with the real email resets the password and rotates auth version.
+	resp = httptest.NewRecorder()
+	ctx, _ = gin.CreateTestContext(resp)
+	ctx.Request = httptest.NewRequest(http.MethodPost, "/api/user/reset", strings.NewReader(`{"email":"Victim+Tag@Example.com","token":"`+token+`"}`))
+	fuegoWithBody(ResetPassword)(ctx)
+	require.Equal(t, http.StatusOK, resp.Code)
+	var resetResp struct {
+		Success bool   `json:"success"`
+		Data    string `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(resp.Body.Bytes(), &resetResp))
+	require.True(t, resetResp.Success)
+	require.NotEmpty(t, resetResp.Data)
+
+	var updated model.User
+	require.NoError(t, db.First(&updated, victim.Id).Error)
+	assert.True(t, common.ValidatePasswordAndHash(resetResp.Data, updated.Password))
+	assert.False(t, common.ValidatePasswordAndHash("OriginalPass123!", updated.Password))
+	assert.Equal(t, int64(2), updated.AuthVersion)
+
+	// 5. Replaying the same token is rejected.
+	resp = httptest.NewRecorder()
+	ctx, _ = gin.CreateTestContext(resp)
+	ctx.Request = httptest.NewRequest(http.MethodPost, "/api/user/reset", strings.NewReader(`{"email":"victim+tag@example.com","token":"`+token+`"}`))
+	fuegoWithBody(ResetPassword)(ctx)
+	assert.Contains(t, resp.Body.String(), `"success":false`)
+
+	// 6. Failed delivery revokes the generated token so no undelivered code remains active.
+	failDelivery = true
+	resp = httptest.NewRecorder()
+	ctx, _ = gin.CreateTestContext(resp)
+	ctx.Request = httptest.NewRequest(http.MethodGet, "/api/reset_password?email="+url.QueryEscape("victim+tag@example.com"), nil)
+	fuegoWithParams(SendPasswordResetEmail)(ctx)
+	require.NoError(t, WaitForAccountEmails(t.Context()))
+	require.Len(t, delivered, 2)
+	failedMatches := tokenRe.FindStringSubmatch(delivered[1].HTML)
+	require.Len(t, failedMatches, 3)
+	assert.False(t, common.VerifyCodeWithKey("victim+tag@example.com", failedMatches[2], common.PasswordResetPurpose))
+
+	// A late delivery failure must not revoke the code issued by a newer request.
+	replacementCode = common.GenerateVerificationCode(0)
+	ctx, _ = gin.CreateTestContext(httptest.NewRecorder())
+	ctx.Request = httptest.NewRequest(http.MethodGet, "/api/reset_password?email="+url.QueryEscape(victim.Email), nil)
+	fuegoWithParams(SendPasswordResetEmail)(ctx)
+	require.NoError(t, WaitForAccountEmails(t.Context()))
+	require.Len(t, delivered, 3)
+	assert.True(t, common.ConsumeCodeWithKey(model.NormalizeEmail(victim.Email), replacementCode, common.PasswordResetPurpose))
+
+	// 7. Expired token is rejected and cleared.
+	failDelivery = false
+	common.VerificationValidMinutes = 0
+	common.RegisterVerificationCodeWithKey("victim+tag@example.com", "expired-token-value", common.PasswordResetPurpose)
+	resp = httptest.NewRecorder()
+	ctx, _ = gin.CreateTestContext(resp)
+	ctx.Request = httptest.NewRequest(http.MethodPost, "/api/user/reset", strings.NewReader(`{"email":"victim+tag@example.com","token":"expired-token-value"}`))
+	fuegoWithBody(ResetPassword)(ctx)
+	assert.Contains(t, resp.Body.String(), `"success":false`)
 }

@@ -1,6 +1,7 @@
 package service
 
 import (
+	"math"
 	"net/http"
 
 	"github.com/QuantumNous/new-api/common"
@@ -30,9 +31,9 @@ type TieredResultWrapper = billingexpr.TieredResult
 // costs a fixed multiple of the short write price: it is billed in cc, or in
 // p when cc has no price either.
 func BuildTieredTokenParams(usage *dto.Usage, isClaudeUsageSemantic bool, usedVars map[string]bool) billingexpr.TokenParams {
-	p := float64(usage.PromptTokens)
-	c := float64(usage.CompletionTokens)
-	cr := float64(usage.PromptTokensDetails.CachedTokens)
+	p := float64(max(usage.PromptTokens, 0))
+	c := float64(max(usage.CompletionTokens, 0))
+	cr := float64(max(usage.PromptTokensDetails.CachedTokens, 0))
 	cc := float64(usage.PromptTokensDetails.CacheCreationTokensTotal())
 	cc1h := float64(0)
 	cc12h := float64(0)
@@ -49,7 +50,7 @@ func BuildTieredTokenParams(usage *dto.Usage, isClaudeUsageSemantic bool, usedVa
 		cc1h = float64(split1h)
 	}
 
-	img := float64(usage.PromptTokensDetails.ImageTokens)
+	img := float64(max(usage.PromptTokensDetails.ImageTokens, 0))
 	imgCR := float64(0)
 	if usedVars["img_cr"] && !isClaudeUsageSemantic {
 		details := usage.PromptTokensDetails.CachedTokensDetails
@@ -81,9 +82,22 @@ func BuildTieredTokenParams(usage *dto.Usage, isClaudeUsageSemantic bool, usedVa
 			}
 		}
 	}
-	ai := float64(usage.PromptTokensDetails.AudioTokens)
-	imgO := float64(usage.CompletionTokenDetails.ImageTokens)
-	ao := float64(usage.CompletionTokenDetails.AudioTokens)
+	ai := float64(max(usage.PromptTokensDetails.AudioTokens, 0))
+	if usedVars["cr"] && usedVars["ai"] && !isClaudeUsageSemantic {
+		if details := usage.PromptTokensDetails.CachedTokensDetails; details != nil && details.AudioTokens != nil {
+			cachedAudio := float64(*details.AudioTokens)
+			// Cached audio belongs to cr when it is billed separately.
+			if cachedAudio >= 0 && cachedAudio <= cr && cachedAudio <= ai &&
+				float64(max(usage.PromptTokensDetails.CachedTokens, 0))+ai-cachedAudio <= p {
+				ai -= cachedAudio
+			} else {
+				common.SysError(common.LogText("invalid audio cache token breakdown; using aggregate cache billing"))
+			}
+		}
+	}
+
+	imgO := float64(max(usage.CompletionTokenDetails.ImageTokens, 0))
+	ao := float64(max(usage.CompletionTokenDetails.AudioTokens, 0))
 
 	// len = total input context length for tier condition evaluation.
 	// Non-Claude: prompt_tokens already includes everything.
@@ -257,21 +271,26 @@ func TryTieredSettle(relayInfo *relaycommon.RelayInfo, params billingexpr.TokenP
 		requestInput.ImageCount = snap.EstimatedImageCount
 	}
 
-	tr, err := billingexpr.ComputeTieredQuotaWithRequest(snap, params, requestInput)
-	if err != nil {
-		quota = relayInfo.FinalPreConsumedQuota
-		if quota <= 0 {
-			quota = snap.EstimatedQuotaAfterGroup
+	validConversion := snap.GroupRatio >= 0 && !math.IsInf(snap.GroupRatio, 0) &&
+		snap.QuotaPerUnit >= 0 && !math.IsInf(snap.QuotaPerUnit, 0)
+	if validConversion {
+		tr, err := billingexpr.ComputeTieredQuotaWithRequest(snap, params, requestInput)
+		if err == nil {
+			// Settlement callers expose saturation on the admin consume log.
+			noteQuotaClamp(relayInfo, tr.Clamp)
+			if tr.ActualQuotaAfterGroup >= 0 && (tr.Clamp == nil || tr.Clamp.Kind != common.QuotaClampNaN) {
+				return true, tr.ActualQuotaAfterGroup, &tr
+			}
 		}
-		return true, quota, nil
+	} else {
+		common.SysError(common.LogText("invalid quota conversion in tiered billing snapshot"))
 	}
 
-	// Surface any single-request saturation from settlement onto RelayInfo so the
-	// consume log records it under admin_info, regardless of which caller
-	// (text, audio, WSS) consumes the returned quota. First non-nil wins.
-	noteQuotaClamp(relayInfo, tr.Clamp)
-
-	return true, tr.ActualQuotaAfterGroup, &tr
+	quota = relayInfo.FinalPreConsumedQuota
+	if quota <= 0 {
+		quota = snap.EstimatedQuotaAfterGroup
+	}
+	return true, min(max(quota, 0), common.MaxQuota), nil
 }
 
 // A failed evaluation retains the reservation and its estimated billing unit.

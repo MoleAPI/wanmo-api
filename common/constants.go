@@ -13,7 +13,9 @@ import (
 )
 
 var StartTime = time.Now().Unix() // unit: second
-var Version = "v0.0.0"            // this hard coding will be replaced automatically when building, no need to manually change
+var Version = "v0.1.0-dev.1"      // this hard coding will be replaced automatically when building, no need to manually change
+var UpstreamVersion = "v1.0.0-rc"
+var UpstreamRepo = "https://github.com/QuantumNous/new-api"
 var SystemName = "New API"
 var Footer = ""
 var Logo = ""
@@ -231,10 +233,10 @@ var ConsentEnforcedSince int64 = 0
 var MaxTotalRelayAttempts = 6
 
 // AutoGroupFailoverMaxRatio stops an auto key's failover at groups priced more than
-// this many times the first group the request drew from; 0 is off. A 99%-off lane
-// going down sent its users to lanes at up to 2000x its price without a word: 3,688
-// paid requests in a week jumped more than 10x.
-var AutoGroupFailoverMaxRatio float64 = 0
+// this many times the first group the request drew from (default 3; 0 is off). A
+// 99%-off lane going down sent its users to lanes at up to 2000x its price without a
+// word: 3,688 paid requests in a week jumped more than 10x.
+var AutoGroupFailoverMaxRatio float64 = 3
 
 //var RootUserEmail = ""
 

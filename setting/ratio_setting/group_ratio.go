@@ -116,5 +116,7 @@ func CheckGroupRatio(jsonStr string) error {
 			return errors.New("group ratio must be not less than 0: " + name)
 		}
 	}
-	return nil
+	// The registered tiers constrain the ratios too, so neither side can be
+	// changed into a pair the other forbids.
+	return ValidateGroupTiers(GetGroupTiersCopy(), checkGroupRatio)
 }

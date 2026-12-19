@@ -53,6 +53,7 @@ import {
 } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 
+import { CopyButton } from '@/components/copy-button'
 import { Dialog } from '@/components/dialog'
 import { StatusBadge, type StatusBadgeProps } from '@/components/status-badge'
 import { Button } from '@/components/ui/button'
@@ -68,8 +69,14 @@ import {
 import { pluginUsageSchema } from '@/features/pricing/lib/plugin-pricing'
 import { PolicyDecisionRecord } from '@/features/system-settings/request-policies/decision-record'
 import { useCopyToClipboard } from '@/hooks/use-copy-to-clipboard'
+import { toIntlLocale } from '@/i18n/languages'
 import { formatBillingCurrencyFromUSD } from '@/lib/currency'
-import { formatLogQuota, formatTokens, formatUseTime } from '@/lib/format'
+import {
+  formatNumber,
+  formatLogQuota,
+  formatTokens,
+  formatUseTime,
+} from '@/lib/format'
 import { translateServerText } from '@/lib/server-error-message'
 import { cn } from '@/lib/utils'
 
@@ -89,6 +96,8 @@ import {
   logTokenName,
   renderAuditContent,
   renderLogContent,
+  getAdminUpstreamError,
+  getImageTokenBreakdown,
 } from '../../lib/format'
 import { buildQuotaAuditOperation } from '../../lib/quota-audit-operation'
 import {
@@ -399,8 +408,10 @@ function BillingBreakdown(props: {
 }
 
 function TokenBreakdown(props: { log: UsageLog; other: LogOtherData }) {
-  const { t } = useTranslation()
+  const { t, i18n } = useTranslation()
+  const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   const { log, other } = props
+  const imageTokens = getImageTokenBreakdown(other)
 
   const promptTokens = log.prompt_tokens || 0
   const completionTokens = log.completion_tokens || 0
@@ -412,7 +423,11 @@ function TokenBreakdown(props: { log: UsageLog; other: LogOtherData }) {
   // cache_creation_tokens counts OpenAI 30-minute and 12-hour writes together.
   const cacheWrite30m =
     cacheWrite12h > 0 ? Math.max(cacheWrite - cacheWrite12h, 0) : 0
-  const hasTokens = promptTokens > 0 || completionTokens > 0
+  const hasTokens =
+    promptTokens > 0 ||
+    completionTokens > 0 ||
+    imageTokens.input > 0 ||
+    imageTokens.output > 0
 
   if (!hasTokens) return null
 
@@ -486,10 +501,16 @@ function TokenBreakdown(props: { log: UsageLog; other: LogOtherData }) {
     })
   }
 
-  if (other.image && other.image_output) {
+  if (imageTokens.input > 0) {
     rows.push({
-      label: t('Image Tokens'),
-      value: other.image_output.toLocaleString(),
+      label: t('Image Input Tokens'),
+      value: formatNumber(imageTokens.input, locale),
+    })
+  }
+  if (imageTokens.output > 0) {
+    rows.push({
+      label: t('Image Output Tokens'),
+      value: formatNumber(imageTokens.output, locale),
     })
   }
 
@@ -498,6 +519,11 @@ function TokenBreakdown(props: { log: UsageLog; other: LogOtherData }) {
       {rows.map((row) => (
         <DetailRow key={row.label} label={row.label} value={row.value} mono />
       ))}
+      {(imageTokens.input > 0 || imageTokens.output > 0) && (
+        <p className='text-muted-foreground text-xs'>
+          {t('Image token charges depend on the rates for each direction.')}
+        </p>
+      )}
       {other.billing_tokens && (
         <div
           role='group'
@@ -562,6 +588,7 @@ export function DetailsDialog(props: DetailsDialogProps) {
   const showAdminIp =
     !!props.log.ip && (showTiming || (props.isAdmin && isTopup))
   const adminInfo = other?.admin_info
+  const upstreamError = props.isAdmin ? getAdminUpstreamError(other) : undefined
   const topupAuditFields =
     isTopup && props.isAdmin && adminInfo
       ? ([
@@ -896,6 +923,17 @@ export function DetailsDialog(props: DetailsDialogProps) {
               value={other.admin_info.quota_saturation.op}
               mono
             />
+          </DetailSection>
+        )}
+
+        {upstreamError && (
+          <DetailSection label={t('Upstream Error')} variant='danger'>
+            <div className='flex items-start gap-2'>
+              <p className='min-w-0 flex-1 text-xs wrap-anywhere whitespace-pre-wrap'>
+                {upstreamError}
+              </p>
+              <CopyButton value={upstreamError} />
+            </div>
           </DetailSection>
         )}
 

@@ -11,6 +11,7 @@ import (
 	"unicode/utf8"
 
 	"golang.org/x/crypto/argon2"
+	"golang.org/x/crypto/bcrypt"
 )
 
 const (
@@ -61,6 +62,28 @@ func HashAccountPassword(password string) (string, error) {
 	}
 	key := argon2.IDKey([]byte(password), salt, accountPasswordTime, accountPasswordMemory, 1, accountPasswordKeyBytes)
 	return fmt.Sprintf("$argon2id$v=19$m=19456,t=2,p=1$%s$%s", base64.RawStdEncoding.EncodeToString(salt), base64.RawStdEncoding.EncodeToString(key)), nil
+}
+
+// VerifyLoginPassword performs both hash checks even for a missing or
+// passwordless account. The dummy hashes never authorize a login.
+func VerifyLoginPassword(password, hash string) bool {
+	const (
+		dummyBcrypt = "$2a$10$eIE4m6VoZo4qFFoG7JVBDuFR0vBvwDZkCAJPAKwPAtGk9MCwstkwW"
+		dummyArgon2 = "$argon2id$v=19$m=19456,t=2,p=1$MDEyMzQ1Njc4OWFiY2RlZg$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+	)
+	bcryptHash, argon2Hash := dummyBcrypt, dummyArgon2
+	argon2Account := strings.HasPrefix(hash, "$argon2id$")
+	if argon2Account {
+		argon2Hash = hash
+	} else if _, err := bcrypt.Cost([]byte(hash)); err == nil {
+		bcryptHash = hash
+	}
+	bcryptOK := ValidatePasswordAndHash(password, bcryptHash)
+	argon2OK := validateArgon2AccountPassword(password, argon2Hash)
+	if argon2Account {
+		return argon2OK
+	}
+	return bcryptHash == hash && bcryptOK
 }
 
 func validateArgon2AccountPassword(password, encoded string) bool {

@@ -411,6 +411,15 @@ func handleThinkingBudgetModel(name, prefix, wildcard string) string {
 	return name
 }
 
+// FreeModelSuffix marks the free lane of a model, such as "glm-5:free".
+const FreeModelSuffix = ":free"
+
+// IsFreeModelName reports a model name in the free lane. Its price must stay
+// zero.
+func IsFreeModelName(name string) bool {
+	return strings.HasSuffix(name, FreeModelSuffix)
+}
+
 func GetModelRatio(name string) (float64, bool, string) {
 	name = FormatMatchingModelName(name)
 
@@ -420,6 +429,11 @@ func GetModelRatio(name string) (float64, bool, string) {
 			if wildcardRatio, ok := modelRatioMap.Get(CompactWildcardModelKey); ok {
 				return wildcardRatio, true, name
 			}
+		}
+		// A ":free" name is the free lane of a model and never inherits a
+		// paid price, so without its own entry it bills at zero.
+		if IsFreeModelName(name) {
+			return 0, true, name
 		}
 		return 37.5, operation_setting.SelfUseModeEnabled, name
 	}

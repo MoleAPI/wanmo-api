@@ -75,38 +75,33 @@ func SubscriptionRequestCreemPay(c fuego.ContextWithBody[dto.SubscriptionCreemPa
 		CreateTime:      time.Now().Unix(),
 		Status:          common.TopUpStatusPending,
 	}
-	if err := order.Insert(); err != nil {
-		return dto.Fail[dto.CreemPayData]("Failed to create order")
-	}
-
 	// Reuse Creem checkout generator by building a lightweight product reference.
-	currency := "USD"
-	switch operation_setting.GetGeneralSetting().QuotaDisplayType {
-	case operation_setting.QuotaDisplayTypeCNY:
-		currency = "CNY"
-	case operation_setting.QuotaDisplayTypeUSD:
-		currency = "USD"
-	default:
-		currency = "USD"
-	}
 	product := &dto.CreemProduct{
 		ProductId: plan.CreemProductId,
 		Name:      plan.Title,
 		Price:     plan.PriceAmount,
-		Currency:  currency,
+		Currency:  plan.Currency,
 		Quota:     0,
 	}
 
 	// 0: subscriptions always charge the plan's configured price, never a
 	// custom amount.
-	checkoutUrl, err := genCreemLink(referenceId, product, user.Email, user.Username, 0)
+	checkout, err := genCreemLink(c.Request().Context(), referenceId, product, user.Email, user.Username, 0)
 	if err != nil {
 		log.Printf("failed to get Creem payment link: %s", err.Error())
 		return dto.Fail[dto.CreemPayData]("Failed to start payment")
 	}
 
+	order.PaymentCheckout = model.PaymentCheckout{
+		CheckoutID: checkout.Id, CheckoutCurrency: plan.Currency,
+		CheckoutMode: creemMode(), CheckoutProductID: plan.CreemProductId,
+	}
+	if err := order.Insert(); err != nil {
+		return dto.Fail[dto.CreemPayData]("Failed to create order")
+	}
+
 	return dto.Ok(dto.CreemPayData{
-		CheckoutUrl: checkoutUrl,
+		CheckoutUrl: checkout.CheckoutUrl,
 		OrderId:     referenceId,
 	})
 }

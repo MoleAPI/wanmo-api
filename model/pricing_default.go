@@ -82,8 +82,16 @@ func initDefaultVendorMapping(metaMap map[string]*Model, vendorMap map[int]*Vend
 	})
 	for _, ability := range enableAbilities {
 		modelName := ability.Model
-		if _, exists := metaMap[modelName]; exists {
+		meta := metaMap[modelName]
+		if meta != nil && meta.VendorID != 0 {
 			continue
+		}
+		if meta == nil {
+			meta = &Model{ModelName: modelName, Status: 1, NameRule: NameRuleExact}
+		} else {
+			// Rule matches share pointers; inferred presentation belongs to each name.
+			copy := *meta
+			meta = &copy
 		}
 
 		// 匹配供应商
@@ -97,13 +105,8 @@ func initDefaultVendorMapping(metaMap map[string]*Model, vendorMap map[int]*Vend
 			}
 		}
 
-		// 创建模型元数据
-		metaMap[modelName] = &Model{
-			ModelName: modelName,
-			VendorID:  vendorID,
-			Status:    1,
-			NameRule:  NameRuleExact,
-		}
+		meta.VendorID = vendorID
+		metaMap[modelName] = meta
 	}
 }
 
@@ -147,6 +150,15 @@ func getDisplayVendor(vendorName string, vendorMap map[int]*Vendor) int {
 	}
 	vendorMap[id] = &Vendor{Id: id, Name: vendorName, Status: 1, Icon: getDefaultVendorIcon(vendorName)}
 	return id
+}
+
+// DefaultPricingVendors resolves display IDs for offline/dark catalog views too.
+func DefaultPricingVendors() []PricingVendor {
+	result := make([]PricingVendor, 0, len(defaultVendorDisplayIDs))
+	for name, id := range defaultVendorDisplayIDs {
+		result = append(result, PricingVendor{ID: id, Name: name, Icon: getDefaultVendorIcon(name)})
+	}
+	return result
 }
 
 // 获取供应商默认图标

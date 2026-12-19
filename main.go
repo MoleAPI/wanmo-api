@@ -133,6 +133,7 @@ func main() {
 	service.RegisterSyncTopic(model.SyncTopicPlugins, controller.SyncTaskPluginsOnceContext)
 	service.RegisterSyncTopic(model.SyncTopicOAuthProviders, func(context.Context) error { return oauth.LoadCustomProviders() })
 	service.RegisterSyncTopic(model.SyncTopicModels, func(context.Context) error {
+		model.InvalidatePricingCache()
 		model.RefreshPricing()
 		return nil
 	})
@@ -194,6 +195,7 @@ func main() {
 		return a
 	}
 	service.ReportTaskFunc = requestplugin.ReportTask
+	service.GetTaskArtifactStore() // A failed storage probe degrades without stopping the gateway.
 
 	// Register the periodic channel test, balance update, upstream model update,
 	// and async task polling (Midjourney / Suno / video) jobs as scheduled system tasks
@@ -282,6 +284,8 @@ func main() {
 	defer cancel()
 	if err := srv.Shutdown(ctx); err != nil {
 		common.SysError(common.LogText("server forced to shutdown: %v", err))
+	} else if err := controller.WaitForAccountEmails(ctx); err != nil {
+		common.SysError(common.LogText("Timed out waiting for account emails during shutdown"))
 	}
 	// 内存中的看板数据保存入库，避免重启丢失未落库数据 (issue #5679)
 	if common.DataExportEnabled {

@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -159,4 +160,53 @@ func TestNewOutboundJSONBody_GetBodyReadersAreIndependent_DiskStorage(t *testing
 	require.NoError(t, closer.Close())
 	_, err = body.NewReader()
 	require.ErrorIs(t, err, common.ErrStorageClosed)
+}
+
+func TestFilterModelSamplingBody(t *testing.T) {
+	const input = `{"temperature":0,"top_p":1,"top_k":5,"logprobs":false,"stop":["end"],"messages":[{"role":"assistant","reasoning_content":"think"}],"extension":9007199254740993,"temperature":0.7}`
+	for _, tt := range []struct{ model, want string }{
+		{"eu.anthropic.claude-opus-4-8-v1", `{"stop":["end"],"messages":[{"role":"assistant","reasoning_content":"think"}],"extension":9007199254740993}`},
+		{"openai/gpt-6.2-sol", `{"messages":[{"role":"assistant","reasoning_content":"think"}],"extension":9007199254740993}`},
+		{"gpt-4o", input},
+	} {
+		t.Run(tt.model, func(t *testing.T) {
+			info := &RelayInfo{OriginModelName: "alias", ChannelMeta: &ChannelMeta{UpstreamModelName: tt.model}}
+			original, originalCloser, err := NewOutboundJSONBody([]byte(input))
+			require.NoError(t, err)
+			defer originalCloser.Close()
+			body, closer, err := FilterModelSamplingBody(original, info)
+			require.NoError(t, err)
+			defer closer.Close()
+
+			got, err := io.ReadAll(body)
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, string(got))
+			replay, err := body.(common.ReplayableBody).NewReader()
+			require.NoError(t, err)
+			defer replay.Close()
+			replayed, err := io.ReadAll(replay)
+			require.NoError(t, err)
+			assert.Equal(t, got, replayed)
+		})
+	}
+}
+
+func TestChatReasoningHistoryCanBeReplayedForDifferentChannels(t *testing.T) {
+	var request dto.GeneralOpenAIRequest
+	require.NoError(t, common.UnmarshalJsonStr(`{"messages":[{"role":"assistant","reasoning_content":"","reasoning_text":"check first","reasoning_details":[{"type":"thinking","signature":"signed"}],"tool_calls":[{"id":"c1","type":"function","function":{"name":"lookup","arguments":"{}"}}]}]}`, &request))
+	for _, field := range []string{dto.ReasoningFieldReasoning, dto.ReasoningFieldContent} {
+		outbound, err := common.DeepCopy(&request)
+		require.NoError(t, err)
+		NormalizeChatReasoningHistory(outbound, dto.ChannelSettings{ReasoningContentField: field})
+		wire, err := common.Marshal(outbound.Messages[0])
+		require.NoError(t, err)
+		var message map[string]common.RawMessage
+		require.NoError(t, common.Unmarshal(wire, &message))
+		assert.Equal(t, `"check first"`, string(message[field]))
+		assert.NotContains(t, message, dto.ReasoningFieldText)
+		assert.JSONEq(t, `[{"type":"thinking","signature":"signed"}]`, string(message["reasoning_details"]))
+		assert.Contains(t, string(message["tool_calls"]), "lookup")
+	}
+	assert.Equal(t, "check first", *request.Messages[0].ReasoningText)
+	assert.Empty(t, *request.Messages[0].ReasoningContent)
 }

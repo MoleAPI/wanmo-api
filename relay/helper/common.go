@@ -9,14 +9,17 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/pkg/aimark"
+	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
+	"github.com/tidwall/gjson"
 )
 
 // streamKeepAliveWriter 在业务写入前保活，写入开始时等待心跳退出。
@@ -246,27 +249,30 @@ func ClaudeData(c *gin.Context, resp dto.ClaudeResponse) error {
 	return nil
 }
 
-func ClaudeChunkData(c *gin.Context, resp dto.ClaudeResponse, data string) {
-	if requestContextDone(c) {
-		return
-	}
-
-	RenderMarkedEvent(c, resp.Type, []byte(data))
-	_ = FlushWriter(c)
+func ClaudeChunkData(c *gin.Context, resp dto.ClaudeResponse, data string) error {
+	return writeStreamEvent(c, resp.Type, data)
 }
 
 func ResponseChunkData(c *gin.Context, resp dto.ResponsesStreamResponse, data string) error {
+	return writeStreamEvent(c, resp.Type, data)
+}
+
+func writeStreamEvent(c *gin.Context, eventType, data string) error {
 	if requestContextDone(c) {
 		return fmt.Errorf("request context done: %w", c.Request.Context().Err())
 	}
 
-	if err := RenderMarkedEvent(c, resp.Type, []byte(data)); err != nil {
+	if err := RenderMarkedEvent(c, eventType, publicStreamError(c, eventType, []byte(data))); err != nil {
 		return err
 	}
 	return FlushWriter(c)
 }
 
 func StringData(c *gin.Context, str string) error {
+	return writeStreamData(c, publicStreamError(c, "", []byte(str)))
+}
+
+func writeStreamData(c *gin.Context, data []byte) error {
 	if c == nil || c.Writer == nil {
 		return errors.New("context or writer is nil")
 	}
@@ -275,8 +281,38 @@ func StringData(c *gin.Context, str string) error {
 		return fmt.Errorf("request context done: %w", c.Request.Context().Err())
 	}
 
-	RenderMarkedEvent(c, "", []byte(str))
+	RenderMarkedEvent(c, "", data)
 	return FlushWriter(c)
+}
+
+func publicStreamError(c *gin.Context, eventType string, data []byte) []byte {
+	if eventType == "" {
+		eventType = gjson.GetBytes(data, "type").String()
+	}
+	errorData := gjson.GetBytes(data, "error")
+	switch eventType {
+	case "response.failed", "response.error", "error", "upstream_error":
+	default:
+		if !errorData.Exists() || errorData.Type == gjson.Null || errorData.Raw == "{}" || errorData.Raw == `""` {
+			return data
+		}
+	}
+	if c != nil {
+		logger.LogWarn(c, "upstream stream error: %s", string(data))
+	}
+	_, public := service.PublicUpstreamError(http.StatusServiceUnavailable, string(data))
+	switch eventType {
+	case "response.failed":
+		data, _ = common.Marshal(gin.H{
+			"type":     eventType,
+			"response": gin.H{"status": "failed", "error": public},
+		})
+	case "response.error":
+		data, _ = common.Marshal(gin.H{"type": eventType, "code": public.Code, "message": public.Message})
+	default:
+		data, _ = common.Marshal(gin.H{"type": "error", "error": public})
+	}
+	return data
 }
 
 // RenderMarkedEvent writes one SSE event with its generated media marked, after
@@ -335,7 +371,7 @@ func ObjectData(c *gin.Context, object any) error {
 	if err != nil {
 		return fmt.Errorf("error marshalling object: %w", err)
 	}
-	return StringData(c, string(jsonData))
+	return writeStreamData(c, jsonData)
 }
 
 const doneSentKey = "uno_stream_done_sent"
@@ -362,6 +398,30 @@ func Done(c *gin.Context) {
 	}
 	c.Set(doneSentKey, true)
 	_ = StringData(c, "[DONE]")
+}
+
+// StreamErrorData ends a stream whose response has already started with an
+// error event in the client's protocol, and records the failure on the
+// response stream status.
+func StreamErrorData(c *gin.Context, format types.RelayFormat, apiError *types.NewAPIError) {
+	status, _ := common.GetContextKeyType[*relaycommon.StreamStatus](c, constant.ContextKeyResponseStreamStatus)
+	// An adaptor can return an error for a refund after it has already sent
+	// response.failed. Appending a Chat error and [DONE] corrupts that stream.
+	if format == types.RelayFormatOpenAIResponses && status.ResponseFailed() {
+		return
+	}
+	if status == nil {
+		status = relaycommon.NewStreamStatus()
+		common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, status)
+	}
+	status.MarkFailed(string(apiError.GetErrorCode()), string(apiError.GetErrorType()), apiError.StatusCode)
+	upstreamURLs := common.UpstreamAddresses(c)
+	if format == types.RelayFormatClaude {
+		_ = ClaudeData(c, dto.ClaudeResponse{Type: "error", Error: apiError.ToClaudeError(upstreamURLs...)})
+		return
+	}
+	_ = ObjectData(c, gin.H{"error": apiError.ToOpenAIError(upstreamURLs...)})
+	Done(c)
 }
 
 func WssString(c *gin.Context, ws *websocket.Conn, str string) error {

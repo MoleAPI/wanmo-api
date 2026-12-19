@@ -39,6 +39,7 @@ const (
 	MsgDistributorInvalidPlayground            = "distributor.invalid_playground_request"
 	MsgDistributorGroupAccessDenied            = "distributor.group_access_denied"
 	MsgDistributorGetChannelFailed             = "distributor.get_channel_failed"
+	MsgDistributorModelNotFound                = "distributor.model_not_found"
 	MsgDistributorNoAvailableChannel           = "distributor.no_available_channel"
 	MsgDistributorNoAvailableChannelTaskPlugin = "distributor.no_available_channel_task_plugin"
 	MsgDistributorInvalidParseModel            = "distributor.invalid_request_parse_model"
@@ -52,6 +53,11 @@ const (
 	MsgRelaySharedTaskPriceNeedsOverride = "relay.shared_task_price_needs_override"
 	MsgRelayTaskPriceNotConfigured       = "relay.task_price_not_configured"
 	MsgRelayTaskChannelDisabled          = "relay.task_channel_disabled"
+	MsgRelayImagenChannel                = "relay.imagen_channel"
+	MsgRelayImagenRequest                = "relay.imagen_request"
+	MsgRelayImagenInvalidReply           = "relay.imagen_invalid_reply"
+	MsgRelayImagenEmpty                  = "relay.imagen_empty"
+	MsgRelayImagenFiltered               = "relay.imagen_filtered"
 	MsgRelayGroupSaturated               = "relay.group_saturated"
 	MsgRelayGroupUpstreamSaturated       = "relay.group_upstream_saturated"
 	MsgRelayRetryGetChannelFailed        = "relay.retry_get_channel_failed"
@@ -60,6 +66,7 @@ const (
 	MsgRelayRequestRejected              = "relay.request_rejected"
 	MsgRelayRequestPluginFailed          = "relay.request_plugin_failed"
 	MsgRelayResponseRejected             = "relay.response_rejected"
+	MsgRelayUpstreamNoOutput             = "relay.upstream_no_output"
 )
 
 // Emails and the name of the token created at registration, in the
@@ -114,6 +121,10 @@ const (
 	MsgChannelNotifyDisabledContent  = "channel.notify_disabled_content"
 	MsgChannelNotifyEnabledSubject   = "channel.notify_enabled_subject"
 	MsgChannelNotifyEnabledContent   = "channel.notify_enabled_content"
+	MsgChannelModelPausedSubject     = "channel.model_paused_subject"
+	MsgChannelModelPausedContent     = "channel.model_paused_content"
+	MsgChannelModelRecoveredSubject  = "channel.model_recovered_subject"
+	MsgChannelModelRecoveredContent  = "channel.model_recovered_content"
 	MsgChannelNotifyScheduledSubject = "channel.notify_scheduled_subject"
 	MsgChannelTestCompletedSubject   = "channel.test_completed_subject"
 	MsgChannelTestCompletedContent   = "channel.test_completed_content"

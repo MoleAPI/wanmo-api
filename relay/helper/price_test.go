@@ -802,3 +802,67 @@ func (s *priceTestReservation) GetPreConsumedQuota() int { return s.held }
 func (s *priceTestReservation) Reserve(quota int) error  { s.held = max(s.held, quota); return nil }
 
 func (s *priceTestReservation) ReserveBeforeSubmit(quota int) error { return s.Reserve(quota) }
+
+// A user group's own ratio for a group overrides the group's ratio, whatever
+// tier the group is registered as (T2-6).
+func TestHandleGroupRatioPrefersUserGroupRatioOverTier(t *testing.T) {
+	saved := map[string]string{}
+	require.NoError(t, config.GlobalConfig.SaveToDB(func(key, value string) error {
+		saved[key] = value
+		return nil
+	}))
+	t.Cleanup(func() { require.NoError(t, config.GlobalConfig.LoadFromDB(saved)) })
+	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
+		"group_ratio_setting.group_ratio":       `{"default": 1, "temp": 0.1}`,
+		"group_ratio_setting.group_group_ratio": `{"vip": {"temp": 0.08}}`,
+		ratio_setting.GroupTierOptionKey:        `{"temp": {"tier": "temp", "public": true}}`,
+	}))
+	for _, tc := range []struct {
+		userGroup   string
+		wantRatio   float64
+		wantSpecial bool
+	}{
+		{userGroup: "vip", wantRatio: 0.08, wantSpecial: true},
+		{userGroup: "default", wantRatio: 0.1},
+	} {
+		t.Run(tc.userGroup, func(t *testing.T) {
+			ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+			info := &relaycommon.RelayInfo{UserGroup: tc.userGroup, UsingGroup: "temp"}
+			got := HandleGroupRatio(ctx, info)
+			assert.Equal(t, tc.wantRatio, got.GroupRatio)
+			assert.Equal(t, tc.wantSpecial, got.HasSpecialRatio)
+		})
+	}
+}
+
+// A ":free" model with no price of its own bills at zero instead of being
+// refused as unpriced, and never inherits the paid twin's price.
+func TestModelPriceHelperBillsUnpricedFreeModelAtZero(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	savedRatios := ratio_setting.ModelRatio2JSONString()
+	t.Cleanup(func() { require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(savedRatios)) })
+	oldSelfUse := operation_setting.SelfUseModeEnabled
+	operation_setting.SelfUseModeEnabled = false
+	t.Cleanup(func() { operation_setting.SelfUseModeEnabled = oldSelfUse })
+	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"free-lane-model": 2.5}`))
+
+	for _, tc := range []struct {
+		model     string
+		wantRatio float64
+	}{
+		{model: "free-lane-model:free", wantRatio: 0},
+		{model: "free-lane-model", wantRatio: 2.5},
+	} {
+		t.Run(tc.model, func(t *testing.T) {
+			ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+			ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+			info := &relaycommon.RelayInfo{OriginModelName: tc.model, UserGroup: "default", UsingGroup: "default"}
+			priceData, err := ModelPriceHelper(ctx, info, 1000, &types.TokenCountMeta{})
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantRatio, priceData.ModelRatio)
+			if tc.wantRatio == 0 {
+				assert.Zero(t, priceData.QuotaToPreConsume)
+			}
+		})
+	}
+}

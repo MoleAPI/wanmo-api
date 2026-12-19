@@ -38,6 +38,8 @@ var emptyResponseFailCounts sync.Map  // channelId -> emptyResponseWindow, fallb
 var channelSuccessCounts sync.Map     // channelId -> emptyResponseWindow, fallback when Redis is unavailable
 var channelFailureCounts sync.Map     // channelId -> emptyResponseWindow, fallback when Redis is unavailable
 var channelFailureStreaks sync.Map    // channelId -> int, fallback when Redis is unavailable
+var channelDeadLaneCounts sync.Map    // channelId -> emptyResponseWindow, fallback when Redis is unavailable
+var channelLastSuccess sync.Map       // channelId -> time.Time, fallback when Redis is unavailable
 var channelTruncationCounts sync.Map  // channelId -> emptyResponseWindow, fallback when Redis is unavailable
 var channelLongRequestCounts sync.Map // channelId -> emptyResponseWindow, fallback when Redis is unavailable
 
@@ -64,6 +66,47 @@ func channelTruncationCounterKey(channelId int) string {
 
 func channelLongRequestCounterKey(channelId int) string {
 	return fmt.Sprintf("channel_long_request:%d", channelId)
+}
+
+func channelDeadLaneKey(channelId int) string {
+	return fmt.Sprintf("channel_dead_lane:%d", channelId)
+}
+
+// DeadLaneStreakFloor is how many lane failures (CountsTowardDeadLane) a lane may
+// return in one counter window, with no success in it, before it is pulled. Lanes
+// answered every request with the same failure for days: one free lane passed
+// "allowance exhausted" to 400 requests over three days, and 16 lanes held 10 to
+// 1,662 failures with no success in a day (2026-12-13, 2026-12-14).
+const DeadLaneStreakFloor = 10
+
+// RecordDeadLaneFailure counts a lane failure on the channel's fixed window and
+// returns the count. A success clears it.
+func RecordDeadLaneFailure(channelId int) int {
+	return bumpWindowCounter(channelDeadLaneKey(channelId), &channelDeadLaneCounts, channelId)
+}
+
+// DeadLaneQuietPeriod is how long a lane must go without any success before a
+// streak pulls it. One window alone pulled healthy lanes on a ten minute burst of
+// 429s: a 7 day replay tripped five lanes above 90% success that way, and none
+// once the hour was required (2026-12-14).
+const DeadLaneQuietPeriod = time.Hour
+
+func channelLastSuccessKey(channelId int) string {
+	return fmt.Sprintf("channel_last_ok:%d", channelId)
+}
+
+// NoSuccessWithin reports whether the channel served no request in the last d.
+// The record lives twice the quiet period, so a missing one means none.
+func NoSuccessWithin(channelId int, d time.Duration) bool {
+	if common.RedisEnabled {
+		last, err := common.RDB.Get(context.Background(), channelLastSuccessKey(channelId)).Int64()
+		if err != nil {
+			return true
+		}
+		return time.Since(time.Unix(last, 0)) >= d
+	}
+	v, ok := channelLastSuccess.Load(channelId)
+	return !ok || time.Since(v.(time.Time)) >= d
 }
 
 func channelFailureStreakKey(channelId int) string {
@@ -381,9 +424,14 @@ func ResetRecoveryProbePasses(channelId int) {
 // first hit so the count self-expires, and returns the new value. Falls back to an
 // in-process fixed window when Redis is unavailable.
 func bumpWindowCounter(key string, fallback *sync.Map, id any) int {
+	return bumpWindowCounterFor(key, fallback, id, emptyResponseCounterTTL)
+}
+
+// bumpWindowCounterFor is bumpWindowCounter over a window of ttl.
+func bumpWindowCounterFor(key string, fallback *sync.Map, id any, ttl time.Duration) int {
 	if common.RedisEnabled {
 		ctx := context.Background()
-		n, err := common.RedisIncrExpire(ctx, key, emptyResponseCounterTTL)
+		n, err := common.RedisIncrExpire(ctx, key, ttl)
 		if err == nil {
 			return int(n)
 		}
@@ -393,7 +441,7 @@ func bumpWindowCounter(key string, fallback *sync.Map, id any) int {
 	next := emptyResponseWindow{count: 1, start: now}
 	if v, ok := fallback.Load(id); ok {
 		prev := v.(emptyResponseWindow)
-		if now.Sub(prev.start) < emptyResponseCounterTTL {
+		if now.Sub(prev.start) < ttl {
 			next = emptyResponseWindow{count: prev.count + 1, start: prev.start}
 		}
 	}
@@ -404,6 +452,11 @@ func bumpWindowCounter(key string, fallback *sync.Map, id any) int {
 // readWindowCounter returns the current value of a fixed-window counter without
 // mutating it (Redis GET, or the live in-process window).
 func readWindowCounter(key string, fallback *sync.Map, id any) int {
+	return readWindowCounterFor(key, fallback, id, emptyResponseCounterTTL)
+}
+
+// readWindowCounterFor is readWindowCounter over a window of ttl.
+func readWindowCounterFor(key string, fallback *sync.Map, id any, ttl time.Duration) int {
 	if common.RedisEnabled {
 		ctx := context.Background()
 		n, err := common.RDB.Get(ctx, key).Int()
@@ -414,7 +467,7 @@ func readWindowCounter(key string, fallback *sync.Map, id any) int {
 	}
 	if v, ok := fallback.Load(id); ok {
 		w := v.(emptyResponseWindow)
-		if time.Since(w.start) < emptyResponseCounterTTL {
+		if time.Since(w.start) < ttl {
 			return w.count
 		}
 	}
@@ -459,6 +512,13 @@ func RecordChannelSuccess(channelId int) {
 	ClearLaneCooldown(channelId)
 	// Any success breaks the run, so the streak must not survive it.
 	resetFailureStreak(channelId)
+	if common.RedisEnabled {
+		ctx := context.Background()
+		common.RDB.Del(ctx, channelDeadLaneKey(channelId))
+		common.RDB.Set(ctx, channelLastSuccessKey(channelId), time.Now().Unix(), 2*DeadLaneQuietPeriod)
+	}
+	channelDeadLaneCounts.Delete(channelId)
+	channelLastSuccess.Store(channelId, time.Now())
 }
 
 // RecordEmptyResponseFailure bumps the empty-response counter for a channel and
@@ -695,6 +755,9 @@ func DisableChannel(channelError types.ChannelError, reason string, opts ...mode
 	success := model.UpdateChannelStatus(channelError.ChannelId, channelError.UsingKey, common.ChannelStatusAutoDisabled, reason, opts...)
 	if success {
 		closeWebSockets, channel := shouldCloseActiveWebSocketsAfterDisable(channelError.ChannelId)
+		if channel != nil && channel.Status == common.ChannelStatusAutoDisabled {
+			EmitIMSChannelEvent(NewIMSChannelEvent(channel, "disabled", reason, false))
+		}
 		if closeWebSockets {
 			CloseActiveWebSocketsForChannel(channelError.ChannelId, ChannelDisabledCloseReason)
 		}
@@ -712,6 +775,11 @@ func DisableChannel(channelError types.ChannelError, reason string, opts ...mode
 
 func EnableChannel(channelId int, usingKey string, channelName string, opts ...model.ChannelStatusChangeOpt) {
 	success := model.UpdateChannelStatus(channelId, usingKey, common.ChannelStatusEnabled, "", opts...)
+	if success {
+		if channel, err := model.GetChannelById(channelId, true); err == nil && channel.Status == common.ChannelStatusEnabled {
+			EmitIMSChannelEvent(NewIMSChannelEvent(channel, "enabled", "", false))
+		}
+	}
 	if success && operation_setting.GetMonitorSetting().ChannelStatusNotifyEnabled {
 		params := map[string]any{"Name": channelName, "Id": channelId}
 		NotifyChannelWatchers(formatNotifyType(channelId, common.ChannelStatusEnabled), func(lang string) (string, string) {

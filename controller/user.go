@@ -136,7 +136,7 @@ func loginMethodFromContext(c *gin.Context) string {
 		return method
 	}
 	switch c.FullPath() {
-	case "/api/user/login":
+	case "/api/user/login", "/api/user/register":
 		return "password"
 	case "/api/user/login/2fa":
 		return "2fa"
@@ -558,7 +558,7 @@ func passwordRegistrationPolicy() (requireEmail bool, err error) {
 	return common.EmailVerificationEnabled, nil
 }
 
-func Register(c fuego.ContextWithBody[dto.RegisterRequest]) (dto.MessageResponse, error) {
+func Register(c fuego.ContextWithBody[dto.RegisterRequest]) (any, error) {
 	ginCtx := dto.GinCtx(c)
 	requireEmail, err := passwordRegistrationPolicy()
 	if err != nil {
@@ -636,16 +636,12 @@ func Register(c fuego.ContextWithBody[dto.RegisterRequest]) (dto.MessageResponse
 		return dto.FailMsg(err.Error())
 	}
 
-	var insertedUser model.User
-	if err := model.DB.Where("username = ?", cleanUser.Username).First(&insertedUser).Error; err != nil {
-		return dto.FailMsg("User registration failed or user ID retrieval failed")
-	}
-	if err := model.RecordUserAttribution(insertedUser.Id, "password", affCode, inviterId, req.Attribution); err != nil {
-		common.SysLog(common.LogText("failed to record user attribution for %d: %s", insertedUser.Id, err.Error()))
+	if err := model.RecordUserAttribution(cleanUser.Id, "password", affCode, inviterId, req.Attribution); err != nil {
+		common.SysLog(common.LogText("failed to record user attribution for %d: %s", cleanUser.Id, err.Error()))
 	}
 	if terms := (model.TermsShown{Version: strings.TrimSpace(req.TermsVersion), Locale: strings.TrimSpace(req.TermsLocale), Text: strings.TrimSpace(req.TermsText)}); terms.Valid() {
-		if err := model.RecordTermsAcceptance(insertedUser.Id, model.TermsSourceRegister, terms); err != nil {
-			common.SysError(common.LogText("failed to record terms acceptance for user %d: %s", insertedUser.Id, err.Error()))
+		if err := model.RecordTermsAcceptance(cleanUser.Id, model.TermsSourceRegister, terms); err != nil {
+			common.SysError(common.LogText("failed to record terms acceptance for user %d: %s", cleanUser.Id, err.Error()))
 		}
 	}
 	if constant.GenerateDefaultToken {
@@ -655,7 +651,7 @@ func Register(c fuego.ContextWithBody[dto.RegisterRequest]) (dto.MessageResponse
 			return dto.FailMsg("Failed to generate default token")
 		}
 		token := model.Token{
-			UserId:             insertedUser.Id,
+			UserId:             cleanUser.Id,
 			Name:               cleanUser.Username + "'s initial token",
 			Key:                key,
 			CreatedTime:        common.GetTimestamp(),
@@ -674,7 +670,15 @@ func Register(c fuego.ContextWithBody[dto.RegisterRequest]) (dto.MessageResponse
 		}
 	}
 
-	return dto.Msg("")
+	common.OptionMapRWMutex.RLock()
+	loginEnabled := common.PasswordLoginEnabled
+	common.OptionMapRWMutex.RUnlock()
+	if !loginEnabled {
+		return dto.Msg("")
+	}
+	setupLogin(&cleanUser, nil, ginCtx)
+	// setupLogin writes the response. A nil interface stops Fuego from writing a second one.
+	return nil, nil
 }
 
 func GetAllUsers(c fuego.ContextNoBody) (*dto.Response[dto.PageData[*model.User]], error) {

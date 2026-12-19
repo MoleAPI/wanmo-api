@@ -204,6 +204,10 @@ func GlobalAPIRateLimit() func(c *gin.Context) {
 	return defNext
 }
 
+func WaitlistRateLimit() gin.HandlerFunc {
+	return rateLimitFactory(5, 60, "waitlist")
+}
+
 func CriticalRateLimit() func(c *gin.Context) {
 	if common.CriticalRateLimitEnable {
 		return rateLimitFactory(common.CriticalRateLimitNum, common.CriticalRateLimitDuration, "CT")

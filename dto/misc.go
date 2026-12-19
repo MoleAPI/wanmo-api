@@ -83,6 +83,7 @@ type StatusData struct {
 	PrivacyPolicyUrl           string      `json:"privacy_policy_url,omitempty"`
 	AboutUrl                   string      `json:"about_url,omitempty"`
 	CheckinEnabled             bool        `json:"checkin_enabled"`
+	EmailLinkLogin             bool        `json:"email_link_login"`
 	PasswordLoginEnabled       bool        `json:"password_login_enabled"`
 	PasswordRegisterEnabled    bool        `json:"password_register_enabled"`
 	LogExportEnabled           bool        `json:"log_export_enabled"`

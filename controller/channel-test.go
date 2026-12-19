@@ -958,6 +958,9 @@ func isEmptyTestResponseBody(respBody []byte, isStream bool) bool {
 }
 
 func chatChoiceHasOutput(message ojson.Result, finishReason string) bool {
+	if relaycommon.IsOutputLimitReason(finishReason) {
+		return true
+	}
 	if !message.Exists() {
 		return false
 	}
@@ -970,13 +973,7 @@ func chatChoiceHasOutput(message ojson.Result, finishReason string) bool {
 	if message.Get("function_call").Exists() {
 		return true
 	}
-	// Reasoning-only counts as output only when the turn completed (Qwen-style
-	// thinking where reasoning is the answer). finish_reason=length with empty
-	// content means the model ran out of budget mid-reasoning and never produced
-	// an answer (GLM with thinking left on) - blank to the user, so the probe
-	// treats it as empty and disables the channel.
-	return strings.TrimSpace(message.Get("reasoning_content").String()) != "" &&
-		finishReason != constant.FinishReasonLength
+	return strings.TrimSpace(message.Get("reasoning_content").String()) != ""
 }
 
 func shouldUseStreamForAutomaticChannelTest(channel *model.Channel) bool {
@@ -1168,8 +1165,8 @@ func buildTestRequest(model string, endpointType string, channel *model.Channel,
 		testRequest.MaxTokens = lo.ToPtr(uint(3000))
 	} else {
 		// PROD-ONLY (fork): default-reasoning models (glm-5/deepseek-r1/qwen3/...)
-		// have no "thinking" in the name; without a bump their 16-token probe returns
-		// empty content and DisableOnEmptyResponse false-disables the channel.
+		// have no "thinking" in the name; their 16-token probe can end
+		// before producing visible text.
 		testRequest.MaxTokens = lo.ToPtr(reasoningProbeMaxTokens(model, 16))
 	}
 
@@ -1956,9 +1953,7 @@ func isEmbeddingModel(modelName string) bool {
 // chain-of-thought (reasoning_content) even WITHOUT "thinking" in the name (GLM
 // 4.6+/5.x, DeepSeek V3.1+/R1, Qwen3, MiniMax M*, Kimi K2 thinking, gpt-oss,
 // magistral, ernie-x/-thinking). The tiny 16-token channel-test budget is spent
-// entirely on reasoning, so content comes back empty; with DisableOnEmptyResponse
-// that auto-disables a healthy channel every cron cycle. Give these a generous
-// probe budget so post-reasoning content still fits.
+// entirely on reasoning. Give these a generous probe budget so visible content still fits.
 var reasoningProbeKeywords = []string{
 	"thinking", "reasoning", "reasoner",
 	"glm-4.6", "glm-4.7", "glm-5", "glm-z",

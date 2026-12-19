@@ -27,8 +27,7 @@ import (
 
 // OpenAIResponseHasOutput reports whether a non-stream OpenAI chat response
 // carries usable output in any choice: text content, reasoning, a tool call, or
-// a legacy text completion. Mirrors chatChoiceHasOutput in the channel autotest
-// so the live path and the scheduled test agree on "empty".
+// a legacy text completion. Budget stops are handled separately.
 func OpenAIResponseHasOutput(resp *dto.OpenAITextResponse) bool {
 	for i := range resp.Choices {
 		msg := &resp.Choices[i].Message
@@ -38,11 +37,7 @@ func OpenAIResponseHasOutput(resp *dto.OpenAITextResponse) bool {
 		if len(msg.ParseToolCalls()) > 0 {
 			return true
 		}
-		// Reasoning-only counts as output only when the turn actually completed
-		// (a thinking model whose reasoning IS the answer, e.g. Qwen). A
-		// finish_reason=length with empty content means the model ran out of
-		// budget mid-reasoning and never produced an answer (GLM with thinking
-		// left on) - blank to the user, so treat it as empty and auto-disable.
+		// The caller handles budget stops separately from visible output.
 		if meaningfulRunes(msg.GetReasoningContent()) > 0 &&
 			resp.Choices[i].FinishReason != constant.FinishReasonLength {
 			return true
@@ -51,12 +46,7 @@ func OpenAIResponseHasOutput(resp *dto.OpenAITextResponse) bool {
 	return false
 }
 
-// streamHadOutput is the streaming twin of OpenAIResponseHasOutput: reasoning
-// counts as the answer only when the turn actually completed (Qwen-style models
-// whose reasoning IS the reply). A stream that ends mid-reasoning - on a length
-// ceiling, or with no finish_reason at all because the upstream just stopped -
-// rendered blank to the reader, so it is an empty response no matter how many
-// reasoning tokens it burned.
+// A reasoning-only stream counts as output only if the turn completed.
 func streamHadOutput(stats *StreamOutputStats, toolCount int) bool {
 	if toolCount > 0 {
 		return true
@@ -438,12 +428,8 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 
 	info.StreamStatus.RequireTerminal()
 
-	// A stream that finished with no usable output (empty content, no tool calls):
-	// either the upstream sent nothing usable at all (a silent free-tier reseller
-	// under load), or only reasoning that never reached an answer (GLM with thinking
-	// left on burning its budget on reasoning_content). Neither showed the reader an
-	// answer, so both fail over before the final chunk or [DONE] is written.
-	//
+	// A length stop is billable even if the model spent its entire budget on
+	// hidden reasoning. Other blank streams can still fail over.
 	// Judged on outputStats, NOT responseTextBuilder: the builder also holds
 	// reasoning because it feeds billing, so testing it for emptiness only ever
 	// caught the first shape and was blind to every reasoning-only stream.
@@ -456,6 +442,7 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 	// A legacy completion answers in choices[].text, which this check does not read.
 	if info.RelayFormat == types.RelayFormatOpenAI && info.RelayMode != relayconstant.RelayModeCompletions &&
 		operation_setting.GetMonitorSetting().DisableOnEmptyResponse &&
+		!relaycommon.IsOutputLimitReason(outputStats.FinishReason) &&
 		!streamHadOutput(&outputStats, toolCount) &&
 		!(clientCappedOutput(info) && outputStats.ReasoningChars > 0) {
 		contentFiltered := streamFinishedOnContentFilter(lastStreamData)
@@ -497,6 +484,18 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 	}
 
 	if info.RelayFormat == types.RelayFormatOpenAI {
+		if relaycommon.IsOutputLimitReason(outputStats.FinishReason) {
+			// The stop can be buffered ahead of a usage-only chunk.
+			for _, data := range pendingFlush {
+				_ = HandleStreamFormat(c, info, data, info.ChannelSetting.ForceFormat, info.ChannelSetting.ThinkingToContent)
+			}
+			// Keep the stop when it shares a chunk with unrequested usage.
+			if !shouldSendLastResp && gjson.Get(lastStreamData, "choices.#").Int() > 0 {
+				if terminal, err := ojson.Delete(lastStreamData, "usage"); err == nil {
+					lastStreamData, shouldSendLastResp = terminal, true
+				}
+			}
+		}
 		if shouldSendLastResp {
 			_ = sendStreamData(c, info, lastStreamData, info.ChannelSetting.ForceFormat, info.ChannelSetting.ThinkingToContent)
 		}
@@ -769,6 +768,7 @@ func OpenaiHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Respo
 	// text is blank to the reader and fails over, without counting against the lane.
 	if info.RelayFormat == types.RelayFormatOpenAI && info.RelayMode != relayconstant.RelayModeCompletions &&
 		operation_setting.GetMonitorSetting().DisableOnEmptyResponse &&
+		!relaycommon.IsOutputLimitReason(info.FinishReason) &&
 		!OpenAIResponseHasOutput(&simpleResponse) &&
 		!(clientCappedOutput(info) && responseHasReasoning(&simpleResponse)) {
 		return nil, types.NewOpenAIError(

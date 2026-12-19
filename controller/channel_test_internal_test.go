@@ -1073,3 +1073,9 @@ func TestProcessChannelErrorRoutesModelFaults(t *testing.T) {
 		})
 	}
 }
+
+func TestChannelProbeOutputLimit(t *testing.T) {
+	assert.False(t, isEmptyTestResponseBody([]byte(`{"choices":[{"message":{"content":""},"finish_reason":"length"}]}`), false))
+	assert.False(t, isEmptyTestResponseBody([]byte(`data: {"choices":[{"delta":{},"finish_reason":"length"}]}`), true))
+	assert.True(t, isEmptyTestResponseBody([]byte(`{"choices":[{"message":{"content":""},"finish_reason":"stop"}]}`), false))
+}

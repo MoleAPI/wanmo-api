@@ -86,6 +86,9 @@ func SetApiRouter(router *gin.Engine, engine *fuego.Engine) {
 
 		publicResetPwd := dto.NewRouter(engine, apiRouter.Group("", middleware.DisableCache(), middleware.CriticalRateLimit(), middleware.EmailVerificationRateLimit(), middleware.TurnstileCheck(), middleware.EmailRecipientRateLimit()), "Auth", secPublic())
 		dto.GetP(publicResetPwd, "/reset_password", controller.SendPasswordResetEmail, dto.TurnstileQuery())
+		waitlist := apiRouter.Group("/waitlist", middleware.DisableCache())
+		waitlist.POST("", middleware.WaitlistRateLimit(), middleware.AnonymousRequestBodyLimit(), middleware.TurnstileCheck(), controller.JoinWaitlist)
+		waitlist.GET("/export", middleware.RootAuth(), middleware.NoPAT(), controller.ExportWaitlist)
 		publicContact := dto.NewRouter(engine, apiRouter.Group("", middleware.CriticalRateLimit(), middleware.TurnstileCheck()), "Contact", secPublic())
 		dto.PostB(publicContact, "/contact", controller.SendContactMessage, dto.TurnstileQuery())
 

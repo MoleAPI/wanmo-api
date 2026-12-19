@@ -150,7 +150,7 @@ func SetApiRouter(router *gin.Engine, engine *fuego.Engine) {
 
 		// Public user routes (stay as *gin.Context -- sessions)
 		userPublicTurnstile := dto.NewRouter(engine, userGroup.Group("", middleware.CriticalRateLimit(), middleware.TurnstileCheck()), "User", secPublic())
-		dto.PostB(userPublicTurnstile, "/register", controller.Register, dto.TurnstileQuery())
+		dto.PostB(userPublicTurnstile, "/register", controller.Register, dto.GinResp[dto.Response[dto.RegisterData]](), dto.TurnstileQuery())
 		passwordLogin := dto.NewRouter(engine, userGroup.Group("", middleware.CriticalRateLimit(), middleware.DisableCache(), middleware.AnonymousRequestBodyLimit(), middleware.PasswordLoginAudit(), middleware.TurnstileCheck()), "User", secPublic())
 		passwordLogin.GinPost("/login", controller.Login, dto.GinResp[dto.Response[dto.LoginData]](), dto.GinBody[dto.LoginRequest](), dto.TurnstileQuery())
 		userPublicCritical := dto.NewRouter(engine, userGroup.Group("", middleware.CriticalRateLimit()), "User", secPublic())

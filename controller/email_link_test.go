@@ -20,11 +20,29 @@ import (
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/system_setting"
 	"github.com/gin-gonic/gin"
+	"github.com/go-fuego/fuego"
 	"github.com/stretchr/testify/require"
 )
 
 type registrationIPLock struct {
 	Bucket string `gorm:"primaryKey;size:2"`
+}
+
+func TestEmailLinkOption(t *testing.T) {
+	db := setupManageUserTestDB(t)
+	require.NoError(t, db.AutoMigrate(&model.Option{}, &model.SystemTask{}))
+	options, enabled := common.OptionMap, common.EmailLinkLoginEnabled
+	t.Cleanup(func() { common.OptionMap, common.EmailLinkLoginEnabled = options, enabled })
+	common.OptionMap = map[string]string{}
+	for _, value := range []string{"true", "false"} {
+		require.NoError(t, model.UpdateOption("EmailLinkLoginEnabled", value))
+		status, err := GetStatus(fuego.NewMockContext[any, any](nil, nil))
+		require.NoError(t, err)
+		require.Equal(t, value == "true", status.Data.EmailLinkLogin)
+		data, err := common.Marshal(status.Data)
+		require.NoError(t, err)
+		require.True(t, bytes.Contains(data, []byte(`"email_link_login":`+value)))
+	}
 }
 
 func TestEmailLinkLogin(t *testing.T) {

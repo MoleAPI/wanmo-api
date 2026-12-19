@@ -15,6 +15,8 @@ func abortWithOpenAiMessage(c *gin.Context, statusCode int, message string, code
 	codeStr := ""
 	if len(code) > 0 {
 		codeStr = string(code[0])
+	} else if statusCode == http.StatusTooManyRequests {
+		codeStr = string(types.ErrorCodeRateLimitExceeded)
 	}
 	abortWithOpenAiError(c, statusCode, message, codeStr, "")
 }

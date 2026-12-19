@@ -83,6 +83,7 @@ func TurnstileCheck() gin.HandlerFunc {
 		if token == "" || !verifyTurnstile(c, secret, token) {
 			c.AbortWithStatusJSON(http.StatusOK, gin.H{
 				"success": false,
+				"error":   gin.H{"code": "turnstile_failed"},
 				"message": "Turnstile verification failed, please refresh and try again!",
 			})
 			return

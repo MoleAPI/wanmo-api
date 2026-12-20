@@ -2,7 +2,7 @@ package types
 
 type UserSetting struct {
 	RateLimitTierOverride            string   `json:"rate_limit_tier_override,omitempty"`
-	QuotaWarningEnabled              bool     `json:"quota_warning_enabled,omitempty"`                // 额度预警总开关，默认关闭：必须显式开启才会发送，仅填写通知邮箱不生效
+	QuotaWarningEnabled              bool     `json:"quota_warning_enabled,omitempty"`                // New accounts get rejected-request notices until a warning channel is configured.
 	NotifyType                       string   `json:"notify_type,omitempty"`                          // QuotaWarningType 额度预警类型
 	QuotaWarningThreshold            float64  `json:"quota_warning_threshold,omitempty"`              // QuotaWarningThreshold 额度预警阈值
 	WebhookUrl                       string   `json:"webhook_url,omitempty"`                          // WebhookUrl webhook地址

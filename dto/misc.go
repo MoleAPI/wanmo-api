@@ -40,6 +40,10 @@ type StatusData struct {
 	TurnstileSiteKey           string      `json:"turnstile_site_key"`
 	TopUpLink                  string      `json:"top_up_link"`
 	DocsLink                   string      `json:"docs_link"`
+	QuotaForNewUser            int         `json:"quota_for_new_user"`
+	QuotaForInvitee            int         `json:"quota_for_invitee"`
+	QuotaForInviter            int         `json:"quota_for_inviter"`
+	ReferralCommissionPercent  float64     `json:"referral_commission_percent"`
 	QuotaPerUnit               float64     `json:"quota_per_unit"`
 	DisplayInCurrency          bool        `json:"display_in_currency"`
 	QuotaDisplayType           string      `json:"quota_display_type"`

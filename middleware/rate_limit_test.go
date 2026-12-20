@@ -13,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -113,16 +114,75 @@ func TestRedisEmailVerificationRateLimiterPreservesResponseAndTTL(t *testing.T) 
 	remoteAddr := "192.0.2.30:12345"
 	assert.Equal(t, http.StatusNoContent, performRateLimitRequest(router, "/verify", remoteAddr).Code)
 	assert.Equal(t, http.StatusNoContent, performRateLimitRequest(router, "/verify", remoteAddr).Code)
+	redisServer.FastForward(29750 * time.Millisecond)
 	response := performRateLimitRequest(router, "/verify", remoteAddr)
 	assert.Equal(t, http.StatusTooManyRequests, response.Code)
-	assert.JSONEq(t, `{"success":false,"error":{"code":"rate_limit_exceeded"},"message":"Please wait 30 seconds before requesting another verification code.","message_key":"Please wait {{seconds}} seconds before requesting another verification code.","message_params":{"seconds":30}}`, response.Body.String())
+	assert.Equal(t, "1", response.Header().Get("Retry-After"))
+	assert.JSONEq(t, `{"success":false,"data":{"retry_after_seconds":1},"error":{"code":"rate_limit_exceeded"},"message":"Please wait 1 seconds before requesting another verification code.","message_key":"Please wait {{seconds}} seconds before requesting another verification code.","message_params":{"seconds":1}}`, response.Body.String())
 
 	key := redisIPRateLimitKey(EmailVerificationRateLimitMark, "192.0.2.30")
 	assert.True(t, redisServer.Exists(key))
-	assert.Equal(t, time.Duration(EmailVerificationDuration)*time.Second, redisServer.TTL(key))
+	assert.Equal(t, 250*time.Millisecond, redisServer.TTL(key))
+}
+
+func isolateEmailRateLimiter(t *testing.T) {
+	previous := inMemoryRateLimiter
+	inMemoryRateLimiter = &common.InMemoryRateLimiter{}
+	inMemoryRateLimiter.Init(0)
+	t.Cleanup(func() { inMemoryRateLimiter = previous })
+}
+
+func TestEmailSendRetryAfter(t *testing.T) {
+	isolateEmailRateLimiter(t)
+	previous := common.RedisEnabled
+	t.Cleanup(func() { common.RedisEnabled = previous })
+	router := gin.New()
+	ip := EmailVerificationRateLimit()
+	send := func(c *gin.Context) { c.Status(http.StatusNoContent) }
+	router.GET("/verification", ip, EmailRecipientRateLimit(), send)
+	router.POST("/email-link", ip, func(c *gin.Context) {
+		var body struct{ Email string }
+		require.NoError(t, common.DecodeJsonBody(c.Request.Body, &body))
+		CheckEmailRecipientRateLimit(c, body.Email)
+	}, send)
+	check := func(t *testing.T, advance func(time.Duration)) {
+		request := func(method string) *httptest.ResponseRecorder {
+			w := httptest.NewRecorder()
+			req := httptest.NewRequest(method, "/verification?email=retry@example.com", nil)
+			if method == http.MethodPost {
+				req = httptest.NewRequest(method, "/email-link", strings.NewReader(`{"email":"retry@example.com"}`))
+			}
+			router.ServeHTTP(w, req)
+			return w
+		}
+		require.Equal(t, http.StatusNoContent, request(http.MethodGet).Code)
+		require.Equal(t, http.StatusNoContent, request(http.MethodPost).Code)
+		advance(7750 * time.Millisecond)
+		for _, method := range []string{http.MethodGet, http.MethodPost} {
+			w := request(method)
+			require.Equal(t, http.StatusTooManyRequests, w.Code)
+			assert.Equal(t, "23", w.Header().Get("Retry-After"))
+			assert.JSONEq(t, `{"success":false,"error":{"code":"rate_limit_exceeded"},"data":{"retry_after_seconds":23},"message":"Please wait 23 seconds before requesting another verification code.","message_key":"Please wait {{seconds}} seconds before requesting another verification code.","message_params":{"seconds":23}}`, w.Body.String())
+		}
+		advance(23 * time.Second)
+		require.Equal(t, http.StatusNoContent, request(http.MethodGet).Code)
+		w := request(http.MethodPost)
+		require.Equal(t, http.StatusTooManyRequests, w.Code)
+		assert.Equal(t, "570", w.Header().Get("Retry-After"))
+		assert.JSONEq(t, `{"success":false,"error":{"code":"rate_limit_exceeded"},"data":{"retry_after_seconds":570},"message":"Please try again later.","message_key":"Please try again later."}`, w.Body.String())
+	}
+	t.Run("memory", func(t *testing.T) {
+		common.RedisEnabled = false
+		synctest.Test(t, func(t *testing.T) { check(t, time.Sleep) })
+	})
+	t.Run("redis", func(t *testing.T) {
+		server, _ := useRateLimitMiniRedis(t)
+		check(t, server.FastForward)
+	})
 }
 
 func TestEmailRecipientRateLimit(t *testing.T) {
+	isolateEmailRateLimiter(t)
 	for _, store := range []string{"memory", "redis"} {
 		t.Run(store, func(t *testing.T) {
 			previousEnabled := common.RedisEnabled

@@ -13,6 +13,7 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
+	"github.com/QuantumNous/new-api/setting/system_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 )
@@ -20,6 +21,9 @@ import (
 func TestOnboardingErrorCodes(t *testing.T) {
 	require.NoError(t, i18n.Init())
 	user, token := setupResponsesWSRequestTest(t)
+	frontend := system_setting.FrontendAddress
+	t.Cleanup(func() { system_setting.FrontendAddress = frontend })
+	system_setting.FrontendAddress = "https://example.com/"
 	oldPrice := ratio_setting.ModelPrice2JSONString()
 	t.Cleanup(func() { require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(oldPrice)) })
 	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"gpt-4o":0.001}`))
@@ -58,6 +62,10 @@ func TestOnboardingErrorCodes(t *testing.T) {
 		t.Log(rec.Code, result.Error.Code, result.Error.Type, result.Error.Message, result.Message)
 		require.Equal(t, status, rec.Code)
 		require.Equal(t, code, result.Error.Code)
+		if code == "insufficient_user_quota" {
+			require.Equal(t, "new_api_error", result.Error.Type)
+			require.Contains(t, result.Error.Message, "Insufficient balance. Top up at https://example.com/billing")
+		}
 	}
 	check("GET", "/api/user/self", 401, "AUTH_UNAUTHORIZED")
 	reg, turn := common.RegisterEnabled, common.TurnstileCheckEnabled

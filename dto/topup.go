@@ -3,6 +3,7 @@ package dto
 // --- Topup response types ---
 
 type StripePayLinkData struct {
+	TradeNo string `json:"trade_no"`
 	PayLink string `json:"pay_link"`
 }
 

@@ -152,7 +152,7 @@ func RequestStripePay(c fuego.ContextWithBody[dto.StripePayRequest]) (*dto.Respo
 	if err != nil {
 		return dto.Fail[dto.StripePayLinkData]("Failed to create order")
 	}
-	return dto.Ok(dto.StripePayLinkData{PayLink: checkout.URL})
+	return dto.Ok(dto.StripePayLinkData{PayLink: checkout.URL, TradeNo: referenceId})
 }
 
 func StripeWebhook(c *gin.Context) {

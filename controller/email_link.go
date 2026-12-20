@@ -61,11 +61,11 @@ func startEmailLink(c *gin.Context, send func(string, string, string) error) {
 		return
 	}
 	queued, _ := dispatchAccountEmail(c, email, func(address, _, _ string) {
-		secret, code, err := service.PrepareEmailLink(token, req, ipHash, allowSignup)
+		secret, code, signup, err := service.PrepareEmailLink(token, req, ipHash, allowSignup)
 		if err != nil {
 			return
 		}
-		subject, html := emailLinkMail(req.Locale, base, secret, code)
+		subject, html := emailLinkMail(req.Locale, base, secret, code, signup)
 		if html == "" || send(subject, address, html) != nil {
 			common.SysLog("Could not send login email")
 		}

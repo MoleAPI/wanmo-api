@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -42,7 +43,7 @@ type userRateMemory struct {
 var userRateFallback = userRateMemory{users: map[int]*userRateWindow{}}
 
 // One lock reserves all three resources. Expired token entries do not release active requests.
-func (m *userRateMemory) reserve(user int, member string, tokens int64, tier setting.UserRateLimitTier, now time.Time) (int64, int64, int64) {
+func (m *userRateMemory) reserve(user int, member string, tokens int64, tier setting.UserRateLimitTier, now time.Time) (int64, int64, int64, int64) {
 	m.Lock()
 	defer m.Unlock()
 	if now.Sub(m.lastCleanup) >= time.Minute {
@@ -73,11 +74,28 @@ func (m *userRateMemory) reserve(user int, member string, tokens int64, tier set
 		used += e.tokens
 	}
 	reason := int64(0)
+	var retry int64
 	switch {
 	case int64(len(w.entries)) >= tier.RPM:
 		reason = 1
 	case tokens > tier.TPM-used:
 		reason = 2
+		if tokens > tier.TPM {
+			break
+		}
+		entries := make([]userRateEntry, 0, len(w.entries))
+		for _, e := range w.entries {
+			entries = append(entries, e)
+		}
+		slices.SortFunc(entries, func(a, b userRateEntry) int { return a.at.Compare(b.at) })
+		needed := used - (tier.TPM - tokens)
+		for _, e := range entries {
+			needed -= e.tokens
+			if needed <= 0 {
+				retry = max(1, int64(math.Ceil(e.at.Add(time.Minute).Sub(now).Seconds())))
+				break
+			}
+		}
 	case w.active >= tier.Concurrency:
 		reason = 3
 	}
@@ -86,7 +104,7 @@ func (m *userRateMemory) reserve(user int, member string, tokens int64, tier set
 		w.active++
 		used += tokens
 	}
-	return reason, max(0, tier.RPM-int64(len(w.entries))), max(0, tier.TPM-used)
+	return reason, max(0, tier.RPM-int64(len(w.entries))), max(0, tier.TPM-used), retry
 }
 
 func (m *userRateMemory) complete(user int, member string, actual int64) {
@@ -114,11 +132,23 @@ local count=redis.call('ZCARD',KEYS[1])
 local used=tonumber(redis.call('HGET',KEYS[2],'__total') or '0')
 local reason=0
 if count>=rpm then reason=1 elseif used+amount>tpm then reason=2 elseif redis.call('ZCARD',KEYS[3])>=concurrent then reason=3 end
+local retry=0
+if reason==2 and amount<=tpm then
+ local needed=used+amount-tpm
+ local entries=redis.call('ZRANGE',KEYS[1],0,-1,'WITHSCORES')
+ for i=1,#entries,2 do
+  needed=needed-tonumber(redis.call('HGET',KEYS[2],entries[i]) or '0')
+  if needed<=0 then
+   retry=math.max(1,math.ceil((tonumber(entries[i+1])+60000-now)/1000))
+   break
+  end
+ end
+end
 if reason==0 then
  redis.call('ZADD',KEYS[1],now,ARGV[2]); redis.call('HSET',KEYS[2],ARGV[2],amount); redis.call('HINCRBY',KEYS[2],'__total',amount); redis.call('ZADD',KEYS[3],now,ARGV[2]); count=count+1; used=used+amount
 end
 redis.call('PEXPIRE',KEYS[1],120000); redis.call('PEXPIRE',KEYS[2],120000); redis.call('PEXPIRE',KEYS[3],180000)
-return {reason,math.max(0,rpm-count),math.max(0,tpm-used)}
+return {reason,math.max(0,rpm-count),math.max(0,tpm-used),retry}
 `)
 
 var userRateCompletion = redis.NewScript(`
@@ -240,7 +270,7 @@ func UserRequestRateLimit() gin.HandlerFunc {
 		}
 		user := c.GetInt("id")
 		member := common.GetRandomString(32)
-		var reason, requests, tokens int64
+		var reason, requests, tokens, retry int64
 		redisReserved := false
 		rdb := common.RDB
 		if common.RedisEnabled && rdb != nil {
@@ -248,26 +278,33 @@ func UserRequestRateLimit() gin.HandlerFunc {
 			result, e := userRateAdmission.Run(ctx, rdb, userRateKeys(user), time.Now().UnixMilli(), member, estimate, tier.RPM, tier.TPM, tier.Concurrency).Int64Slice()
 			cancel()
 			if e == nil {
-				reason, requests, tokens = result[0], result[1], result[2]
+				reason, requests, tokens, retry = result[0], result[1], result[2], result[3]
 				redisReserved = true
 			}
 		}
 		if !redisReserved {
-			reason, requests, tokens = userRateFallback.reserve(user, member, estimate, tier, time.Now())
+			reason, requests, tokens, retry = userRateFallback.reserve(user, member, estimate, tier, time.Now())
 		}
 		c.Header("X-RateLimit-Limit-Requests", strconv.FormatInt(tier.RPM, 10))
 		c.Header("X-RateLimit-Remaining-Requests", strconv.FormatInt(requests, 10))
 		c.Header("X-RateLimit-Limit-Tokens", strconv.FormatInt(tier.TPM, 10))
 		c.Header("X-RateLimit-Remaining-Tokens", strconv.FormatInt(tokens, 10))
 		if reason != 0 {
+			if retry == 0 {
+				retry = 60
+			}
 			code, message := "user_rpm_exceeded", "Request rate limit exceeded / 每分钟请求数超限"
 			if reason == 2 {
-				code, message = "user_tpm_exceeded", "Token rate limit exceeded / 每分钟令牌数超限"
+				code = "user_tpm_exceeded"
+				message = fmt.Sprintf("Token rate limit exceeded (%d tokens per minute). Retry after %d seconds. / 每分钟令牌数上限为 %[1]d，请在 %[2]d 秒后重试。", tier.TPM, retry)
+				if estimate > tier.TPM {
+					message += " Reduce the requested tokens before retrying. / 请先减少请求令牌数。"
+				}
 			}
 			if reason == 3 {
 				code, message = "user_concurrency_exceeded", "Concurrent request limit exceeded / 并发请求数超限"
 			}
-			c.Header("Retry-After", "60")
+			c.Header("Retry-After", strconv.FormatInt(retry, 10))
 			c.AbortWithStatusJSON(http.StatusTooManyRequests, gin.H{"error": gin.H{"code": code, "type": "rate_limit_error", "message": message}})
 			return
 		}

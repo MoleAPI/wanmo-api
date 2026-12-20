@@ -447,7 +447,7 @@ func TestSubscriptionSelfDistinguishesReadFailureFromNoPlans(t *testing.T) {
 
 func TestEnterpriseVerificationAdminAndSelf(t *testing.T) {
 	db := setupManageUserTestDB(t)
-	require.NoError(t, db.AutoMigrate(&model.SystemTask{}))
+	require.NoError(t, db.AutoMigrate(&model.SystemTask{}, &model.TopUp{}, &model.SubscriptionOrder{}))
 	previousMaster := common.IsMasterNode
 	common.IsMasterNode = false
 	t.Cleanup(func() { common.IsMasterNode = previousMaster })
@@ -477,6 +477,7 @@ func TestEnterpriseVerificationAdminAndSelf(t *testing.T) {
 	result, err := GetSelf(selfCtx)
 	require.NoError(t, err)
 	require.True(t, result.Success, result.Message)
+	require.False(t, result.Data.HasPaid)
 	assert.True(t, result.Data.EnterpriseVerified)
 	for _, verified := range []bool{false, true} {
 		require.NoError(t, db.Model(&user).Update("enterprise_verified", verified).Error)
@@ -545,10 +546,41 @@ func TestStripeTenThousandDollarCheckout(t *testing.T) {
 		require.True(t, result.Success, result.Message)
 		var order model.TopUp
 		require.NoError(t, model.DB.First(&order, "user_id = ?", user.Id).Error)
+		require.NotEmpty(t, result.Data.TradeNo)
+		assert.Equal(t, order.TradeNo, result.Data.TradeNo)
 		assert.EqualValues(t, 10000, order.Amount)
 		assert.Equal(t, 0.1, order.PublicBonusRate)
 		require.NoError(t, model.Recharge(order.TradeNo, "customer", ""))
 		require.NoError(t, model.DB.First(&user, user.Id).Error)
 		assert.Equal(t, 5500000000, user.Quota)
+	})
+}
+
+func TestSelfPaymentHistory(t *testing.T) {
+	testPaymentDatabaseMatrix(t, func(t *testing.T) {
+		db := model.DB
+		for _, order := range []any{&model.TopUp{}, &model.SubscriptionOrder{}} {
+			require.True(t, db.Migrator().HasIndex(order, "UserId"))
+		}
+		u := model.User{Username: "payment-flags", Password: "set"}
+		require.NoError(t, db.Create(&u).Error)
+		check := func(want bool) {
+			t.Helper()
+			password, paid, err := model.SelfAccountFlags(u.Id)
+			require.NoError(t, err)
+			require.True(t, password)
+			require.Equal(t, want, paid)
+		}
+		require.NoError(t, db.Create(&model.TopUp{UserId: u.Id + 1, Money: 1, TradeNo: "other", Status: common.TopUpStatusSuccess}).Error)
+		order := model.TopUp{UserId: u.Id, Money: 1, TradeNo: "mine", Status: common.TopUpStatusPending}
+		require.NoError(t, db.Create(&order).Error)
+		require.NoError(t, db.Create(&model.SubscriptionOrder{UserId: u.Id, TradeNo: "free", Status: common.TopUpStatusSuccess}).Error)
+		check(false)
+		require.NoError(t, db.Model(&order).Update("status", common.TopUpStatusSuccess).Error)
+		check(true)
+		require.NoError(t, db.Model(&order).Update("status", common.TopUpStatusRefunded).Error)
+		check(false)
+		require.NoError(t, db.Create(&model.SubscriptionOrder{UserId: u.Id, Money: 1, TradeNo: "plan", Status: common.TopUpStatusSuccess}).Error)
+		check(true)
 	})
 }

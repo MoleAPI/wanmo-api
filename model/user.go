@@ -719,18 +719,18 @@ func GetUserById(id int, selectAll bool) (*User, error) {
 	return &user, err
 }
 
-// UserHasPassword reports whether the user has a local password set, without
-// pulling the hash into memory.
-func UserHasPassword(id int) (bool, error) {
-	if id == 0 {
-		return false, errors.New("id is empty")
+// SelfAccountFlags uses the existing user_id indexes and stops at the first paid order.
+func SelfAccountFlags(id int) (hasPassword, hasPaid bool, err error) {
+	if id <= 0 {
+		return false, false, errors.New("id is empty")
 	}
-	var password string
-	err := DB.Model(&User{}).Select("password").Where("id = ?", id).Scan(&password).Error
-	if err != nil {
-		return false, err
+	paid := func(order any) *gorm.DB {
+		return DB.Model(order).Select("1").Where("user_id = ? AND status = ? AND money > 0", id, common.TopUpStatusSuccess)
 	}
-	return password != "", nil
+	err = DB.Model(&User{}).Where("id = ?", id).
+		Select("CASE WHEN password <> '' THEN 1 ELSE 0 END, CASE WHEN EXISTS (?) OR EXISTS (?) THEN 1 ELSE 0 END",
+			paid(&TopUp{}), paid(&SubscriptionOrder{})).Row().Scan(&hasPassword, &hasPaid)
+	return
 }
 
 // GetSelfUserById reads dashboard profile data and password existence in one
@@ -1037,6 +1037,12 @@ func (user *User) prepareForInsert(tx *gorm.DB) error {
 	if err := ensureEmailAvailableWithTx(tx, user.Email, 0); err != nil {
 		return err
 	}
+	// OAuth may have already set account flags before registration.
+	settings := user.GetSetting()
+	if settings.NotifyType == "" {
+		settings.QuotaWarningEnabled = true
+		user.SetSetting(settings)
+	}
 	if user.Password == "" {
 		return nil
 	}
@@ -1094,13 +1100,6 @@ func (user *User) Insert(inviterId int) error {
 			}
 			user.Quota = common.QuotaForNewUser
 			user.AffCode = common.GetRandomString(4)
-
-			// 初始化用户设置，包括默认的边栏配置
-			if user.Setting == "" {
-				defaultSetting := types.UserSetting{}
-				// 这里暂时不设置SidebarModules，因为需要在用户创建后根据角色设置
-				user.SetSetting(defaultSetting)
-			}
 
 			return tx.Create(user).Error
 		})
@@ -1162,12 +1161,6 @@ func (user *User) InsertWithTx(tx *gorm.DB, inviterId int) error {
 		user.Quota = common.QuotaForNewUser
 		user.AffCode = common.GetRandomString(4)
 		user.InviterId = inviterId
-
-		// 初始化用户设置
-		if user.Setting == "" {
-			defaultSetting := types.UserSetting{}
-			user.SetSetting(defaultSetting)
-		}
 
 		return tx.Create(user).Error
 	})

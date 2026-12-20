@@ -25,10 +25,13 @@ local count = redis.call('INCR', KEYS[1])
 if count == 1 then
   redis.call('EXPIRE', KEYS[1], ARGV[2])
 end
-local ttl = redis.call('TTL', KEYS[1])
+local ttl = redis.call(ARGV[3], KEYS[1])
 if ttl < 0 then
   redis.call('EXPIRE', KEYS[1], ARGV[2])
-  ttl = redis.call('TTL', KEYS[1])
+  ttl = redis.call(ARGV[3], KEYS[1])
+end
+if ARGV[3] == 'PTTL' then
+  ttl = math.max(1, math.ceil(ttl / 1000))
 end
 if count > tonumber(ARGV[1]) then
   return {0, count, ttl}
@@ -41,7 +44,7 @@ return {1, count, ttl}
 // only keeps access logs from counting the abort as a server error.
 const statusClientClosedRequest = 499
 
-var inMemoryRateLimiter common.InMemoryRateLimiter
+var inMemoryRateLimiter = &common.InMemoryRateLimiter{}
 
 // requestCanceledByClient reports whether a Redis rate limit failure was caused
 // by the client closing its request. A deadline or any other Redis failure is
@@ -76,6 +79,10 @@ func redisReplyInteger(value any) (int64, error) {
 }
 
 func redisFixedWindowTake(ctx context.Context, key string, maxRequestNum int, duration int64) (bool, int64, int64, error) {
+	return redisFixedWindowTakeWithTTL(ctx, key, maxRequestNum, duration, "TTL")
+}
+
+func redisFixedWindowTakeWithTTL(ctx context.Context, key string, maxRequestNum int, duration int64, ttlCommand string) (bool, int64, int64, error) {
 	if common.RDB == nil {
 		return false, 0, 0, errors.New("Redis client is not initialized")
 	}
@@ -95,6 +102,7 @@ func redisFixedWindowTake(ctx context.Context, key string, maxRequestNum int, du
 		[]string{key},
 		maxRequestNum,
 		duration,
+		ttlCommand,
 	).Slice()
 	if err != nil {
 		return false, 0, 0, err
@@ -151,8 +159,7 @@ func memoryRateLimiter(c *gin.Context, maxRequestNum int, duration int64, mark s
 
 // writeRateLimited rejects the request with 429 and a Retry-After hint so
 // clients can back off instead of treating the rejection as a fatal error.
-// The in-memory limiter cannot report the remaining window, so callers
-// without a TTL pass the full window duration as a conservative upper bound.
+// Callers without a TTL pass the full window duration as a conservative upper bound.
 func writeRateLimited(c *gin.Context, retryAfterSeconds int64) {
 	if retryAfterSeconds > 0 {
 		c.Header("Retry-After", strconv.FormatInt(retryAfterSeconds, 10))

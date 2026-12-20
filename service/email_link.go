@@ -87,16 +87,16 @@ func registrationOpen() bool {
 }
 
 // PrepareEmailLink runs off the request path. Undeliverable flows have no usable verifier.
-func PrepareEmailLink(token string, req dto.EmailLinkRequest, ipHash string, allowSignup bool) (string, string, error) {
+func PrepareEmailLink(token string, req dto.EmailLinkRequest, ipHash string, allowSignup bool) (link, code string, signup bool, err error) {
 	if !EmailLinkEnabled() {
-		return "", "", model.ErrAuthFlowInvalid
+		return "", "", false, model.ErrAuthFlowInvalid
 	}
 	state := emailLinkState{Email: req.Email}
 	user, err := model.GetUniqueUserByEmail(req.Email)
 	switch {
 	case err == nil:
 		if user.Role != common.RoleCommonUser || user.Status != common.UserStatusEnabled {
-			return "", "", model.ErrAuthFlowInvalid
+			return "", "", false, model.ErrAuthFlowInvalid
 		}
 		state.UserID, state.AuthVersion = user.Id, user.AuthVersion
 	case errors.Is(err, model.ErrEmailNotFound) && allowSignup && registrationOpen():
@@ -107,31 +107,31 @@ func PrepareEmailLink(token string, req dto.EmailLinkRequest, ipHash string, all
 			state.Terms = &terms
 		}
 	default:
-		return "", "", err
+		return "", "", false, err
 	}
 	var secret [32]byte
 	if _, err := rand.Read(secret[:]); err != nil {
-		return "", "", err
+		return "", "", false, err
 	}
 	number, err := rand.Int(rand.Reader, big.NewInt(1000000))
 	if err != nil {
-		return "", "", err
+		return "", "", false, err
 	}
-	link, code := base64.RawURLEncoding.EncodeToString(secret[:]), fmt.Sprintf("%06d", number.Int64())
+	link, code = base64.RawURLEncoding.EncodeToString(secret[:]), fmt.Sprintf("%06d", number.Int64())
 	state.LinkHash = common.GenerateHMAC("email-link:" + token + ":" + link)
 	state.CodeHash = common.GenerateHMAC("email-code:" + token + ":" + code)
 	payload, err := common.Marshal(state)
 	if err != nil {
-		return "", "", err
+		return "", "", false, err
 	}
 	ok, err := model.UpdateAuthFlowPayload(token, model.AuthFlowMatch{Purpose: model.AuthFlowPurposeEmailLink}, "{}", string(payload))
 	if err != nil {
-		return "", "", err
+		return "", "", false, err
 	}
 	if !ok {
-		return "", "", model.ErrAuthFlowInvalid
+		return "", "", false, model.ErrAuthFlowInvalid
 	}
-	return link, code, nil
+	return link, code, state.UserID == 0, nil
 }
 
 type EmailLinkResult struct {

@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 
@@ -13,6 +14,7 @@ import (
 	"github.com/QuantumNous/new-api/types"
 
 	"github.com/bytedance/gopkg/util/gopool"
+	"github.com/shopspring/decimal"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -833,24 +835,30 @@ func CreditReferralCommission(userId int, rechargeAmount float64, paymentMethod 
 		return nil
 	}
 
-	commission := int(rechargeAmount * (rate / 100) * common.QuotaPerUnit)
-	if commission <= 0 {
-		return nil
+	if math.IsNaN(rate) || math.IsNaN(rechargeAmount) || math.IsInf(rechargeAmount, 0) ||
+		math.IsNaN(common.QuotaPerUnit) || math.IsInf(common.QuotaPerUnit, 0) {
+		return ErrInvalidTopUpQuota
+	}
+	amount := decimal.NewFromFloat(rechargeAmount).Mul(decimal.NewFromFloat(rate)).Shift(-2)
+	commission, err := common.WalletQuotaFromDecimalStrict(amount.Mul(decimal.NewFromFloat(common.QuotaPerUnit)).Truncate(0))
+	if err != nil || commission <= 0 {
+		return err
 	}
 
 	// Wrap count check, commission insert, and quota update in a single transaction
 	// to prevent race conditions from concurrent recharges
 	credited := false
 	err = DB.Transaction(func(tx *gorm.DB) error {
-		// Check max commission count within the transaction
-		if common.ReferralCommissionMaxRecharges > 0 {
-			var count int64
-			if err := tx.Model(&ReferralCommission{}).Where("invitee_id = ?", userId).Count(&count).Error; err != nil {
-				return err
-			}
-			if int(count) >= common.ReferralCommissionMaxRecharges {
-				return nil
-			}
+		// Different orders share the invitee's first-credit decision and payout limit.
+		if err := lockForUpdate(tx).Select("id").First(&User{}, userId).Error; err != nil {
+			return err
+		}
+		var priorFromInvitee int64
+		if err := tx.Model(&ReferralCommission{}).Where("invitee_id = ?", userId).Count(&priorFromInvitee).Error; err != nil {
+			return err
+		}
+		if common.ReferralCommissionMaxRecharges > 0 && priorFromInvitee >= int64(common.ReferralCommissionMaxRecharges) {
+			return nil
 		}
 
 		// Idempotency: skip if this topup already credited a commission for this invitee
@@ -860,14 +868,6 @@ func CreditReferralCommission(userId int, rechargeAmount float64, paymentMethod 
 		}
 		if existing > 0 {
 			return nil
-		}
-
-		// First commission ever from this invitee => a newly-counted invited user.
-		// aff_count is otherwise only bumped by the legacy instant-bonus path, so
-		// payment-based referrals never incremented it (invitee count stuck at 0).
-		var priorFromInvitee int64
-		if err := tx.Model(&ReferralCommission{}).Where("invitee_id = ?", userId).Count(&priorFromInvitee).Error; err != nil {
-			return err
 		}
 
 		// Record commission event for full audit trail
@@ -884,15 +884,19 @@ func CreditReferralCommission(userId int, rechargeAmount float64, paymentMethod 
 		}
 
 		// Atomically update inviter's aff_quota (+ aff_count on first credit)
-		inviterUpdates := map[string]interface{}{
+		inviterUpdates := map[string]any{
 			"aff_quota":   gorm.Expr("aff_quota + ?", commission),
 			"aff_history": gorm.Expr("aff_history + ?", commission),
 		}
 		if priorFromInvitee == 0 {
 			inviterUpdates["aff_count"] = gorm.Expr("aff_count + ?", 1)
 		}
-		if err := tx.Model(&User{}).Where("id = ?", user.InviterId).Updates(inviterUpdates).Error; err != nil {
-			return err
+		result := tx.Model(&User{}).Where("id = ?", user.InviterId).Updates(inviterUpdates)
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected != 1 {
+			return gorm.ErrRecordNotFound
 		}
 
 		credited = true
@@ -932,6 +936,9 @@ func (user *User) TransferAffQuotaToQuota(quota int) error {
 	if user.AffQuota < quota {
 		return errors.New("insufficient invitation quota")
 	}
+	if quota > common.MaxWalletQuota || user.Quota > common.MaxWalletQuota-quota {
+		return ErrWalletQuotaLimitExceeded
+	}
 
 	// 更新用户额度
 	user.AffQuota -= quota
@@ -946,7 +953,7 @@ func (user *User) TransferAffQuotaToQuota(quota int) error {
 	if err := tx.Commit().Error; err != nil {
 		return err
 	}
-	rearmWalletQuotaReminderIfRecovered(user.Id)
+	syncCreditUserQuotaCache(user.Id, quota, "referral transfer")
 	return nil
 }
 
@@ -993,6 +1000,9 @@ func TransferQuotaBetweenUsers(fromId, toId, quota int) (fromBalanceAfter int, e
 
 	if fromUser.Quota < quota {
 		return 0, ErrInsufficientQuota
+	}
+	if quota > common.MaxWalletQuota || toUser.Quota > common.MaxWalletQuota-quota {
+		return 0, ErrWalletQuotaLimitExceeded
 	}
 
 	fromUser.Quota -= quota

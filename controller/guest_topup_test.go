@@ -84,7 +84,7 @@ func TestGuestStripeTopUp(t *testing.T) {
 
 	for _, scenario := range []string{
 		"registration disabled", "email link disabled", "Stripe disabled", "over cap",
-		"new", "expired", "existing", "registered before payment", "alias", "disabled", "ip limit", "canceled", "invitation", "changed credentials", "old account",
+		"new", "expired", "existing", "registered before payment", "alias", "disabled", "ip limit", "canceled", "cancel then switch email", "cancel failed", "cancel paid", "cancel webhook", "invitation", "changed credentials", "old account",
 	} {
 		t.Run(scenario, func(t *testing.T) {
 			db := setupManageUserTestDB(t)
@@ -100,6 +100,14 @@ func TestGuestStripeTopUp(t *testing.T) {
 			info, err := GetTopUpInfo(ctx)
 			require.NoError(t, err)
 			require.Equal(t, common.RegisterEnabled && common.EmailLinkLoginEnabled && setting.StripeEnabled, info.Data.GuestTopUp)
+			require.Equal(t, 10.0, info.Data.GuestTopUpMaxUSD)
+			if scenario == "new" {
+				setting.CardTopUpNewAccountCapUSD = 0
+				unlimited, err := GetTopUpInfo(ctx)
+				setting.CardTopUpNewAccountCapUSD = 10
+				require.NoError(t, err)
+				assert.Zero(t, unlimited.Data.GuestTopUpMaxUSD)
+			}
 			email := strings.ToLower(common.GetRandomString(12)) + "@example.com"
 			count := func(table any, want int64) {
 				t.Helper()
@@ -116,10 +124,27 @@ func TestGuestStripeTopUp(t *testing.T) {
 				count(&model.User{}, 1+seeded)
 			}
 			var reference string
+			expires := 0
 			stripe.SetBackend(stripe.APIBackend, stripe.GetBackendWithConfig(stripe.APIBackend, &stripe.BackendConfig{
 				HTTPClient: &http.Client{Transport: lanTuTestTransport(func(req *http.Request) (*http.Response, error) {
 					body := `{"id":"fixture","object":"price","type":"one_time","currency":"usd","product":"product"}`
-					if req.Method == http.MethodPost {
+					if req.URL.Path == "/v1/checkout/sessions/checkout/expire" {
+						expires++
+						require.Equal(t, http.MethodPost, req.Method)
+						before, err := model.FindTopUpByTradeNo(reference)
+						require.NoError(t, err)
+						require.Equal(t, common.TopUpStatusPending, before.Status)
+						count(&model.GuestTopUp{}, 1)
+						body = `{"id":"checkout","status":"expired","payment_status":"unpaid"}`
+						switch scenario {
+						case "cancel failed":
+							return &http.Response{StatusCode: http.StatusBadRequest, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"error":{"message":"session unavailable"}}`))}, nil
+						case "cancel paid":
+							body = `{"id":"checkout","status":"complete","payment_status":"paid"}`
+						case "cancel webhook":
+							require.NoError(t, model.UpdatePendingTopUpStatus(reference, model.PaymentProviderStripe, common.TopUpStatusExpired))
+						}
+					} else if req.Method == http.MethodPost {
 						require.NoError(t, req.ParseForm())
 						reference = req.PostForm.Get("client_reference_id")
 						assert.Equal(t, "1000", req.PostForm.Get("line_items[0][price_data][unit_amount]"))
@@ -217,12 +242,41 @@ func TestGuestStripeTopUp(t *testing.T) {
 			var grant model.GuestTopUp
 			require.NoError(t, db.First(&grant).Error)
 			require.True(t, grant.ClaimHash != token && grant.ClaimHash == model.GuestClaimHash(token))
-			if scenario == "canceled" {
-				require.NoError(t, model.UpdatePendingTopUpStatus(reference, order.PaymentProvider, common.TopUpStatusExpired))
-				assert.Equal(t, false, claim(token, "login_required")["paid"])
-				count(&model.GuestTopUp{}, 0)
-				count(&model.User{}, 0)
-				return
+			cancel := func(proof, want string, paid bool) {
+				t.Helper()
+				out := postGuestTopUp(t, ClaimGuestTopUp, gin.H{"trade_no": reference, "claim_token": proof, "cancel": true}, true)
+				require.Equal(t, gin.H{"status": want, "paid": paid}, out)
+			}
+			if strings.HasPrefix(scenario, "cancel") {
+				cancel(strings.Repeat("x", len(token)), "login_required", false)
+				require.Zero(t, expires)
+				if scenario == "cancel failed" || scenario == "cancel paid" {
+					cancel(token, "pending", false)
+					require.Equal(t, 1, expires)
+					assert.Equal(t, false, claim(token, "pending")["paid"])
+					count(&model.GuestTopUp{}, 1)
+					count(&model.User{}, 0)
+					// A later payment notification must still be able to settle.
+				} else {
+					if scenario == "cancel then switch email" {
+						email = "another@example.com"
+						request["email"] = email
+					}
+					postGuestTopUp(t, RequestGuestStripePay, request, false)
+					cancel(token, "cancelled", false)
+					require.Equal(t, 1, expires)
+					after, err := model.FindTopUpByTradeNo(reference)
+					require.NoError(t, err)
+					assert.Equal(t, common.TopUpStatusExpired, after.Status)
+					assert.Equal(t, false, claim(token, "login_required")["paid"])
+					count(&model.GuestTopUp{}, 0)
+					count(&model.User{}, 0)
+					assert.Zero(t, mails)
+					retry := postGuestTopUp(t, RequestGuestStripePay, request, true)
+					require.NotEqual(t, order.TradeNo, retry["trade_no"])
+					count(&model.GuestTopUp{}, 1)
+					return
+				}
 			}
 			if scenario == "new" {
 				postGuestTopUp(t, RequestGuestStripePay, request, false)
@@ -266,6 +320,10 @@ func TestGuestStripeTopUp(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, common.TopUpStatusSuccess, order.Status)
 			require.Positive(t, order.CompleteTime)
+			if scenario == "new" {
+				cancel(token, "pending", true)
+				assert.Zero(t, expires)
+			}
 			assert.EqualValues(t, 5_000_000, order.CreditedQuota)
 			pay(1000, true)
 			count(&model.User{}, 1+seeded)

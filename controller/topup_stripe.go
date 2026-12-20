@@ -503,6 +503,18 @@ func fulfillStripeOrder(ctx context.Context, event stripe.Event, callerIP string
 	return nil
 }
 
+func expireGuestStripeSession(ctx context.Context, id string) bool {
+	if setting.StripeApiSecret == "" {
+		return false
+	}
+	client := session.Client{B: stripe.GetBackend(stripe.APIBackend), Key: setting.StripeApiSecret}
+	params := &stripe.CheckoutSessionExpireParams{}
+	params.Context = ctx
+	checkout, err := client.Expire(id, params)
+	return err == nil && checkout != nil && checkout.ID == id &&
+		checkout.Status == stripe.CheckoutSessionStatusExpired && checkout.PaymentStatus == stripe.CheckoutSessionPaymentStatusUnpaid
+}
+
 func sessionExpired(ctx context.Context, event stripe.Event) {
 	referenceId := event.GetObjectValue("client_reference_id")
 	status := event.GetObjectValue("status")

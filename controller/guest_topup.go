@@ -128,12 +128,17 @@ func ClaimGuestTopUp(c *gin.Context) {
 	var req struct {
 		TradeNo    string `json:"trade_no"`
 		ClaimToken string `json:"claim_token"`
+		Cancel     bool   `json:"cancel"`
 	}
 	if c.ContentType() != "application/json" || common.DecodeJsonBody(c.Request.Body, &req) != nil {
 		common.ApiSuccess(c, gin.H{"status": "login_required", "paid": false})
 		return
 	}
-	status, paid, login, err := service.ClaimGuestTopUp(req.TradeNo, req.ClaimToken, c.ClientIP(), c.Request.UserAgent())
+	var expire func(string) bool
+	if req.Cancel {
+		expire = func(id string) bool { return expireGuestStripeSession(c.Request.Context(), id) }
+	}
+	status, paid, login, err := service.ClaimGuestTopUp(req.TradeNo, req.ClaimToken, c.ClientIP(), c.Request.UserAgent(), expire)
 	if err != nil {
 		common.SysError("Guest checkout verification unavailable")
 	}

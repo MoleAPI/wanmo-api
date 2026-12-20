@@ -183,7 +183,8 @@ func OaiStreamToJsonHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *h
 		hadOutput := false
 		for _, idx := range orderedIndexes {
 			agg := choicesByIndex[idx]
-			if len(agg.toolCallOrder) > 0 || meaningfulRunes(agg.content.String()) > 0 ||
+			if relaycommon.IsOutputLimitReason(agg.finishReason) || len(agg.toolCallOrder) > 0 ||
+				meaningfulRunes(agg.content.String()) > 0 ||
 				(agg.reasoningContent.Len() > 0 && agg.finishReason == constant.FinishReasonStop) {
 				hadOutput = true
 				break

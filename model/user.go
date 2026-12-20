@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 
@@ -13,6 +14,7 @@ import (
 	"github.com/QuantumNous/new-api/types"
 
 	"github.com/bytedance/gopkg/util/gopool"
+	"github.com/shopspring/decimal"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -427,18 +429,58 @@ func NormalizeEmail(email string) string {
 	return strings.ToLower(strings.TrimSpace(email))
 }
 
-// CountUsersByRegisterIp includes soft-deleted users so register/delete/re-register cycles still count.
-// Matches on the keyed marker, not the address: the address is cleared after 30 days while the
-// marker stays, so the cap still sees the whole history. An empty ip never matches (see
-// common.RegisterIpHash), which is why callers must treat "unknown address" as "no cap".
-func CountUsersByRegisterIp(ip string) (int64, error) {
-	hash := common.RegisterIpHash(ip)
+var ErrRegistrationIPLimit = errors.New("The registration limit for this IP address has been reached. Please try again later.")
+
+// Only a prefix is stored, bounding the lock table to 256 rows.
+type registrationIPLock struct {
+	Bucket string `gorm:"primaryKey;size:2"`
+}
+
+func CheckRegistrationIP(ip string) error {
+	return checkRegistrationIP(DB, common.RegisterIpHash(ip), false)
+}
+
+func lockRegistrationBucket(db *gorm.DB, hash string) error {
+	row := registrationIPLock{Bucket: hash[:min(2, len(hash))]}
+	return db.Clauses(clause.OnConflict{
+		Columns:   []clause.Column{{Name: "bucket"}},
+		DoUpdates: clause.AssignmentColumns([]string{"bucket"}),
+	}).Create(&row).Error
+}
+
+func checkRegistrationIP(db *gorm.DB, hash string, lock bool) error {
+	return checkRegistrationSlots(db, hash, lock, 0)
+}
+
+func checkRegistrationSlots(db *gorm.DB, hash string, lock bool, reserved int64) error {
 	if hash == "" {
-		return 0, nil
+		return nil
+	}
+	value, ok := EffectiveOptionValue("RegisterIPMaxAccounts")
+	limit, err := strconv.Atoi(value)
+	if !ok || err != nil || limit < 0 {
+		limit = defaultRegisterIPMaxAccounts()
+	}
+	if limit == 0 {
+		return nil
+	}
+	if lock {
+		// Write before any snapshot read, even for the first signup from this address.
+		if err := lockRegistrationBucket(db, hash); err != nil {
+			return err
+		}
 	}
 	var count int64
-	err := DB.Unscoped().Model(&User{}).Where("register_ip_hash = ?", hash).Count(&count).Error
-	return count, err
+	cutoff := common.GetTimestamp() - 24*60*60
+	if err := db.Unscoped().Model(&User{}).
+		Where("register_ip_hash = ? AND created_at > ?", hash, cutoff).
+		Count(&count).Error; err != nil {
+		return err
+	}
+	if count+reserved >= int64(limit) {
+		return ErrRegistrationIPLimit
+	}
+	return nil
 }
 
 // HasEarlierUserWithRegisterIpHash reports whether an older account (incl. soft-deleted) shares this
@@ -685,18 +727,18 @@ func GetUserById(id int, selectAll bool) (*User, error) {
 	return &user, err
 }
 
-// UserHasPassword reports whether the user has a local password set, without
-// pulling the hash into memory.
-func UserHasPassword(id int) (bool, error) {
-	if id == 0 {
-		return false, errors.New("id is empty")
+// SelfAccountFlags uses the existing user_id indexes and stops at the first paid order.
+func SelfAccountFlags(id int) (hasPassword, hasPaid bool, err error) {
+	if id <= 0 {
+		return false, false, errors.New("id is empty")
 	}
-	var password string
-	err := DB.Model(&User{}).Select("password").Where("id = ?", id).Scan(&password).Error
-	if err != nil {
-		return false, err
+	paid := func(order any) *gorm.DB {
+		return DB.Model(order).Select("1").Where("user_id = ? AND status = ? AND money > 0", id, common.TopUpStatusSuccess)
 	}
-	return password != "", nil
+	err = DB.Model(&User{}).Where("id = ?", id).
+		Select("CASE WHEN password <> '' THEN 1 ELSE 0 END, CASE WHEN EXISTS (?) OR EXISTS (?) THEN 1 ELSE 0 END",
+			paid(&TopUp{}), paid(&SubscriptionOrder{})).Row().Scan(&hasPassword, &hasPaid)
+	return
 }
 
 // GetSelfUserById reads dashboard profile data and password existence in one
@@ -801,24 +843,30 @@ func CreditReferralCommission(userId int, rechargeAmount float64, paymentMethod 
 		return nil
 	}
 
-	commission := int(rechargeAmount * (rate / 100) * common.QuotaPerUnit)
-	if commission <= 0 {
-		return nil
+	if math.IsNaN(rate) || math.IsNaN(rechargeAmount) || math.IsInf(rechargeAmount, 0) ||
+		math.IsNaN(common.QuotaPerUnit) || math.IsInf(common.QuotaPerUnit, 0) {
+		return ErrInvalidTopUpQuota
+	}
+	amount := decimal.NewFromFloat(rechargeAmount).Mul(decimal.NewFromFloat(rate)).Shift(-2)
+	commission, err := common.WalletQuotaFromDecimalStrict(amount.Mul(decimal.NewFromFloat(common.QuotaPerUnit)).Truncate(0))
+	if err != nil || commission <= 0 {
+		return err
 	}
 
 	// Wrap count check, commission insert, and quota update in a single transaction
 	// to prevent race conditions from concurrent recharges
 	credited := false
 	err = DB.Transaction(func(tx *gorm.DB) error {
-		// Check max commission count within the transaction
-		if common.ReferralCommissionMaxRecharges > 0 {
-			var count int64
-			if err := tx.Model(&ReferralCommission{}).Where("invitee_id = ?", userId).Count(&count).Error; err != nil {
-				return err
-			}
-			if int(count) >= common.ReferralCommissionMaxRecharges {
-				return nil
-			}
+		// Different orders share the invitee's first-credit decision and payout limit.
+		if err := lockForUpdate(tx).Select("id").First(&User{}, userId).Error; err != nil {
+			return err
+		}
+		var priorFromInvitee int64
+		if err := tx.Model(&ReferralCommission{}).Where("invitee_id = ?", userId).Count(&priorFromInvitee).Error; err != nil {
+			return err
+		}
+		if common.ReferralCommissionMaxRecharges > 0 && priorFromInvitee >= int64(common.ReferralCommissionMaxRecharges) {
+			return nil
 		}
 
 		// Idempotency: skip if this topup already credited a commission for this invitee
@@ -828,14 +876,6 @@ func CreditReferralCommission(userId int, rechargeAmount float64, paymentMethod 
 		}
 		if existing > 0 {
 			return nil
-		}
-
-		// First commission ever from this invitee => a newly-counted invited user.
-		// aff_count is otherwise only bumped by the legacy instant-bonus path, so
-		// payment-based referrals never incremented it (invitee count stuck at 0).
-		var priorFromInvitee int64
-		if err := tx.Model(&ReferralCommission{}).Where("invitee_id = ?", userId).Count(&priorFromInvitee).Error; err != nil {
-			return err
 		}
 
 		// Record commission event for full audit trail
@@ -852,15 +892,19 @@ func CreditReferralCommission(userId int, rechargeAmount float64, paymentMethod 
 		}
 
 		// Atomically update inviter's aff_quota (+ aff_count on first credit)
-		inviterUpdates := map[string]interface{}{
+		inviterUpdates := map[string]any{
 			"aff_quota":   gorm.Expr("aff_quota + ?", commission),
 			"aff_history": gorm.Expr("aff_history + ?", commission),
 		}
 		if priorFromInvitee == 0 {
 			inviterUpdates["aff_count"] = gorm.Expr("aff_count + ?", 1)
 		}
-		if err := tx.Model(&User{}).Where("id = ?", user.InviterId).Updates(inviterUpdates).Error; err != nil {
-			return err
+		result := tx.Model(&User{}).Where("id = ?", user.InviterId).Updates(inviterUpdates)
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected != 1 {
+			return gorm.ErrRecordNotFound
 		}
 
 		credited = true
@@ -900,6 +944,9 @@ func (user *User) TransferAffQuotaToQuota(quota int) error {
 	if user.AffQuota < quota {
 		return errors.New("insufficient invitation quota")
 	}
+	if quota > common.MaxWalletQuota || user.Quota > common.MaxWalletQuota-quota {
+		return ErrWalletQuotaLimitExceeded
+	}
 
 	// 更新用户额度
 	user.AffQuota -= quota
@@ -914,7 +961,7 @@ func (user *User) TransferAffQuotaToQuota(quota int) error {
 	if err := tx.Commit().Error; err != nil {
 		return err
 	}
-	rearmWalletQuotaReminderIfRecovered(user.Id)
+	syncCreditUserQuotaCache(user.Id, quota, "referral transfer")
 	return nil
 }
 
@@ -962,6 +1009,9 @@ func TransferQuotaBetweenUsers(fromId, toId, quota int) (fromBalanceAfter int, e
 	if fromUser.Quota < quota {
 		return 0, ErrInsufficientQuota
 	}
+	if quota > common.MaxWalletQuota || toUser.Quota > common.MaxWalletQuota-quota {
+		return 0, ErrWalletQuotaLimitExceeded
+	}
 
 	fromUser.Quota -= quota
 	toUser.Quota += quota
@@ -994,6 +1044,12 @@ func (user *User) prepareForInsert(tx *gorm.DB) error {
 	user.Email = NormalizeEmail(user.Email)
 	if err := ensureEmailAvailableWithTx(tx, user.Email, 0); err != nil {
 		return err
+	}
+	// OAuth may have already set account flags before registration.
+	settings := user.GetSetting()
+	if settings.NotifyType == "" {
+		settings.QuotaWarningEnabled = true
+		user.SetSetting(settings)
 	}
 	if user.Password == "" {
 		return nil
@@ -1043,19 +1099,15 @@ func ensureEmailAvailableWithTx(tx *gorm.DB, email string, excludeUserID int) er
 
 func (user *User) Insert(inviterId int) error {
 	if err := DB.Transaction(func(tx *gorm.DB) error {
+		if err := checkRegistrationIP(tx, user.RegisterIpHash, true); err != nil {
+			return err
+		}
 		return withNormalizedEmailLock(tx, user.Email, func(tx *gorm.DB) error {
 			if err := user.prepareForInsert(tx); err != nil {
 				return err
 			}
 			user.Quota = common.QuotaForNewUser
 			user.AffCode = common.GetRandomString(4)
-
-			// 初始化用户设置，包括默认的边栏配置
-			if user.Setting == "" {
-				defaultSetting := types.UserSetting{}
-				// 这里暂时不设置SidebarModules，因为需要在用户创建后根据角色设置
-				user.SetSetting(defaultSetting)
-			}
 
 			return tx.Create(user).Error
 		})
@@ -1071,7 +1123,7 @@ func (user *User) finishInsert(inviterId int) {
 	// 用户创建成功后，根据角色初始化边栏配置
 	// 需要重新获取用户以确保有正确的ID和Role
 	var createdUser User
-	if err := DB.Where("username = ?", user.Username).First(&createdUser).Error; err == nil {
+	if err := DB.First(&createdUser, user.Id).Error; err == nil {
 		// 生成基于角色的默认边栏配置
 		defaultSidebarConfig := generateDefaultSidebarConfigForRole(createdUser.Role)
 		if defaultSidebarConfig != "" {
@@ -1107,6 +1159,9 @@ func (user *User) FinishInsert(inviterId int) {
 // This is used for OAuth registration where user creation and binding need to be atomic.
 // Post-creation tasks (sidebar config, logs, inviter rewards) are handled after the transaction commits.
 func (user *User) InsertWithTx(tx *gorm.DB, inviterId int) error {
+	if err := checkRegistrationIP(tx, user.RegisterIpHash, true); err != nil {
+		return err
+	}
 	return withNormalizedEmailLock(tx, user.Email, func(tx *gorm.DB) error {
 		if err := user.prepareForInsert(tx); err != nil {
 			return err
@@ -1114,12 +1169,6 @@ func (user *User) InsertWithTx(tx *gorm.DB, inviterId int) error {
 		user.Quota = common.QuotaForNewUser
 		user.AffCode = common.GetRandomString(4)
 		user.InviterId = inviterId
-
-		// 初始化用户设置
-		if user.Setting == "" {
-			defaultSetting := types.UserSetting{}
-			user.SetSetting(defaultSetting)
-		}
 
 		return tx.Create(user).Error
 	})
@@ -1581,12 +1630,16 @@ func IsEmailAlreadyTaken(email string) bool {
 }
 
 func GetUniqueUserByEmail(email string) (*User, error) {
+	return getUniqueUserByEmail(DB, email)
+}
+
+func getUniqueUserByEmail(db *gorm.DB, email string) (*User, error) {
 	email = NormalizeEmail(email)
 	if email == "" {
 		return nil, ErrEmailNotFound
 	}
 	var candidates []User
-	if err := DB.Where("LOWER(email) = ?", email).Find(&candidates).Error; err != nil {
+	if err := db.Where("LOWER(email) = ?", email).Find(&candidates).Error; err != nil {
 		return nil, err
 	}
 	// Compare normalized emails in Go so accent-insensitive database collations

@@ -131,6 +131,7 @@ func GetUserLogs(c fuego.ContextWithParams[dto.GetUserLogsParams]) (*dto.Respons
 		}
 		filter.StartTimestamp = startTimestamp
 	}
+	filter.ViewerRole = dto.UserRole(c)
 	logs, total, err := model.GetUserLogs(userId, filter, pageInfo.GetStartIdx(), pageInfo.GetPageSize())
 	if err != nil {
 		return dto.FailPage[*model.Log](err.Error())
@@ -199,6 +200,7 @@ func exportLogs(c *gin.Context, all bool) {
 	if all {
 		err = model.StreamAllLogs(ctx, filter, c.GetInt("role"), writeLog)
 	} else {
+		filter.ViewerRole = c.GetInt("role")
 		err = model.StreamUserLogs(ctx, userId, filter, writeLog)
 	}
 	if ctx.Err() != nil {

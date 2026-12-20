@@ -440,13 +440,19 @@ func postConsumeQuotaWithResult(relayInfo *relaycommon.RelayInfo, quota int, pre
 	return result, nil
 }
 
+// A newly registered user has no selected threshold channel yet. Only a
+// rejected request should notify them, even if the trial is below the site threshold.
+func thresholdNotifyEnabled(settings types.UserSetting) bool {
+	return common.QuotaRemindEnabled && settings.QuotaWarningEnabled && settings.NotifyType != ""
+}
+
 func checkAndSendQuotaNotify(relayInfo *relaycommon.RelayInfo) {
 	if relayInfo == nil {
 		return
 	}
 	gopool.Go(func() {
 		userSetting := relayInfo.UserSetting
-		if !common.QuotaRemindEnabled || !userSetting.QuotaWarningEnabled {
+		if !thresholdNotifyEnabled(userSetting) {
 			return
 		}
 		threshold := common.QuotaRemindThreshold
@@ -482,7 +488,7 @@ func checkAndSendSubscriptionQuotaNotify(relayInfo *relaycommon.RelayInfo) {
 		}
 
 		userSetting := relayInfo.UserSetting
-		if !common.QuotaRemindEnabled || !userSetting.QuotaWarningEnabled {
+		if !thresholdNotifyEnabled(userSetting) {
 			return
 		}
 		threshold := common.QuotaRemindThreshold

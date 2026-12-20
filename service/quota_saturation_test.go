@@ -13,6 +13,7 @@ import (
 	hosttypes "github.com/QuantumNous/new-api/types"
 
 	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -45,6 +46,34 @@ func TestAttachQuotaSaturationNestsUnderAdminInfo(t *testing.T) {
 	require.Equal(t, "QuotaFromDecimal", sat["op"])
 	require.Equal(t, common.QuotaClampOverflow, sat["kind"])
 	require.Equal(t, common.MaxQuota, sat["clamped"])
+}
+
+func TestQuotaSaturationLogPreservesDetails(t *testing.T) {
+	ctx, _ := gin.CreateTestContext(nil)
+	for _, tc := range []struct {
+		value float64
+		want  any
+	}{
+		{math.NaN(), "NaN"},
+		{math.Inf(1), "+Inf"},
+		{math.Inf(-1), "-Inf"},
+		{1e12, 1e12},
+	} {
+		_, clamp := common.QuotaFromFloatChecked(tc.value)
+		other := model.NewLogOther()
+		other.SetPublic("model_price", 0.004)
+		attachQuotaSaturation(ctx, &relaycommon.RelayInfo{QuotaClamp: clamp}, other)
+
+		var logged struct {
+			Price float64 `json:"model_price"`
+			Admin struct {
+				Saturation map[string]any `json:"quota_saturation"`
+			} `json:"admin_info"`
+		}
+		require.NoError(t, common.UnmarshalJsonStr(other.JSONString(), &logged))
+		assert.Equal(t, 0.004, logged.Price)
+		assert.Equal(t, tc.want, logged.Admin.Saturation["original"])
+	}
 }
 
 func TestCalcViolationFeeQuotaSaturates(t *testing.T) {

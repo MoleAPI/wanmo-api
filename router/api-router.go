@@ -86,6 +86,9 @@ func SetApiRouter(router *gin.Engine, engine *fuego.Engine) {
 
 		publicResetPwd := dto.NewRouter(engine, apiRouter.Group("", middleware.DisableCache(), middleware.CriticalRateLimit(), middleware.EmailVerificationRateLimit(), middleware.TurnstileCheck(), middleware.EmailRecipientRateLimit()), "Auth", secPublic())
 		dto.GetP(publicResetPwd, "/reset_password", controller.SendPasswordResetEmail, dto.TurnstileQuery())
+		waitlist := apiRouter.Group("/waitlist", middleware.DisableCache())
+		waitlist.POST("", middleware.WaitlistRateLimit(), middleware.AnonymousRequestBodyLimit(), middleware.TurnstileCheck(), controller.JoinWaitlist)
+		waitlist.GET("/export", middleware.RootAuth(), middleware.NoPAT(), controller.ExportWaitlist)
 		publicContact := dto.NewRouter(engine, apiRouter.Group("", middleware.CriticalRateLimit(), middleware.TurnstileCheck()), "Contact", secPublic())
 		dto.PostB(publicContact, "/contact", controller.SendContactMessage, dto.TurnstileQuery())
 
@@ -150,9 +153,15 @@ func SetApiRouter(router *gin.Engine, engine *fuego.Engine) {
 
 		// Public user routes (stay as *gin.Context -- sessions)
 		userPublicTurnstile := dto.NewRouter(engine, userGroup.Group("", middleware.CriticalRateLimit(), middleware.TurnstileCheck()), "User", secPublic())
-		dto.PostB(userPublicTurnstile, "/register", controller.Register, dto.TurnstileQuery())
+		dto.PostB(userPublicTurnstile, "/register", controller.Register, dto.GinResp[dto.Response[dto.RegisterData]](), dto.TurnstileQuery())
 		passwordLogin := dto.NewRouter(engine, userGroup.Group("", middleware.CriticalRateLimit(), middleware.DisableCache(), middleware.AnonymousRequestBodyLimit(), middleware.PasswordLoginAudit(), middleware.TurnstileCheck()), "User", secPublic())
 		passwordLogin.GinPost("/login", controller.Login, dto.GinResp[dto.Response[dto.LoginData]](), dto.GinBody[dto.LoginRequest](), dto.TurnstileQuery())
+		emailLink := userGroup.Group("/login/email-link", middleware.DisableCache(), middleware.AnonymousRequestBodyLimit(), middleware.CriticalRateLimit())
+		emailLink.POST("", middleware.EmailVerificationRateLimit(), middleware.TurnstileCheck(), controller.StartEmailLink)
+		emailLink.POST("/verify", controller.VerifyEmailLink)
+		guest := userGroup.Group("/guest/topup", middleware.DisableCache(), middleware.AnonymousRequestBodyLimit(), middleware.CriticalRateLimit())
+		guest.POST("/stripe", middleware.GuestOrderRateLimit(), middleware.TurnstileCheck(), controller.RequestGuestStripePay)
+		guest.POST("/claim", middleware.SessionCookieOriginGuard(), controller.ClaimGuestTopUp)
 		userPublicCritical := dto.NewRouter(engine, userGroup.Group("", middleware.CriticalRateLimit()), "User", secPublic())
 		userPublicCritical.GinPost("/login/2fa", controller.Verify2FALogin, dto.GinResp[dto.Response[dto.LoginData]](), dto.GinBody[dto.Verify2FARequest]())
 		userPublicCritical.GinPost("/login/verify", controller.VerifyLogin, dto.GinResp[dto.Response[dto.LoginData]]())

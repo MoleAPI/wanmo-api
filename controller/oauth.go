@@ -465,6 +465,10 @@ func handleOAuthLogin(c *gin.Context, provider oauth.Provider, oauthUser *oauth.
 	}
 	user, migration, err := findOrCreateOAuthUser(c, provider, oauthUser, token, payload.AffiliateCode, payload.CustomerType, payload.Terms, payload.Attribution)
 	if err != nil {
+		if errors.Is(err, model.ErrRegistrationIPLimit) {
+			c.JSON(http.StatusOK, registrationIPLimitResponse())
+			return
+		}
 		var msg string
 		switch err.(type) {
 		case *types.OAuthUserDeletedError:
@@ -472,12 +476,12 @@ func handleOAuthLogin(c *gin.Context, provider oauth.Provider, oauthUser *oauth.
 		case *types.OAuthRegistrationDisabledError:
 			msg = "New user registration has been disabled by administrator"
 		case *OAuthEmailAlreadyTakenError:
-			msg = "Email address is already in use"
+			msg = common.NewMessage("An account with this email already exists. Sign in with your password or another linked account, then link {{provider}} in account settings", providerParams(provider.GetName())).Error()
 		case *OAuthLegacyBindingNotConfirmedError:
 			msg = common.NewMessage("This {{provider}} account cannot be linked to an existing account automatically, please sign in or register another way and then link {{provider}} in account settings", providerParams(provider.GetName())).Error()
 		}
 		if errors.Is(err, model.ErrEmailAlreadyTaken) {
-			msg = "Email address is already in use"
+			msg = common.NewMessage("An account with this email already exists. Sign in with your password or another linked account, then link {{provider}} in account settings", providerParams(provider.GetName())).Error()
 		}
 		if msg == "" {
 			writeSecurityOperationError(c, err)
@@ -725,14 +729,13 @@ func findOrCreateOAuthUser(c *gin.Context, provider oauth.Provider, oauthUser *o
 	}
 
 	registerIp := publicClientIp(c)
-	limited, err := registerIpLimited(registerIp)
-	if err != nil {
-		return nil, nil, err
-	}
-	if limited {
+	if service.RegistrationNetworkFlagged(registerIp) {
 		return nil, nil, &oauth.AccessDeniedError{Message: "An account has already been registered from this IP address"}
 	}
 
+	if err := model.CheckRegistrationIP(registerIp); err != nil {
+		return nil, nil, err
+	}
 	// Set up new user
 	user.Username = provider.GetProviderPrefix() + strconv.Itoa(model.GetMaxUserId()+1)
 

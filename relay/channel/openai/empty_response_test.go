@@ -49,7 +49,7 @@ func TestOpenAIResponseHasOutput(t *testing.T) {
 		{
 			// Ran out of budget mid-reasoning, never produced an answer (GLM with
 			// thinking left on): finish_reason=length + empty content = blank to
-			// the user, so this is empty and must auto-disable.
+			// the user, even though the length stop is billable.
 			"reasoning only, truncated (glm thinking budget exhausted)",
 			`{"choices":[{"index":0,"message":{"role":"assistant","content":"","reasoning_content":"Analyzing the request..."},"finish_reason":"length"}]}`,
 			false,
@@ -199,40 +199,58 @@ data: [DONE]
 	assert.Empty(t, recorder.Body.String(), "nothing may be committed to the client before failover")
 }
 
-// Reasoning that ends on the length ceiling showed the reader no answer, so the
-// next lane continues the already-open stream; this attempt writes no [DONE].
-func TestOaiStreamHandlerReasoningOnlyFailsOverAfterStart(t *testing.T) {
-	oldMode := gin.Mode()
-	gin.SetMode(gin.TestMode)
-	t.Cleanup(func() { gin.SetMode(oldMode) })
-	oldTimeout := constant.StreamingTimeout
-	constant.StreamingTimeout = 30
-	t.Cleanup(func() { constant.StreamingTimeout = oldTimeout })
-	ms := operation_setting.GetMonitorSetting()
-	oldFlag := ms.DisableOnEmptyResponse
-	ms.DisableOnEmptyResponse = true
-	t.Cleanup(func() { ms.DisableOnEmptyResponse = oldFlag })
+func TestOpenAIOutputLimit(t *testing.T) {
 	oldRedis := common.RedisEnabled
 	common.RedisEnabled = false
 	t.Cleanup(func() { common.RedisEnabled = oldRedis })
+	oldTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	ms := operation_setting.GetMonitorSetting()
+	oldFlag := ms.DisableOnEmptyResponse
+	ms.DisableOnEmptyResponse = true
+	t.Cleanup(func() {
+		constant.StreamingTimeout = oldTimeout
+		ms.DisableOnEmptyResponse = oldFlag
+	})
+	const usage = `"usage":{"prompt_tokens":8,"completion_tokens":16,"total_tokens":24}`
+	const end = `"choices":[{"index":0,"delta":{},"finish_reason":"length"}]`
+	const opener = `data: {"choices":[{"index":0,"delta":{"role":"assistant"}}]}` + "\n\n"
+	const reasoning = `data: {"choices":[{"index":0,"delta":{"reasoning_content":"thinking"}}]}` + "\n\n"
+	const split = "data: {" + end + "}\n\n" + `data: {"choices":[],` + usage + "}\n\ndata: [DONE]\n\n"
+	for _, tc := range []struct{ name, body string }{
+		{"json", `{"choices":[{"message":{"role":"assistant","content":""},"finish_reason":"length"}],` + usage + "}"},
+		{"stream", opener + split},
+		{"combined", opener + "data: {" + end + "," + usage + "}\n\ndata: [DONE]\n\n"},
+		{"reasoning", opener + reasoning + split},
+		{"aggregate", opener + split},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, recorder, resp, info := newStreamTestContext(t, tc.body)
+			handler := OaiStreamHandler
+			switch tc.name {
+			case "json":
+				info.IsStream = false
+				handler = OpenaiHandler
+			case "aggregate":
+				info.IsStream = false
+				handler = OaiStreamToJsonHandler
+			}
+			got, apiErr := handler(c, info, resp)
+			require.Nil(t, apiErr)
+			require.NotNil(t, got)
+			assert.Equal(t, 16, got.CompletionTokens)
+			assert.Equal(t, http.StatusOK, recorder.Code)
+			assert.Equal(t, 1, strings.Count(recorder.Body.String(), `"finish_reason":"length"`))
+			if info.IsStream {
+				assert.Contains(t, recorder.Body.String(), "[DONE]")
+				assert.NotContains(t, recorder.Body.String(), `"usage"`)
+			}
+		})
+	}
 
-	sse := `data: {"id":"chatcmpl-r","object":"chat.completion.chunk","created":100,"choices":[{"index":0,"delta":{"role":"assistant","content":""}}]}
-
-data: {"id":"chatcmpl-r","choices":[{"index":0,"delta":{"reasoning_content":"step one"}}]}
-
-data: {"id":"chatcmpl-r","choices":[{"index":0,"delta":{"reasoning_content":"step two"}}]}
-
-data: {"id":"chatcmpl-r","choices":[{"index":0,"delta":{},"finish_reason":"length"}]}
-
-data: [DONE]
-
-`
-	c, recorder, resp, info := newStreamTestContext(t, sse)
+	c, recorder, resp, info := newStreamTestContext(t, opener+reasoning+"data: [DONE]\n\n")
 	_, apiErr := OaiStreamHandler(c, info, resp)
 	require.NotNil(t, apiErr)
 	assert.Equal(t, types.ErrorCodeChannelEmptyResponse, apiErr.GetErrorCode())
-	assert.False(t, types.IsSkipRetryError(apiErr))
-	assert.Contains(t, recorder.Body.String(), "step one")
-	assert.NotContains(t, recorder.Body.String(), "finish_reason")
 	assert.NotContains(t, recorder.Body.String(), "[DONE]")
 }

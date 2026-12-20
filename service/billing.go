@@ -41,6 +41,9 @@ func PreConsumeBilling(c *gin.Context, preConsumedQuota int, relayInfo *relaycom
 	}
 	if relayInfo != nil && relayInfo.Billing != nil {
 		if err := relayInfo.Billing.ReserveBeforeSubmit(preConsumedQuota); err != nil {
+			if errors.Is(err, ErrInsufficientWalletQuota) {
+				return walletRejection(c, relayInfo, types.ErrOptionWithNoRecordErrorLog())
+			}
 			var apiErr *types.NewAPIError
 			if errors.As(err, &apiErr) {
 				return apiErr
@@ -51,6 +54,10 @@ func PreConsumeBilling(c *gin.Context, preConsumedQuota int, relayInfo *relaycom
 	}
 	session, apiErr := NewBillingSession(c, relayInfo, preConsumedQuota)
 	if apiErr != nil {
+		// Only notify after all eligible payment sources have declined.
+		if errors.Is(apiErr, ErrInsufficientWalletQuota) {
+			return walletRejection(c, relayInfo)
+		}
 		return apiErr
 	}
 	relayInfo.Billing = session

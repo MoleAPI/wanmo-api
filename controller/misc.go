@@ -55,6 +55,7 @@ func GetStatus(c fuego.ContextNoBody) (*dto.Response[dto.StatusData], error) {
 		UpstreamRepo:             common.UpstreamRepo,
 		StartTime:                common.StartTime,
 		EmailVerification:        common.EmailVerificationEnabled,
+		EmailLinkLogin:           common.EmailLinkLoginEnabled,
 		GitHubOAuth:              common.GitHubOAuthEnabled,
 		GitHubClientId:           common.GitHubClientId,
 		DiscordOAuth:             system_setting.GetDiscordSettings().Enabled,
@@ -80,7 +81,12 @@ func GetStatus(c fuego.ContextNoBody) (*dto.Response[dto.StatusData], error) {
 		TurnstileSiteKey:         common.TurnstileSiteKey,
 		TopUpLink:                common.TopUpLink,
 		DocsLink:                 operation_setting.GetGeneralSetting().DocsLink,
-		QuotaPerUnit:             common.QuotaPerUnit,
+		// Public signup rewards are expressed in quota units.
+		QuotaForNewUser:           common.QuotaForNewUser,
+		QuotaForInvitee:           common.QuotaForInvitee,
+		QuotaForInviter:           common.QuotaForInviter,
+		ReferralCommissionPercent: effectiveCommissionRate(nil),
+		QuotaPerUnit:              common.QuotaPerUnit,
 		// 兼容旧前端：保留 display_in_currency，同时提供新的 quota_display_type
 		DisplayInCurrency:              operation_setting.IsCurrencyDisplay(),
 		QuotaDisplayType:               operation_setting.GetQuotaDisplayType(),
@@ -241,7 +247,10 @@ func WaitForAccountEmails(ctx context.Context) error {
 // of the HTTP response, so the answer never reveals whether an address is
 // registered. Never pass a pooled Gin context or the original request to the worker.
 func dispatchAccountEmail(c *gin.Context, email string, deliver func(email, lang, requestID string)) (dto.MessageResponse, error) {
-	lang, requestID := i18n.StatedLang(c), c.GetString(common.RequestIdKey)
+	return queueAccountEmail(email, i18n.StatedLang(c), c.GetString(common.RequestIdKey), deliver)
+}
+
+func queueAccountEmail(email, lang, requestID string, deliver func(string, string, string)) (dto.MessageResponse, error) {
 	if !accountEmailSlots.TryAcquire(1) {
 		return dto.FailMsg("Please try again later.")
 	}

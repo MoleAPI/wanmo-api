@@ -240,14 +240,7 @@ func (s *BillingSession) preConsume(c *gin.Context, quota int) *types.NewAPIErro
 		}
 		// TODO: model 层应定义哨兵错误（如 ErrNoActiveSubscription），用 errors.Is 替代字符串匹配
 		if errors.Is(err, ErrInsufficientWalletQuota) {
-			userQuota, quotaErr := model.GetUserQuota(s.relayInfo.UserId, false)
-			if quotaErr != nil {
-				userQuota = 0
-			}
-			return types.NewErrorWithStatusCode(
-				fmt.Errorf("Your balance (%s) is below what this request reserves up front (%s). Add credit, or send a shorter request or a smaller max_tokens.", logger.FormatQuota(userQuota), logger.FormatQuota(effectiveQuota)),
-				types.ErrorCodeInsufficientUserQuota, http.StatusForbidden,
-				types.ErrOptionWithSkipRetry())
+			return types.NewErrorWithStatusCode(err, types.ErrorCodeInsufficientUserQuota, http.StatusForbidden, types.ErrOptionWithSkipRetry())
 		}
 		errMsg := err.Error()
 		if strings.Contains(errMsg, "subscription quota insufficient") {
@@ -405,10 +398,7 @@ func NewBillingSession(c *gin.Context, relayInfo *relaycommon.RelayInfo, preCons
 
 	pref := common.NormalizeBillingPreference(relayInfo.UserSetting.BillingPreference)
 
-	// 钱包路径需要先检查用户额度
-	// afterSubscription marks the overflow fallback, where the plan allowance is
-	// already spent; the wallet being empty too is the second half of that story.
-	tryWallet := func(afterSubscription bool) (*BillingSession, *types.NewAPIError) {
+	tryWallet := func() (*BillingSession, *types.NewAPIError) {
 		userQuota, err := model.GetUserQuota(relayInfo.UserId, false)
 		if err != nil {
 			return nil, types.NewError(err, types.ErrorCodeQueryDataError, types.ErrOptionWithSkipRetry())
@@ -416,29 +406,8 @@ func NewBillingSession(c *gin.Context, relayInfo *relaycommon.RelayInfo, preCons
 		// Only a genuinely free request (paid group ratio == 0) may proceed on a
 		// non-positive balance. A paid group (ratio > 0) bills the user even when
 		// the per-token math rounds to 0, so a zero-balance user must be blocked.
-		if userQuota <= 0 && requestChargesQuota(c, relayInfo) {
-			if cameFromFreeFailover(c, relayInfo) {
-				return nil, types.NewErrorWithStatusCode(
-					fmt.Errorf("This model is busy right now (the free providers hit their rate limit) and your balance is empty (remaining: %s), so no paid provider can take over. Add credit to use the paid providers, or try again in a little while.", logger.FormatQuota(userQuota)),
-					types.ErrorCodeInsufficientUserQuota, http.StatusForbidden,
-					types.ErrOptionWithSkipRetry())
-			}
-			if afterSubscription {
-				return nil, types.NewErrorWithStatusCode(
-					fmt.Errorf("Your subscription allowance for this period is used up and your wallet balance is empty (remaining: %s). Add credit to keep going now, or wait for the plan to renew. Free models still work.", logger.FormatQuota(userQuota)),
-					types.ErrorCodeInsufficientUserQuota, http.StatusForbidden,
-					types.ErrOptionWithSkipRetry())
-			}
-			return nil, types.NewErrorWithStatusCode(
-				fmt.Errorf("Your balance is empty (remaining: %s), so this paid model cannot run. This is a billing problem, not a busy provider: add credit, or switch to a free model. Retrying will not change it.", logger.FormatQuota(userQuota)),
-				types.ErrorCodeInsufficientUserQuota, http.StatusForbidden,
-				types.ErrOptionWithSkipRetry())
-		}
-		if userQuota-preConsumedQuota < 0 {
-			return nil, types.NewErrorWithStatusCode(
-				fmt.Errorf("Your balance (%s) is below what this request reserves up front (%s). Add credit, or send a shorter request or a smaller max_tokens.", logger.FormatQuota(userQuota), logger.FormatQuota(preConsumedQuota)),
-				types.ErrorCodeInsufficientUserQuota, http.StatusForbidden,
-				types.ErrOptionWithSkipRetry())
+		if (userQuota <= 0 && requestChargesQuota(c, relayInfo)) || userQuota < preConsumedQuota {
+			return nil, types.NewErrorWithStatusCode(ErrInsufficientWalletQuota, types.ErrorCodeInsufficientUserQuota, http.StatusForbidden, types.ErrOptionWithSkipRetry())
 		}
 		relayInfo.UserQuota = userQuota
 
@@ -480,12 +449,16 @@ func NewBillingSession(c *gin.Context, relayInfo *relaycommon.RelayInfo, preCons
 	case "subscription_only":
 		return trySubscription()
 	case "wallet_only":
-		return tryWallet(false)
+		return tryWallet()
 	case "wallet_first":
-		session, err := tryWallet(false)
+		session, err := tryWallet()
 		if err != nil {
-			if err.GetErrorCode() == types.ErrorCodeInsufficientUserQuota {
-				return trySubscription()
+			if errors.Is(err, ErrInsufficientWalletQuota) {
+				fallback, subErr := trySubscription()
+				if subErr != nil && subErr.GetErrorCode() == types.ErrorCodeInsufficientUserQuota {
+					return nil, err
+				}
+				return fallback, subErr
 			}
 			return nil, err
 		}
@@ -498,7 +471,7 @@ func NewBillingSession(c *gin.Context, relayInfo *relaycommon.RelayInfo, preCons
 			return nil, types.NewError(subCheckErr, types.ErrorCodeQueryDataError, types.ErrOptionWithSkipRetry())
 		}
 		if !hasSub {
-			return tryWallet(false)
+			return tryWallet()
 		}
 		session, apiErr := trySubscription()
 		if apiErr != nil {
@@ -510,7 +483,7 @@ func NewBillingSession(c *gin.Context, relayInfo *relaycommon.RelayInfo, preCons
 					return nil, types.NewError(overflowErr, types.ErrorCodeQueryDataError, types.ErrOptionWithSkipRetry())
 				}
 				if allowOverflow {
-					return tryWallet(true)
+					return tryWallet()
 				}
 				return nil, apiErr
 			}

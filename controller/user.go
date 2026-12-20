@@ -136,7 +136,7 @@ func loginMethodFromContext(c *gin.Context) string {
 		return method
 	}
 	switch c.FullPath() {
-	case "/api/user/login":
+	case "/api/user/login", "/api/user/register":
 		return "password"
 	case "/api/user/login/2fa":
 		return "2fa"
@@ -303,22 +303,22 @@ func setupLoginAtAuthVersion(user *model.User, expectedAuthVersion int64, c *gin
 }
 
 func writeLoginResponse(c *gin.Context, user *model.User, bundle *service.AuthBundle) {
+	common.ApiSuccess(c, loginResponseData(c, user, bundle))
+}
+
+func loginResponseData(c *gin.Context, user *model.User, bundle *service.AuthBundle) gin.H {
 	c.Set("login_method", bundle.Session.LoginMethod)
 	model.UpdateUserLastLoginAt(user.Id)
 	service.WriteRefreshCookie(c, bundle.RefreshToken)
 	setAuthNoStore(c)
 	recordLoginAudit(user, c)
-	c.JSON(http.StatusOK, gin.H{
-		"message": "",
-		"success": true,
-		"data": gin.H{
-			"access_token":      bundle.AccessToken,
-			"token_type":        bundle.TokenType,
-			"access_expires_at": bundle.AccessExpiresAt,
-			"session":           bundle.Session,
-			"user":              buildSelfUserData(user),
-		},
-	})
+	return gin.H{
+		"access_token":      bundle.AccessToken,
+		"token_type":        bundle.TokenType,
+		"access_expires_at": bundle.AccessExpiresAt,
+		"session":           bundle.Session,
+		"user":              buildSelfUserData(user),
+	}
 }
 
 // setupLoginAndRedirect generates a one-time exchange code and returns a redirect URL.
@@ -525,23 +525,11 @@ func Logout(c fuego.ContextNoBody) (dto.MessageResponse, error) {
 	return dto.Msg("")
 }
 
-// registerIpLimited reports whether ip already created REGISTER_IP_MAX_ACCOUNTS accounts (<=0 disables).
-func registerIpLimited(ip string) (bool, error) {
-	// The per-IP cap only ever sees one address, so a farm renting a /24 rotates
-	// through it and stays under the limit on every individual IP. Refusing the
-	// whole allocation is the only version of this check it cannot outspend.
-	if service.RegistrationNetworkFlagged(ip) {
-		return true, nil
+func registrationIPLimitResponse() dto.MessageResponse {
+	return dto.MessageResponse{
+		Message: model.ErrRegistrationIPLimit.Error(),
+		Error:   &dto.MessageError{Code: "registration_ip_limit"},
 	}
-	limit := common.GetEnvOrDefault("REGISTER_IP_MAX_ACCOUNTS", 1)
-	if limit <= 0 || ip == "" {
-		return false, nil
-	}
-	count, err := model.CountUsersByRegisterIp(ip)
-	if err != nil {
-		return false, err
-	}
-	return count >= int64(limit), nil
 }
 
 // Read the registration and email requirements together so a settings change
@@ -558,11 +546,11 @@ func passwordRegistrationPolicy() (requireEmail bool, err error) {
 	return common.EmailVerificationEnabled, nil
 }
 
-func Register(c fuego.ContextWithBody[dto.RegisterRequest]) (dto.MessageResponse, error) {
+func Register(c fuego.ContextWithBody[dto.RegisterRequest]) (any, error) {
 	ginCtx := dto.GinCtx(c)
 	requireEmail, err := passwordRegistrationPolicy()
 	if err != nil {
-		return dto.FailMsg(err.Error())
+		return dto.MessageResponse{Message: err.Error(), Error: &dto.MessageError{Code: "registration_closed"}}, nil
 	}
 	req, err := c.Body()
 	if err != nil {
@@ -579,10 +567,10 @@ func Register(c fuego.ContextWithBody[dto.RegisterRequest]) (dto.MessageResponse
 	verifiedEmail := ""
 	if requireEmail {
 		if req.Email == "" || req.VerificationCode == "" {
-			return dto.FailMsg("Email verification is enabled, please enter email address and verification code")
+			return dto.MessageResponse{Message: "Email verification is enabled, please enter email address and verification code", Error: &dto.MessageError{Code: "email_verification_required"}}, nil
 		}
 		if !common.VerifyCodeWithKey(req.Email, req.VerificationCode, common.EmailVerificationPurpose) {
-			return dto.FailMsg("Verification code is incorrect or has expired")
+			return dto.MessageResponse{Message: "Verification code is incorrect or has expired", Error: &dto.MessageError{Code: "email_verification_invalid"}}, nil
 		}
 		if err := model.EnsureEmailAvailable(req.Email, 0); err != nil {
 			if errors.Is(err, model.ErrEmailAlreadyTaken) {
@@ -601,16 +589,18 @@ func Register(c fuego.ContextWithBody[dto.RegisterRequest]) (dto.MessageResponse
 		return dto.FailMsg("Username already exists or has been deleted")
 	}
 	registerIp := publicClientIp(ginCtx)
-	limited, err := registerIpLimited(registerIp)
-	if err != nil {
-		return dto.FailMsg("Database error, please contact the administrator")
-	}
-	if limited {
+	if service.RegistrationNetworkFlagged(registerIp) {
 		return dto.FailMsg("An account has already been registered from this IP address")
+	}
+	if err := model.CheckRegistrationIP(registerIp); err != nil {
+		if errors.Is(err, model.ErrRegistrationIPLimit) {
+			return registrationIPLimitResponse(), nil
+		}
+		return dto.FailMsg("Database error, please contact the administrator")
 	}
 	// Allow correcting a taken username, then claim the code atomically before insertion.
 	if requireEmail && !common.ConsumeCodeWithKey(verifiedEmail, req.VerificationCode, common.EmailVerificationPurpose) {
-		return dto.FailMsg("Verification code is incorrect or has expired")
+		return dto.MessageResponse{Message: "Verification code is incorrect or has expired", Error: &dto.MessageError{Code: "email_verification_invalid"}}, nil
 	}
 	affCode := req.AffCode
 	inviterId, _ := model.GetUserIdByAffCode(affCode)
@@ -622,30 +612,28 @@ func Register(c fuego.ContextWithBody[dto.RegisterRequest]) (dto.MessageResponse
 		InviterId:   inviterId,
 		Role:        common.RoleCommonUser,
 		RegisterIp:  registerIp,
-		// Written together, always. The address is cleared after 30 days; the marker is
-		// what the per-IP cap and the Discord reward check compare on from then on.
+		// The marker also supports reward checks after the address is cleared.
 		RegisterIpHash: common.RegisterIpHash(registerIp),
 	}
 	if req.CustomerType != "" {
 		cleanUser.SetCustomerType(req.CustomerType)
 	}
 	if err := cleanUser.Insert(inviterId); err != nil {
+		if errors.Is(err, model.ErrRegistrationIPLimit) {
+			return registrationIPLimitResponse(), nil
+		}
 		if errors.Is(err, model.ErrEmailAlreadyTaken) {
 			return dto.FailMsg("Email address is already in use")
 		}
 		return dto.FailMsg(err.Error())
 	}
 
-	var insertedUser model.User
-	if err := model.DB.Where("username = ?", cleanUser.Username).First(&insertedUser).Error; err != nil {
-		return dto.FailMsg("User registration failed or user ID retrieval failed")
-	}
-	if err := model.RecordUserAttribution(insertedUser.Id, "password", affCode, inviterId, req.Attribution); err != nil {
-		common.SysLog(common.LogText("failed to record user attribution for %d: %s", insertedUser.Id, err.Error()))
+	if err := model.RecordUserAttribution(cleanUser.Id, "password", affCode, inviterId, req.Attribution); err != nil {
+		common.SysLog(common.LogText("failed to record user attribution for %d: %s", cleanUser.Id, err.Error()))
 	}
 	if terms := (model.TermsShown{Version: strings.TrimSpace(req.TermsVersion), Locale: strings.TrimSpace(req.TermsLocale), Text: strings.TrimSpace(req.TermsText)}); terms.Valid() {
-		if err := model.RecordTermsAcceptance(insertedUser.Id, model.TermsSourceRegister, terms); err != nil {
-			common.SysError(common.LogText("failed to record terms acceptance for user %d: %s", insertedUser.Id, err.Error()))
+		if err := model.RecordTermsAcceptance(cleanUser.Id, model.TermsSourceRegister, terms); err != nil {
+			common.SysError(common.LogText("failed to record terms acceptance for user %d: %s", cleanUser.Id, err.Error()))
 		}
 	}
 	if constant.GenerateDefaultToken {
@@ -655,7 +643,7 @@ func Register(c fuego.ContextWithBody[dto.RegisterRequest]) (dto.MessageResponse
 			return dto.FailMsg("Failed to generate default token")
 		}
 		token := model.Token{
-			UserId:             insertedUser.Id,
+			UserId:             cleanUser.Id,
 			Name:               cleanUser.Username + "'s initial token",
 			Key:                key,
 			CreatedTime:        common.GetTimestamp(),
@@ -674,7 +662,15 @@ func Register(c fuego.ContextWithBody[dto.RegisterRequest]) (dto.MessageResponse
 		}
 	}
 
-	return dto.Msg("")
+	common.OptionMapRWMutex.RLock()
+	loginEnabled := common.PasswordLoginEnabled
+	common.OptionMapRWMutex.RUnlock()
+	if !loginEnabled {
+		return dto.Msg("")
+	}
+	setupLogin(&cleanUser, nil, ginCtx)
+	// setupLogin writes the response. A nil interface stops Fuego from writing a second one.
+	return nil, nil
 }
 
 func GetAllUsers(c fuego.ContextNoBody) (*dto.Response[dto.PageData[*model.User]], error) {
@@ -907,10 +903,15 @@ func GetSelf(c fuego.ContextNoBody) (*dto.Response[dto.UserSelfData], error) {
 
 	userSetting := user.GetSetting()
 
-	hasPassword, err := model.UserHasPassword(id)
+	hasPassword, hasPaid, err := model.SelfAccountFlags(id)
 	if err != nil {
 		return dto.Fail[dto.UserSelfData](err.Error())
 	}
+
+	common.OptionMapRWMutex.RLock()
+	commissionRate := effectiveCommissionRate(user.ReferralCommissionPercent)
+	maxRecharges := common.ReferralCommissionMaxRecharges
+	common.OptionMapRWMutex.RUnlock()
 
 	data := dto.UserSelfData{
 		Id:                        user.Id,
@@ -933,10 +934,10 @@ func GetSelf(c fuego.ContextNoBody) (*dto.Response[dto.UserSelfData], error) {
 		AffCount:                  user.AffCount,
 		AffQuota:                  user.AffQuota,
 		AffHistoryQuota:           user.AffHistoryQuota,
-		AffCommissionRate:         effectiveCommissionRate(user.ReferralCommissionPercent),
+		AffCommissionRate:         commissionRate,
 		TopUpBonusPercent:         effectiveTopUpBonus(user.TopUpBonusPercent),
 		EnterpriseVerified:        user.EnterpriseVerified,
-		AffCommissionMaxRecharges: common.ReferralCommissionMaxRecharges,
+		AffCommissionMaxRecharges: maxRecharges,
 		InviterId:                 user.InviterId,
 		LinuxDOId:                 user.LinuxDOId,
 		Setting:                   user.AccountHolderSetting(),
@@ -946,6 +947,7 @@ func GetSelf(c fuego.ContextNoBody) (*dto.Response[dto.UserSelfData], error) {
 		SidebarModules:            userSetting.SidebarModules,
 		Permissions:               permissions,
 		HasPassword:               hasPassword,
+		HasPaid:                   hasPaid,
 	}
 
 	// Hand back a fresh token once the current one is past half its life. The
@@ -967,6 +969,9 @@ func GetSelf(c fuego.ContextNoBody) (*dto.Response[dto.UserSelfData], error) {
 }
 
 func effectiveCommissionRate(perUser *float64) float64 {
+	if !common.ReferralCommissionEnabled {
+		return 0
+	}
 	if perUser != nil {
 		return *perUser
 	}

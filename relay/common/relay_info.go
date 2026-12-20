@@ -327,6 +327,15 @@ func (info *RelayInfo) RequestedImageCount() int {
 	return 1
 }
 
+// IsOutputLimitReason recognizes budget stops in Chat, Gemini, Messages and Responses.
+func IsOutputLimitReason(reason string) bool {
+	switch reason {
+	case types.FinishReasonLength, "MAX_TOKENS", "max_tokens", "max_output_tokens":
+		return true
+	}
+	return false
+}
+
 // ObserveFinishReason keeps the first non-empty reason the upstream reported.
 func (info *RelayInfo) ObserveFinishReason(reason string) {
 	if info == nil || info.FinishReason != "" {

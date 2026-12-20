@@ -37,6 +37,33 @@ type RegisterRequest struct {
 	Attribution  *AttributionPayload `json:"attribution,omitempty"`
 }
 
+// RegisterData contains either the login session and user or a verification
+// challenge. Registration without password login returns only success and message.
+type RegisterData struct {
+	AuthRotationData
+	User                *UserSelfData              `json:"user,omitempty"`
+	RequireVerification bool                       `json:"require_verification,omitempty"`
+	FlowToken           string                     `json:"flow_token,omitempty"`
+	ExpiresAt           int64                      `json:"expires_at,omitempty"`
+	Methods             []VerificationMethodOption `json:"methods,omitempty"`
+}
+
+type EmailLinkRequest struct {
+	TermsVersion string              `json:"terms_version,omitempty" validate:"max=16"`
+	TermsLocale  string              `json:"terms_locale,omitempty" validate:"max=16"`
+	TermsText    string              `json:"terms_text,omitempty" validate:"max=20000"`
+	Email        string              `json:"email"`
+	Locale       string              `json:"locale"`
+	AffCode      string              `json:"aff_code,omitempty"`
+	Attribution  *AttributionPayload `json:"attribution,omitempty"`
+}
+
+type EmailLinkVerifyRequest struct {
+	FlowToken  string `json:"flow_token"`
+	LinkSecret string `json:"link_secret,omitempty"`
+	Code       string `json:"code,omitempty"`
+}
+
 // LoginRequest is the request body for POST /api/user/login.
 type LoginRequest struct {
 	Username          string `json:"username"`
@@ -185,6 +212,7 @@ type UserSelfData struct {
 	Permissions               any     `json:"permissions"`
 	// False for OAuth-only accounts that never set a local password.
 	HasPassword bool `json:"has_password"`
+	HasPaid     bool `json:"has_paid"`
 	// Set only when the current access token is past halfway through its life,
 	// so a client that keeps polling /self never reaches the hard expiry. Empty
 	// otherwise, and absent for callers that authenticate with an API key.

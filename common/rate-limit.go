@@ -150,6 +150,12 @@ func (l *InMemoryRateLimiter) touchEntry(key string, now time.Time) *rateLimitEn
 
 // Request parameter duration's unit is seconds
 func (l *InMemoryRateLimiter) Request(key string, maxRequestNum int, duration int64) bool {
+	allowed, _ := l.RequestWithRetryAfter(key, maxRequestNum, duration)
+	return allowed
+}
+
+// RequestWithRetryAfter reports whole seconds until the oldest request expires.
+func (l *InMemoryRateLimiter) RequestWithRetryAfter(key string, maxRequestNum int, duration int64) (bool, int64) {
 	l.mutex.Lock()
 	defer l.mutex.Unlock()
 
@@ -157,12 +163,14 @@ func (l *InMemoryRateLimiter) Request(key string, maxRequestNum int, duration in
 	entry := l.touchEntry(key, now)
 	entry.requests.removeExpired(now.Unix(), duration)
 
-	allowed := entry.requests.length < maxRequestNum
-	if allowed {
+	if entry.requests.length < maxRequestNum {
 		entry.requests.append(now.Unix())
+		return true, 0
 	}
-
-	return allowed
+	if entry.requests.head == nil {
+		return false, max(1, duration)
+	}
+	return false, max(1, duration-(now.Unix()-entry.requests.head.timestamp))
 }
 
 // RateLimitReservation counts an active request towards admission until its

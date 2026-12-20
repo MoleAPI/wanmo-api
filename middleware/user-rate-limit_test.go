@@ -2,9 +2,11 @@ package middleware
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -29,28 +31,28 @@ func TestUserRateMemoryAdmissionAndCorrection(t *testing.T) {
 	m := userRateMemory{users: map[int]*userRateWindow{}}
 	tier := setting.UserRateLimitTier{RPM: 3, TPM: 100, Concurrency: 1}
 	now := time.Unix(1000, 0)
-	reason, rpm, tpm := m.reserve(1, "first", 80, tier, now)
+	reason, rpm, tpm, _ := m.reserve(1, "first", 80, tier, now)
 	assert.Zero(t, reason)
 	assert.EqualValues(t, 2, rpm)
 	assert.EqualValues(t, 20, tpm)
-	reason, _, _ = m.reserve(1, "blocked", 10, tier, now)
+	reason, _, _, _ = m.reserve(1, "blocked", 10, tier, now)
 	assert.EqualValues(t, 3, reason)
 	m.complete(1, "first", 10)
-	reason, _, tpm = m.reserve(1, "second", 80, tier, now)
+	reason, _, tpm, _ = m.reserve(1, "second", 80, tier, now)
 	assert.Zero(t, reason)
 	assert.EqualValues(t, 10, tpm)
 	m.complete(1, "second", 90)
-	reason, _, _ = m.reserve(1, "tpm", 1, tier, now)
+	reason, _, _, _ = m.reserve(1, "tpm", 1, tier, now)
 	assert.EqualValues(t, 2, reason)
-	reason, _, _ = m.reserve(1, "new-window", 50, tier, now.Add(time.Minute))
+	reason, _, _, _ = m.reserve(1, "new-window", 50, tier, now.Add(time.Minute))
 	assert.Zero(t, reason)
 	m.complete(1, "new-window", 0)
 	for i := range 2 {
-		reason, _, _ = m.reserve(1, string(rune('a'+i)), 1, tier, now.Add(time.Minute))
+		reason, _, _, _ = m.reserve(1, string(rune('a'+i)), 1, tier, now.Add(time.Minute))
 		require.Zero(t, reason)
 		m.complete(1, string(rune('a'+i)), 0)
 	}
-	reason, _, _ = m.reserve(1, "rpm", 1, tier, now.Add(time.Minute))
+	reason, _, _, _ = m.reserve(1, "rpm", 1, tier, now.Add(time.Minute))
 	assert.EqualValues(t, 1, reason)
 }
 
@@ -61,7 +63,7 @@ func TestUserRateMemoryConcurrentAdmission(t *testing.T) {
 	var admitted atomic.Int64
 	for i := range 20 {
 		wg.Go(func() {
-			reason, _, _ := m.reserve(1, string(rune('a'+i)), 10, tier, time.Unix(1000, 0))
+			reason, _, _, _ := m.reserve(1, string(rune('a'+i)), 10, tier, time.Unix(1000, 0))
 			if reason == 0 {
 				admitted.Add(1)
 			}
@@ -93,14 +95,14 @@ func TestUserRateRedisAtomicPath(t *testing.T) {
 				require.NoError(t, err)
 				return result
 			}
-			assert.Equal(t, []int64{0, 2, 20}, reserve("first", 80))
+			assert.Equal(t, []int64{0, 2, 20, 0}, reserve("first", 80))
 			assert.EqualValues(t, 3, reserve("concurrent", 1)[0])
 			require.NoError(t, userRateCompletion.Run(ctx, rdb, keys, "first", 10).Err())
-			assert.Equal(t, []int64{0, 1, 10}, reserve("second", 80))
+			assert.Equal(t, []int64{0, 1, 10, 0}, reserve("second", 80))
 			require.NoError(t, userRateCompletion.Run(ctx, rdb, keys, "second", 90).Err())
 			assert.EqualValues(t, 2, reserve("tpm", 1)[0])
 			now += 60000
-			assert.Equal(t, []int64{0, 2, 50}, reserve("new-window", 50))
+			assert.Equal(t, []int64{0, 2, 50, 0}, reserve("new-window", 50))
 			require.NoError(t, userRateCompletion.Run(ctx, rdb, keys, "first", 1000).Err())
 			assert.Equal(t, "50", rdb.HGet(ctx, keys[1], "__total").Val())
 			require.NoError(t, rdb.Del(ctx, keys...).Err())
@@ -119,6 +121,69 @@ func TestUserRateRedisAtomicPath(t *testing.T) {
 			wg.Wait()
 			assert.Zero(t, failed.Load())
 			assert.EqualValues(t, 2, admitted.Load())
+		})
+	}
+}
+
+func TestUserTPMRetryAfter(t *testing.T) {
+	const user = 45678
+	previous := common.RedisEnabled
+	t.Cleanup(func() { common.RedisEnabled = previous })
+	saved := setting.UserRateLimitTiersJSON()
+	t.Cleanup(func() { require.NoError(t, setting.UpdateUserRateLimitTiers(saved)) })
+	require.NoError(t, setting.UpdateUserRateLimitTiers(`{"free":{"rpm":5,"tpm":2500,"concurrency":1},"payg":{"rpm":5,"tpm":500,"concurrency":2},"subscription":{"rpm":8,"tpm":10000,"concurrency":3}}`))
+	tier := setting.GetUserRateLimitTier("free")
+	override := "free"
+	engine := gin.New()
+	engine.GET("/v1/realtime", func(c *gin.Context) {
+		c.Set("id", user)
+		common.SetContextKey(c, constant.ContextKeyUserSetting, types.UserSetting{RateLimitTierOverride: override})
+	}, UserRequestRateLimit(), func(c *gin.Context) { c.Status(http.StatusNoContent) })
+	for _, backend := range []string{"memory", "redis"} {
+		t.Run(backend, func(t *testing.T) {
+			common.RedisEnabled = false
+			if backend == "redis" {
+				useRateLimitMiniRedis(t)
+			} else {
+				t.Cleanup(func() { delete(userRateFallback.users, user) })
+			}
+			override = "payg"
+			oversized := httptest.NewRecorder()
+			engine.ServeHTTP(oversized, httptest.NewRequest(http.MethodGet, "/v1/realtime", nil))
+			require.Equal(t, http.StatusTooManyRequests, oversized.Code)
+			assert.Equal(t, "60", oversized.Header().Get("Retry-After"))
+			assert.Contains(t, oversized.Body.String(), "500 tokens per minute")
+			assert.Contains(t, oversized.Body.String(), "Reduce the requested tokens")
+			override = "free"
+			now := time.Now()
+			// The first expiry frees only 100 of the 1024 tokens needed.
+			for _, e := range []struct {
+				id     string
+				age    time.Duration
+				tokens int64
+			}{
+				{"first", 55 * time.Second, 100},
+				{"second", 42100 * time.Millisecond, tier.TPM - 600},
+				{"third", time.Second, 500},
+			} {
+				at := now.Add(-e.age)
+				if common.RedisEnabled {
+					result, err := userRateAdmission.Run(t.Context(), common.RDB, userRateKeys(user), at.UnixMilli(), e.id, e.tokens, tier.RPM, tier.TPM, tier.Concurrency).Int64Slice()
+					require.NoError(t, err)
+					require.Zero(t, result[0])
+					require.NoError(t, userRateCompletion.Run(t.Context(), common.RDB, userRateKeys(user), e.id, e.tokens).Err())
+				} else {
+					reason, _, _, _ := userRateFallback.reserve(user, e.id, e.tokens, tier, at)
+					require.Zero(t, reason)
+					userRateFallback.complete(user, e.id, e.tokens)
+				}
+			}
+			w := httptest.NewRecorder()
+			engine.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/v1/realtime", nil))
+			require.Equal(t, http.StatusTooManyRequests, w.Code)
+			assert.Equal(t, "18", w.Header().Get("Retry-After"))
+			assert.Equal(t, strconv.FormatInt(tier.TPM, 10), w.Header().Get("X-RateLimit-Limit-Tokens"))
+			assert.JSONEq(t, fmt.Sprintf(`{"error":{"type":"rate_limit_error","code":"user_tpm_exceeded","message":"Token rate limit exceeded (%d tokens per minute). Retry after 18 seconds. / 每分钟令牌数上限为 %[1]d，请在 18 秒后重试。"}}`, tier.TPM), w.Body.String())
 		})
 	}
 }

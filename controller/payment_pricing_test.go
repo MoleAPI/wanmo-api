@@ -371,7 +371,7 @@ func TestPublicBonusLockedAcrossSettlementProviders(t *testing.T) {
 						case model.PaymentProviderLanTu:
 							err = model.RechargeLanTu(name, "payment-"+name, "")
 						case model.PaymentProviderStripe:
-							err = model.Recharge(name, "customer", "")
+							err = model.Recharge(name, "customer", "", nil)
 						case model.PaymentProviderCreem:
 							err = model.RechargeCreem(name, "", "", "")
 						case model.PaymentProviderNowPayments:
@@ -423,9 +423,31 @@ func TestPublicAndUserBonusCheckoutCeiling(t *testing.T) {
 	require.ErrorIs(t, order.Insert(), model.ErrTopUpQuotaLimitExceeded)
 }
 
+func TestSubscriptionSelfDistinguishesReadFailureFromNoPlans(t *testing.T) {
+	db := setupManageUserTestDB(t)
+	user := model.User{Username: "subscriber"}
+	require.NoError(t, db.Create(&user).Error)
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Set("id", user.Id)
+	ctx := fuegoBind[any, any](c, nil, nil)
+
+	// The fixture has user settings but no subscription table yet.
+	failed, err := GetSubscriptionSelf(ctx)
+	require.NoError(t, err)
+	assert.False(t, failed.Success)
+	assert.Equal(t, "Please try again later.", failed.Message)
+
+	require.NoError(t, db.AutoMigrate(&model.UserSubscription{}))
+	empty, err := GetSubscriptionSelf(ctx)
+	require.NoError(t, err)
+	require.True(t, empty.Success, empty.Message)
+	assert.Equal(t, []model.SubscriptionSummary{}, empty.Data.Subscriptions)
+	assert.Equal(t, []model.SubscriptionSummary{}, empty.Data.AllSubscriptions)
+}
+
 func TestEnterpriseVerificationAdminAndSelf(t *testing.T) {
 	db := setupManageUserTestDB(t)
-	require.NoError(t, db.AutoMigrate(&model.SystemTask{}))
+	require.NoError(t, db.AutoMigrate(&model.SystemTask{}, &model.TopUp{}, &model.SubscriptionOrder{}))
 	previousMaster := common.IsMasterNode
 	common.IsMasterNode = false
 	t.Cleanup(func() { common.IsMasterNode = previousMaster })
@@ -455,6 +477,7 @@ func TestEnterpriseVerificationAdminAndSelf(t *testing.T) {
 	result, err := GetSelf(selfCtx)
 	require.NoError(t, err)
 	require.True(t, result.Success, result.Message)
+	require.False(t, result.Data.HasPaid)
 	assert.True(t, result.Data.EnterpriseVerified)
 	for _, verified := range []bool{false, true} {
 		require.NoError(t, db.Model(&user).Update("enterprise_verified", verified).Error)
@@ -523,10 +546,81 @@ func TestStripeTenThousandDollarCheckout(t *testing.T) {
 		require.True(t, result.Success, result.Message)
 		var order model.TopUp
 		require.NoError(t, model.DB.First(&order, "user_id = ?", user.Id).Error)
+		require.NotEmpty(t, result.Data.TradeNo)
+		assert.Equal(t, order.TradeNo, result.Data.TradeNo)
 		assert.EqualValues(t, 10000, order.Amount)
 		assert.Equal(t, 0.1, order.PublicBonusRate)
-		require.NoError(t, model.Recharge(order.TradeNo, "customer", ""))
+		require.NoError(t, model.Recharge(order.TradeNo, "customer", "", nil))
 		require.NoError(t, model.DB.First(&user, user.Id).Error)
 		assert.Equal(t, 5500000000, user.Quota)
+	})
+}
+
+func TestReferralCommissionVisibility(t *testing.T) {
+	db := setupManageUserTestDB(t)
+	require.NoError(t, db.AutoMigrate(&model.TopUp{}, &model.SubscriptionOrder{}))
+	enabled, rate := common.ReferralCommissionEnabled, common.ReferralCommissionPercent
+	t.Cleanup(func() { common.ReferralCommissionEnabled, common.ReferralCommissionPercent = enabled, rate })
+	common.ReferralCommissionPercent = 12.5
+	personal := 7.5
+	user := model.User{Username: "member", Role: common.RoleCommonUser, ReferralCommissionPercent: &personal}
+	require.NoError(t, db.Create(&user).Error)
+	g, _ := gin.CreateTestContext(httptest.NewRecorder())
+	g.Set("id", user.Id)
+	g.Set("role", user.Role)
+	g.Request = httptest.NewRequest(http.MethodGet, "/api/user/self", nil)
+	ctx := fuego.NewMockContext[any, any](nil, nil)
+	ctx.CommonCtx = g
+	check := func(on bool, global, override float64) {
+		t.Helper()
+		common.ReferralCommissionEnabled = on
+		status, err := GetStatus(ctx)
+		require.NoError(t, err)
+		require.True(t, status.Success, status.Message)
+		assert.Equal(t, global, status.Data.ReferralCommissionPercent)
+		self, err := GetSelf(ctx)
+		require.NoError(t, err)
+		require.True(t, self.Success, self.Message)
+		assert.Equal(t, override, self.Data.AffCommissionRate)
+	}
+	check(true, 12.5, personal)
+	assert.Zero(t, effectiveCommissionRate(new(float64)))
+	check(false, 0, 0)
+
+	// Admin edits must still load the saved override when payouts are off.
+	g.Set("role", common.RoleAdminUser)
+	ctx.PathParams = map[string]string{"id": fmt.Sprint(user.Id)}
+	admin, err := GetUser(ctx)
+	require.NoError(t, err)
+	require.True(t, admin.Success, admin.Message)
+	assert.Equal(t, &personal, admin.Data.ReferralCommissionPercent)
+}
+
+func TestSelfPaymentHistory(t *testing.T) {
+	testPaymentDatabaseMatrix(t, func(t *testing.T) {
+		db := model.DB
+		for _, order := range []any{&model.TopUp{}, &model.SubscriptionOrder{}} {
+			require.True(t, db.Migrator().HasIndex(order, "UserId"))
+		}
+		u := model.User{Username: "payment-flags", Password: "set"}
+		require.NoError(t, db.Create(&u).Error)
+		check := func(want bool) {
+			t.Helper()
+			password, paid, err := model.SelfAccountFlags(u.Id)
+			require.NoError(t, err)
+			require.True(t, password)
+			require.Equal(t, want, paid)
+		}
+		require.NoError(t, db.Create(&model.TopUp{UserId: u.Id + 1, Money: 1, TradeNo: "other", Status: common.TopUpStatusSuccess}).Error)
+		order := model.TopUp{UserId: u.Id, Money: 1, TradeNo: "mine", Status: common.TopUpStatusPending}
+		require.NoError(t, db.Create(&order).Error)
+		require.NoError(t, db.Create(&model.SubscriptionOrder{UserId: u.Id, TradeNo: "free", Status: common.TopUpStatusSuccess}).Error)
+		check(false)
+		require.NoError(t, db.Model(&order).Update("status", common.TopUpStatusSuccess).Error)
+		check(true)
+		require.NoError(t, db.Model(&order).Update("status", common.TopUpStatusRefunded).Error)
+		check(false)
+		require.NoError(t, db.Create(&model.SubscriptionOrder{UserId: u.Id, Money: 1, TradeNo: "plan", Status: common.TopUpStatusSuccess}).Error)
+		check(true)
 	})
 }

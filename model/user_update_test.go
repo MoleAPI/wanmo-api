@@ -3,6 +3,7 @@ package model
 import (
 	"errors"
 	"os"
+	"path/filepath"
 	"strconv"
 	"testing"
 	"time"
@@ -293,11 +294,15 @@ func TestInsertKeepsBlankPasswordForPasswordlessUser(t *testing.T) {
 		Status:   common.UserStatusEnabled,
 	}
 
+	user.SetSetting(types.UserSetting{UnvouchedGitHub: true})
 	require.NoError(t, user.Insert(0))
 
 	var stored User
 	require.NoError(t, DB.Where("username = ?", user.Username).First(&stored).Error)
 	assert.Empty(t, stored.Password)
+	assert.True(t, stored.GetSetting().UnvouchedGitHub)
+	assert.True(t, stored.GetSetting().QuotaWarningEnabled)
+	assert.Empty(t, stored.GetSetting().NotifyType)
 }
 
 func TestUpdateUserBindColumnOnlyTouchesTheBindingColumn(t *testing.T) {
@@ -705,6 +710,84 @@ func TestValidateAuthSessionWithTxChecksAccessTokenIdentity(t *testing.T) {
 			}
 			assert.ErrorIs(t, txErr, ErrUserSessionInactive)
 			assert.ErrorIs(t, plainErr, ErrUserSessionInactive)
+		})
+	}
+}
+
+func TestRegistrationIPLimit(t *testing.T) {
+	const key = "RegisterIPMaxAccounts"
+	previous := common.OptionMap
+	common.OptionMap = map[string]string{}
+	t.Cleanup(func() { common.OptionMap = previous })
+	for value, want := range map[string]int{"": 3, "0": 0, "7": 7, "-1": 3, "1.5": 3} {
+		t.Setenv("REGISTER_IP_MAX_ACCOUNTS", value)
+		assert.Equal(t, want, defaultRegisterIPMaxAccounts())
+	}
+	for _, value := range []string{"-1", "1.5", "", "invalid"} {
+		require.Error(t, UpdateOption(key, value))
+		require.Error(t, UpdateOptionsBulk(map[string]string{key: value}))
+		require.Error(t, updateOptionMap(key, value))
+	}
+	t.Setenv("REGISTER_IP_MAX_ACCOUNTS", "1")
+	for _, dialect := range []common.DatabaseType{common.DatabaseTypeSQLite, common.DatabaseTypeMySQL, common.DatabaseTypePostgreSQL} {
+		t.Run(string(dialect), func(t *testing.T) {
+			delete(common.OptionMap, key)
+			if dialect == common.DatabaseTypeSQLite {
+				db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "registration.db")+"?_pragma=busy_timeout(5000)"), &gorm.Config{})
+				require.NoError(t, err)
+				previous := DB
+				DB = db
+				pool, err := db.DB()
+				require.NoError(t, err)
+				t.Cleanup(func() { DB = previous; assert.NoError(t, pool.Close()) })
+				var version string
+				require.NoError(t, db.Raw("SELECT sqlite_version()").Scan(&version).Error)
+				t.Logf("SQLite %s", version)
+				require.NoError(t, db.AutoMigrate(&User{}))
+			} else {
+				db := useSettlementMatrixDB(t, dialect, &User{}, &registrationIPLock{})
+				pool, err := db.DB()
+				require.NoError(t, err)
+				pool.SetMaxOpenConns(2)
+			}
+			hash := common.RegisterIpHash("shared")
+			old := User{Username: "expired", RegisterIpHash: hash, CreatedAt: common.GetTimestamp() - 86400}
+			require.NoError(t, DB.Create(&old).Error)
+			for range 2 {
+				require.NoError(t, DB.AutoMigrate(&registrationIPLock{}))
+			}
+			var preserved User
+			require.NoError(t, DB.First(&preserved, old.Id).Error)
+			assert.Equal(t, hash, preserved.RegisterIpHash)
+			require.NoError(t, CheckRegistrationIP("shared"))
+			results := make(chan error, 2)
+			start := make(chan struct{})
+			for _, name := range []string{"first", "second"} {
+				go func() {
+					<-start
+					user := User{Username: name, RegisterIpHash: hash}
+					results <- DB.Transaction(func(tx *gorm.DB) error { return user.InsertWithTx(tx, 0) })
+				}()
+			}
+			close(start)
+			a, b := <-results, <-results
+			if a != nil {
+				a, b = b, a
+			}
+			require.NoError(t, a)
+			require.ErrorIs(t, b, ErrRegistrationIPLimit)
+			require.NoError(t, DB.Where("id <> ?", old.Id).Delete(&User{}).Error)
+			require.ErrorIs(t, CheckRegistrationIP("shared"), ErrRegistrationIPLimit)
+			require.ErrorIs(t, (&User{Username: "another", RegisterIpHash: hash}).Insert(0), ErrRegistrationIPLimit)
+			require.NoError(t, CheckRegistrationIP(""))
+			require.NoError(t, CheckRegistrationIP("different"))
+			require.NoError(t, updateOptionMap(key, "2"))
+			require.NoError(t, CheckRegistrationIP("shared"))
+			require.NoError(t, updateOptionMap(key, "0"))
+			require.NoError(t, CheckRegistrationIP("shared"))
+			require.NoError(t, DB.Transaction(func(tx *gorm.DB) error {
+				return (&User{Username: "unlimited", RegisterIpHash: hash}).InsertWithTx(tx, 0)
+			}))
 		})
 	}
 }

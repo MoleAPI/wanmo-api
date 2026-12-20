@@ -119,8 +119,7 @@ func InitEnv() {
 	RequestInterval = time.Duration(requestInterval) * time.Second
 
 	// Initialize variables with GetEnvOrDefault
-	SyncFrequency = GetEnvOrDefault("SYNC_FREQUENCY", 60)
-	BatchUpdateInterval = GetEnvOrDefault("BATCH_UPDATE_INTERVAL", 5)
+	initBackgroundIntervals()
 	RelayTimeout = GetEnvOrDefault("RELAY_TIMEOUT", 0)
 	ResponseHeaderTimeout = GetEnvOrDefault("RESPONSE_HEADER_TIMEOUT", 0)
 	FirstByteTimeout = GetEnvOrDefault("FIRST_BYTE_TIMEOUT", 90)
@@ -159,6 +158,20 @@ func InitEnv() {
 	SearchRateLimitNum = GetEnvOrDefault("SEARCH_RATE_LIMIT", 10)
 	SearchRateLimitDuration = int64(GetEnvOrDefault("SEARCH_RATE_LIMIT_DURATION", 60))
 	initConstantEnv()
+}
+
+func initBackgroundIntervals() {
+	SyncFrequency = intervalSeconds("SYNC_FREQUENCY", 60)
+	BatchUpdateInterval = intervalSeconds("BATCH_UPDATE_INTERVAL", 5)
+}
+
+func intervalSeconds(name string, fallback int) int {
+	seconds := GetEnvOrDefault(name, fallback)
+	if seconds <= 0 || int64(seconds) > math.MaxInt64/int64(time.Second) {
+		SysError(LogText("invalid interval for %s, using default value: %d", name, fallback))
+		return fallback
+	}
+	return seconds
 }
 
 func initUserSessionSettings() {

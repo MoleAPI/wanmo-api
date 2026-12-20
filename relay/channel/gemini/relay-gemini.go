@@ -666,7 +666,7 @@ func GeminiChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *
 	// Bytes are already committed, so this cannot fail over (mirrors the OpenAI
 	// adapter's post-start case): surface it as an error so it is logged and not
 	// billed as a good reply, and let the client resend.
-	if !sawOutput && info.RelayFormat != types.RelayFormatGemini &&
+	if !sawOutput && !relaycommon.IsOutputLimitReason(info.FinishReason) && info.RelayFormat != types.RelayFormatGemini &&
 		operation_setting.GetMonitorSetting().DisableOnEmptyResponse {
 		// Cannot fail over, but it is still an empty answer from this lane.
 		service.RecordEmptyResponseFailure(info.ChannelId)
@@ -778,15 +778,8 @@ func GeminiChatHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.R
 
 	fullTextResponse.Usage = usage
 
-	// Same rule as the OpenAI adapter: a candidate made only of thought parts
-	// (MAX_TOKENS after thinking ate the budget) or a safety stop converts to
-	// empty content and reached the client as a billable 200. Images are real
-	// output with no text, so they are exempt. A content block is the prompt's
-	// doing and never counts against the lane; everything else (a budget spent
-	// on thought, a malformed call, no candidates at all) feeds the empty
-	// response counter like the OpenAI adapter does, so a lane that answers
-	// nothing on every long request can still be pulled.
-	if imageCount == 0 && info.RelayFormat != types.RelayFormatGemini &&
+	// Only MAX_TOKENS is a budget stop. CONTINUATION also converts to length.
+	if imageCount == 0 && !relaycommon.IsOutputLimitReason(info.FinishReason) && info.RelayFormat != types.RelayFormatGemini &&
 		operation_setting.GetMonitorSetting().DisableOnEmptyResponse &&
 		!openai.OpenAIResponseHasOutput(fullTextResponse) {
 		reason, filtered := geminiEmptyReason(&geminiResponse)

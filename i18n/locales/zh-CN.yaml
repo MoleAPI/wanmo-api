@@ -89,6 +89,10 @@ email.security_event.login_unlinked: "已解绑登录账号"
 email.security_event.wechat_linked: "已绑定微信账号"
 
 # Low-quota notices
+quota.wallet_rejected: "余额不足。充值后请重试：{{.Link}}"
+quota.free_fallback_rejected: "免费线路繁忙，余额不足以使用付费线路。充值后请重试：{{.Link}}"
+notify.wallet_rejected_title: "余额不足"
+notify.wallet_rejected_body: "刚才的请求因余额不足未发出。请充值后重新发送。"
 notify.quota_low_title: "您的额度即将用尽"
 notify.subscription_quota_low_title: "您的订阅额度即将用尽"
 notify.quota_low_bark: "{{.Prompt}}，剩余额度：{{.Quota}}，请及时充值"

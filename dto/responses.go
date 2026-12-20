@@ -72,10 +72,15 @@ type PageData[T any] struct {
 	Items    []T `json:"items"`
 }
 
-// MessageResponse is a response with no data field, just success + message.
+// MessageResponse carries a message and an optional machine-readable error.
 type MessageResponse struct {
-	Success bool   `json:"success"`
-	Message string `json:"message"`
+	Error   *MessageError `json:"error,omitempty"`
+	Success bool          `json:"success"`
+	Message string        `json:"message"`
+}
+
+type MessageError struct {
+	Code string `json:"code"`
 }
 
 // Msg returns a success response with no data.

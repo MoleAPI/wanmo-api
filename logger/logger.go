@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -27,11 +28,9 @@ const (
 
 const maxLogCount = 1000000
 
-var logCount int
+var logCount atomic.Uint64
 var setupLogLock sync.Mutex
-var setupLogWorking bool
 var currentLogPath string
-var currentLogPathMu sync.RWMutex
 var currentLogFile *os.File
 
 // Rotated oneapi-*.log files were never deleted, so a busy instance filled the
@@ -39,15 +38,12 @@ var currentLogFile *os.File
 var logRetentionDays = common.GetEnvOrDefault("LOG_RETENTION_DAYS", 7)
 
 func GetCurrentLogPath() string {
-	currentLogPathMu.RLock()
-	defer currentLogPathMu.RUnlock()
+	common.LogWriterMu.RLock()
+	defer common.LogWriterMu.RUnlock()
 	return currentLogPath
 }
 
 func SetupLogger() {
-	defer func() {
-		setupLogWorking = false
-	}()
 	if *common.LogDir != "" {
 		ok := setupLogLock.TryLock()
 		if !ok {
@@ -62,13 +58,10 @@ func SetupLogger() {
 		if err != nil {
 			log.Fatal(common.LogText("failed to open log file"))
 		}
-		currentLogPathMu.Lock()
+		common.LogWriterMu.Lock()
 		oldFile := currentLogFile
 		currentLogPath = logPath
 		currentLogFile = fd
-		currentLogPathMu.Unlock()
-
-		common.LogWriterMu.Lock()
 		gin.DefaultWriter = io.MultiWriter(os.Stdout, fd)
 		gin.DefaultErrorWriter = io.MultiWriter(os.Stderr, fd)
 		if oldFile != nil {
@@ -78,6 +71,20 @@ func SetupLogger() {
 
 		cleanupOldLogs(*common.LogDir, logPath)
 	}
+}
+
+func CloseLogger() error {
+	setupLogLock.Lock()
+	defer setupLogLock.Unlock()
+	common.LogWriterMu.Lock()
+	defer common.LogWriterMu.Unlock()
+	if currentLogFile == nil {
+		return nil
+	}
+	gin.DefaultWriter, gin.DefaultErrorWriter = os.Stdout, os.Stderr
+	err := currentLogFile.Close()
+	currentLogFile, currentLogPath = nil, ""
+	return err
 }
 
 func cleanupOldLogs(dir string, keepPath string) {
@@ -147,13 +154,8 @@ func logHelper(ctx context.Context, level string, msg string) {
 	}
 	_, _ = fmt.Fprintf(writer, "[%s] %v | %s | %s \n", level, now.Format("2006/01/02 - 15:04:05"), id, msg)
 	common.LogWriterMu.RUnlock()
-	logCount++ // we don't need accurate count, so no lock here
-	if logCount > maxLogCount && !setupLogWorking {
-		logCount = 0
-		setupLogWorking = true
-		gopool.Go(func() {
-			SetupLogger()
-		})
+	if logCount.Add(1)%(maxLogCount+1) == 0 {
+		gopool.Go(SetupLogger)
 	}
 }
 

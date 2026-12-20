@@ -440,7 +440,19 @@ func CheckRegistrationIP(ip string) error {
 	return checkRegistrationIP(DB, common.RegisterIpHash(ip), false)
 }
 
+func lockRegistrationBucket(db *gorm.DB, hash string) error {
+	row := registrationIPLock{Bucket: hash[:min(2, len(hash))]}
+	return db.Clauses(clause.OnConflict{
+		Columns:   []clause.Column{{Name: "bucket"}},
+		DoUpdates: clause.AssignmentColumns([]string{"bucket"}),
+	}).Create(&row).Error
+}
+
 func checkRegistrationIP(db *gorm.DB, hash string, lock bool) error {
+	return checkRegistrationSlots(db, hash, lock, 0)
+}
+
+func checkRegistrationSlots(db *gorm.DB, hash string, lock bool, reserved int64) error {
 	if hash == "" {
 		return nil
 	}
@@ -454,11 +466,7 @@ func checkRegistrationIP(db *gorm.DB, hash string, lock bool) error {
 	}
 	if lock {
 		// Write before any snapshot read, even for the first signup from this address.
-		row := registrationIPLock{Bucket: hash[:min(2, len(hash))]}
-		if err := db.Clauses(clause.OnConflict{
-			Columns:   []clause.Column{{Name: "bucket"}},
-			DoUpdates: clause.AssignmentColumns([]string{"bucket"}),
-		}).Create(&row).Error; err != nil {
+		if err := lockRegistrationBucket(db, hash); err != nil {
 			return err
 		}
 	}
@@ -469,7 +477,7 @@ func checkRegistrationIP(db *gorm.DB, hash string, lock bool) error {
 		Count(&count).Error; err != nil {
 		return err
 	}
-	if count >= int64(limit) {
+	if count+reserved >= int64(limit) {
 		return ErrRegistrationIPLimit
 	}
 	return nil
@@ -1622,12 +1630,16 @@ func IsEmailAlreadyTaken(email string) bool {
 }
 
 func GetUniqueUserByEmail(email string) (*User, error) {
+	return getUniqueUserByEmail(DB, email)
+}
+
+func getUniqueUserByEmail(db *gorm.DB, email string) (*User, error) {
 	email = NormalizeEmail(email)
 	if email == "" {
 		return nil, ErrEmailNotFound
 	}
 	var candidates []User
-	if err := DB.Where("LOWER(email) = ?", email).Find(&candidates).Error; err != nil {
+	if err := db.Where("LOWER(email) = ?", email).Find(&candidates).Error; err != nil {
 		return nil, err
 	}
 	// Compare normalized emails in Go so accent-insensitive database collations

@@ -123,36 +123,47 @@ func RequestStripePay(c fuego.ContextWithBody[dto.StripePayRequest]) (*dto.Respo
 	if err != nil {
 		return dto.Fail[dto.StripePayLinkData](err.Error())
 	}
-	mode := string(stripe.CheckoutSessionModePayment)
-	if setting.StripePromotionCodesEnabled {
-		mode = "payment_promo"
-	}
-	checkout, err := genStripeLink(ginCtx, referenceId, user.StripeCustomer, user.Email, price, subtotal, mode == "payment_promo", req.SuccessURL, req.CancelURL)
-	if err != nil || checkout == nil || checkout.ID == "" || checkout.URL == "" ||
-		checkout.Currency != price.Currency || checkout.AmountSubtotal != subtotal {
-		logger.LogWarn(c.Request().Context(), fmt.Sprintf("Stripe checkout creation failed trade_no=%s", referenceId))
+	topUp := stripeTopUpOrder(id, referenceId, credit, price.Currency, subtotal)
+	checkout, err := startStripeCheckout(ginCtx, topUp, req, user.StripeCustomer, user.Email, price, subtotal)
+	if err != nil {
 		return dto.Fail[dto.StripePayLinkData]("Failed to start payment")
-	}
-
-	topUp := &model.TopUp{
-		UserId:          id,
-		Amount:          credit,
-		Money:           float64(credit),
-		ChargedMoney:    float64(subtotal) / float64(stripeCurrencyScale(price.Currency)),
-		TradeNo:         referenceId,
-		PaymentMethod:   PaymentMethodStripe,
-		PaymentProvider: model.PaymentProviderStripe,
-		PaymentCheckout: model.PaymentCheckout{
-			CheckoutID: checkout.ID, CheckoutCurrency: string(checkout.Currency), CheckoutMode: mode,
-		},
-		CreateTime: time.Now().Unix(),
-		Status:     common.TopUpStatusPending,
 	}
 	err = topUp.Insert()
 	if err != nil {
 		return dto.Fail[dto.StripePayLinkData]("Failed to create order")
 	}
 	return dto.Ok(dto.StripePayLinkData{PayLink: checkout.URL, TradeNo: referenceId})
+}
+
+func stripeTopUpOrder(id int, referenceId string, credit int64, currency stripe.Currency, subtotal int64) *model.TopUp {
+	mode := string(stripe.CheckoutSessionModePayment)
+	if setting.StripePromotionCodesEnabled {
+		mode = "payment_promo"
+	}
+	return &model.TopUp{
+		UserId:          id,
+		Amount:          credit,
+		Money:           float64(credit),
+		ChargedMoney:    float64(subtotal) / float64(stripeCurrencyScale(currency)),
+		TradeNo:         referenceId,
+		PaymentMethod:   PaymentMethodStripe,
+		PaymentProvider: model.PaymentProviderStripe,
+		PaymentCheckout: model.PaymentCheckout{
+			CheckoutCurrency: string(currency), CheckoutMode: mode,
+		},
+		CreateTime: time.Now().Unix(),
+		Status:     common.TopUpStatusPending,
+	}
+}
+
+func startStripeCheckout(c *gin.Context, order *model.TopUp, req dto.StripePayRequest, customer, email string, price *stripe.Price, subtotal int64) (*stripe.CheckoutSession, error) {
+	checkout, err := genStripeLink(c, order.TradeNo, customer, email, price, subtotal, order.CheckoutMode == "payment_promo", req.SuccessURL, req.CancelURL)
+	if err != nil || checkout == nil || checkout.ID == "" || checkout.URL == "" || checkout.Currency != price.Currency || checkout.AmountSubtotal != subtotal {
+		logger.LogWarn(c.Request.Context(), fmt.Sprintf("Stripe checkout creation failed trade_no=%s", order.TradeNo))
+		return nil, errors.New("failed to start payment")
+	}
+	order.CheckoutID = checkout.ID
+	return checkout, nil
 }
 
 func StripeWebhook(c *gin.Context) {
@@ -461,6 +472,9 @@ func fulfillStripeOrder(ctx context.Context, event stripe.Event, callerIP string
 	if order == nil || order.PaymentProvider != model.PaymentProviderStripe || order.Status != common.TopUpStatusPending {
 		return nil
 	}
+	if order.UserId == 0 && order.CheckoutID == "" {
+		return model.ErrTopUpStatusInvalid
+	}
 	expected := order.ChargedMoney
 	if expected == 0 {
 		expected = order.Money
@@ -479,10 +493,13 @@ func fulfillStripeOrder(ctx context.Context, event stripe.Event, callerIP string
 	if err := model.SetTopUpPaidAmount(ref, paid); err != nil {
 		return err
 	}
-	if err := model.Recharge(ref, customerID, callerIP); err != nil {
+	if err := model.Recharge(ref, customerID, callerIP, sendGuestTopUpEmail); err != nil {
 		return err
 	}
-	persistStripeInvoiceUrl(ctx, event, ref)
+	// A guest's billing details must not be exposed to the recipient.
+	if order.UserId != 0 {
+		persistStripeInvoiceUrl(ctx, event, ref)
+	}
 	return nil
 }
 

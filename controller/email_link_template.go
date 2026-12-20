@@ -143,11 +143,11 @@ var emailLinkTexts = map[string]emailLinkText{
 }
 
 var emailLinkTemplate = template.Must(template.New("email-link").Parse(`<div lang="{{.Locale}}" dir="{{.Dir}}">
-{{if .Bonus}}<p>{{.Bonus}}</p>{{end}}<p><a href="{{.Base}}/{{.Locale}}/auth/email-link#l={{.Secret}}" style="display:inline-block;padding:12px 24px;background:#174ea6;color:#fff;border-radius:6px;text-decoration:none">{{.Button}}</a></p>
-<p>{{.Instructions}}</p>
+{{if .Bonus}}<p>{{.Bonus}}</p>{{end}}<p><a href="{{.Base}}/{{.Locale}}/{{if .Secret}}auth/email-link#l={{.Secret}}{{else}}login{{end}}" style="display:inline-block;padding:12px 24px;background:#174ea6;color:#fff;border-radius:6px;text-decoration:none">{{.Button}}</a></p>
+{{if .Code}}<p>{{.Instructions}}</p>
 <p><strong dir="ltr">{{.Code}}</strong></p>
 <p>{{.Expiry}}</p>
-<p>{{.Ignore}}</p>
+<p>{{.Ignore}}</p>{{end}}
 </div>`))
 
 func emailLinkMail(locale, base, secret, code string, signup bool) (subject, html string) {
@@ -170,6 +170,10 @@ func emailLinkMail(locale, base, secret, code string, signup bool) (subject, htm
 	} else {
 		text.Bonus = ""
 	}
+	return renderEmailLink(text, locale, base, secret, code)
+}
+
+func renderEmailLink(text emailLinkText, locale, base, secret, code string) (string, string) {
 	dir := "ltr"
 	if locale == "ar" || locale == "he" {
 		dir = "rtl"
@@ -182,4 +186,34 @@ func emailLinkMail(locale, base, secret, code string, signup bool) (subject, htm
 		return "", ""
 	}
 	return text.Subject, body.String()
+}
+
+func guestTopUpMail(locale, base string) (string, string) {
+	subject := map[string]string{
+		"en":    "Your account is ready and your top-up has been credited.",
+		"zh-CN": "账号已创建，充值已到账。",
+		"zh-TW": "帳號已建立，儲值已到帳。",
+		"de":    "Ihr Konto wurde erstellt und die Aufladung gutgeschrieben.",
+		"fr":    "Votre compte est créé et votre recharge a été créditée.",
+		"it":    "Account creato e ricarica accreditata.",
+		"es":    "Tu cuenta se ha creado y la recarga se ha abonado.",
+		"pt-BR": "Sua conta foi criada e a recarga foi creditada.",
+		"ja":    "アカウントが作成され、チャージが反映されました。",
+		"ko":    "계정이 생성되었으며 충전 금액이 반영되었습니다.",
+		"tr":    "Hesabınız oluşturuldu ve bakiye yüklendi.",
+		"hi":    "आपका खाता बन गया है और रिचार्ज की राशि जमा हो गई है।",
+		"id":    "Akun Anda telah dibuat dan saldo telah ditambahkan.",
+		"pl":    "Konto zostało utworzone, a saldo doładowane.",
+		"vi":    "Tài khoản đã được tạo và số tiền nạp đã được ghi có.",
+		"ru":    "Аккаунт создан, средства зачислены.",
+		"ar":    "تم إنشاء حسابك وإضافة الرصيد.",
+		"he":    "החשבון נוצר והיתרה נטענה.",
+	}
+	if subject[locale] == "" {
+		locale = "en"
+	}
+	text := emailLinkTexts[locale]
+	text.Subject = subject[locale]
+	text.Bonus = text.Subject
+	return renderEmailLink(text, locale, base, "", "")
 }

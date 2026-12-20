@@ -371,7 +371,7 @@ func TestPublicBonusLockedAcrossSettlementProviders(t *testing.T) {
 						case model.PaymentProviderLanTu:
 							err = model.RechargeLanTu(name, "payment-"+name, "")
 						case model.PaymentProviderStripe:
-							err = model.Recharge(name, "customer", "")
+							err = model.Recharge(name, "customer", "", nil)
 						case model.PaymentProviderCreem:
 							err = model.RechargeCreem(name, "", "", "")
 						case model.PaymentProviderNowPayments:
@@ -550,7 +550,7 @@ func TestStripeTenThousandDollarCheckout(t *testing.T) {
 		assert.Equal(t, order.TradeNo, result.Data.TradeNo)
 		assert.EqualValues(t, 10000, order.Amount)
 		assert.Equal(t, 0.1, order.PublicBonusRate)
-		require.NoError(t, model.Recharge(order.TradeNo, "customer", ""))
+		require.NoError(t, model.Recharge(order.TradeNo, "customer", "", nil))
 		require.NoError(t, model.DB.First(&user, user.Id).Error)
 		assert.Equal(t, 5500000000, user.Quota)
 	})

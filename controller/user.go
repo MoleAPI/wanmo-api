@@ -303,22 +303,22 @@ func setupLoginAtAuthVersion(user *model.User, expectedAuthVersion int64, c *gin
 }
 
 func writeLoginResponse(c *gin.Context, user *model.User, bundle *service.AuthBundle) {
+	common.ApiSuccess(c, loginResponseData(c, user, bundle))
+}
+
+func loginResponseData(c *gin.Context, user *model.User, bundle *service.AuthBundle) gin.H {
 	c.Set("login_method", bundle.Session.LoginMethod)
 	model.UpdateUserLastLoginAt(user.Id)
 	service.WriteRefreshCookie(c, bundle.RefreshToken)
 	setAuthNoStore(c)
 	recordLoginAudit(user, c)
-	c.JSON(http.StatusOK, gin.H{
-		"message": "",
-		"success": true,
-		"data": gin.H{
-			"access_token":      bundle.AccessToken,
-			"token_type":        bundle.TokenType,
-			"access_expires_at": bundle.AccessExpiresAt,
-			"session":           bundle.Session,
-			"user":              buildSelfUserData(user),
-		},
-	})
+	return gin.H{
+		"access_token":      bundle.AccessToken,
+		"token_type":        bundle.TokenType,
+		"access_expires_at": bundle.AccessExpiresAt,
+		"session":           bundle.Session,
+		"user":              buildSelfUserData(user),
+	}
 }
 
 // setupLoginAndRedirect generates a one-time exchange code and returns a redirect URL.

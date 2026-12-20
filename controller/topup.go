@@ -2,8 +2,8 @@ package controller
 
 import (
 	"errors"
-	"maps"
 	"fmt"
+	"maps"
 	"math"
 	"net/http"
 	"net/url"
@@ -194,7 +194,8 @@ func GetTopUpInfo(c fuego.ContextNoBody) (*dto.Response[dto.TopUpInfoData], erro
 		PartnerInvoiceFeePercent:      operation_setting.GetPartnerInvoiceFeePercent(),
 		PartnerInvoiceWaiveMinUSD:     operation_setting.GetPartnerInvoiceWaiveMinUSD(),
 		EnableOnlineTopup:             enableEpay,
-		EnableStripeTopup:             isStripeTopUpEnabled(),
+		EnableStripeTopup:             stripeEnabled,
+		GuestTopUp:                    guestTopUpEnabled(),
 		EnableCreemTopup:              isCreemTopUpEnabled(),
 		EnableLanTuTopup:              enableLanTu,
 		EnableWaffoTopup:              enableWaffo,

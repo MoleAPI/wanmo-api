@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
-	"strings"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -61,17 +60,12 @@ func allowEmailCodeAttempt(scope string, wrong bool) bool {
 }
 
 type emailLinkState struct {
-	Email       string
+	model.EmailSignup
 	UserID      int
 	AuthVersion int64
-	IPHash      string
 	LinkHash    string
 	CodeHash    string
 	Attempts    int
-	AffCode     string
-	InviterID   int
-	Attribution *dto.AttributionPayload
-	Terms       *model.TermsShown `json:"terms,omitempty"`
 }
 
 func EmailLinkEnabled() bool {
@@ -91,7 +85,8 @@ func PrepareEmailLink(token string, req dto.EmailLinkRequest, ipHash string, all
 	if !EmailLinkEnabled() {
 		return "", "", false, model.ErrAuthFlowInvalid
 	}
-	state := emailLinkState{Email: req.Email}
+	var state emailLinkState
+	state.Email = req.Email
 	user, err := model.GetUniqueUserByEmail(req.Email)
 	switch {
 	case err == nil:
@@ -100,12 +95,7 @@ func PrepareEmailLink(token string, req dto.EmailLinkRequest, ipHash string, all
 		}
 		state.UserID, state.AuthVersion = user.Id, user.AuthVersion
 	case errors.Is(err, model.ErrEmailNotFound) && allowSignup && registrationOpen():
-		state.IPHash, state.AffCode, state.Attribution = ipHash, req.AffCode, req.Attribution
-		state.InviterID, _ = model.GetUserIdByAffCode(req.AffCode)
-		terms := model.TermsShown{Version: strings.TrimSpace(req.TermsVersion), Locale: strings.TrimSpace(req.TermsLocale), Text: strings.TrimSpace(req.TermsText)}
-		if terms.Valid() {
-			state.Terms = &terms
-		}
+		state.EmailSignup = model.NewEmailSignup(req, ipHash)
 	default:
 		return "", "", false, err
 	}
@@ -181,22 +171,8 @@ func CompleteEmailLink(req dto.EmailLinkVerifyRequest, ip, userAgent string) (*E
 				rejected = model.ErrAuthFlowInvalid
 				return nil
 			}
-			prefix, _, _ := strings.Cut(state.Email, "@")
-			prefix = strings.Map(func(r rune) rune {
-				if r >= 'a' && r <= 'z' || r >= '0' && r <= '9' {
-					return r
-				}
-				return -1
-			}, prefix)
-			name := prefix[:min(10, len(prefix))] + "_" + common.GetRandomString(9)
-			*user = model.User{Username: name, DisplayName: name, Email: state.Email, Role: common.RoleCommonUser, RegisterIpHash: state.IPHash}
-			if err := user.InsertWithTx(tx, state.InviterID); err != nil {
+			if err := state.Insert(tx, user); err != nil {
 				return err
-			}
-			if state.Terms != nil {
-				if err := model.RecordTermsAcceptanceWithTx(tx, user.Id, model.TermsSourceRegister, *state.Terms); err != nil {
-					return err
-				}
 			}
 		} else {
 			user.Id = state.UserID
@@ -218,15 +194,7 @@ func CompleteEmailLink(req dto.EmailLinkVerifyRequest, ip, userAgent string) (*E
 		if err != nil || result.Challenge != nil {
 			return err
 		}
-		session, refresh, err := newLoginSession(user.Id, current.AuthVersion, model.AuthFlowPurposeEmailLink, ip, userAgent)
-		if err != nil {
-			return err
-		}
-		if err := model.CreateLimitedSessionWithTx(tx, session); err != nil {
-			return err
-		}
-		result.Bundle, err = issueAuthBundle(session, session.SID+"."+refresh, true)
-		return err
+		return result.startSession(tx, current, model.AuthFlowPurposeEmailLink, ip, userAgent)
 	})
 	if err != nil {
 		return nil, err
@@ -235,10 +203,19 @@ func CompleteEmailLink(req dto.EmailLinkVerifyRequest, ip, userAgent string) (*E
 		return nil, rejected
 	}
 	if state.UserID == 0 {
-		result.User.FinishInsert(state.InviterID)
-		if err := model.RecordUserAttribution(result.User.Id, "email_link", state.AffCode, state.InviterID, state.Attribution); err != nil {
-			common.SysLog("Could not record email login attribution")
-		}
+		state.Finish(&result.User)
 	}
 	return &result, nil
+}
+
+func (result *EmailLinkResult) startSession(tx *gorm.DB, current *model.UserVerificationState, method, ip, userAgent string) error {
+	session, refresh, err := newLoginSession(current.UserID, current.AuthVersion, method, ip, userAgent)
+	if err != nil {
+		return err
+	}
+	if err := model.CreateLimitedSessionWithTx(tx, session); err != nil {
+		return err
+	}
+	result.Bundle, err = issueAuthBundle(session, session.SID+"."+refresh, true)
+	return err
 }

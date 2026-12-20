@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
@@ -74,6 +75,10 @@ func TestAccessAndPanicLogsFollowLogRotation(t *testing.T) {
 	})
 
 	logger.SetupLogger()
+	t.Cleanup(func() {
+		assert.NoError(t, logger.CloseLogger())
+		assert.Empty(t, logger.GetCurrentLogPath())
+	})
 	router := gin.New()
 	router.Use(PanicRecover())
 	SetUpLogger(router)
@@ -89,6 +94,10 @@ func TestAccessAndPanicLogsFollowLogRotation(t *testing.T) {
 	// reuse the old name when both calls land in the same second; the checks
 	// below hold either way because only the new descriptor stays open.
 	logger.SetupLogger()
+	var writers sync.WaitGroup
+	writers.Go(func() { logger.LogInfo(t.Context(), "rotation-info-marker") })
+	writers.Go(func() { logger.LogWarn(t.Context(), "rotation-warn-marker") })
+	writers.Wait()
 	router.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/ok/after-rotation", nil))
 	panicResponse := httptest.NewRecorder()
 	router.ServeHTTP(panicResponse, httptest.NewRequest(http.MethodGet, "/panic", nil))
@@ -97,6 +106,8 @@ func TestAccessAndPanicLogsFollowLogRotation(t *testing.T) {
 	content, err = os.ReadFile(logger.GetCurrentLogPath())
 	require.NoError(t, err)
 	assert.Contains(t, string(content), "/ok/after-rotation")
+	assert.Contains(t, string(content), "rotation-info-marker")
+	assert.Contains(t, string(content), "rotation-warn-marker")
 	assert.Contains(t, string(content), "[Recovery]")
 	assert.Contains(t, string(content), "rotation-panic-marker\n")
 	assert.Contains(t, string(content), "middleware/logger_test.go")

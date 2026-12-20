@@ -423,6 +423,28 @@ func TestPublicAndUserBonusCheckoutCeiling(t *testing.T) {
 	require.ErrorIs(t, order.Insert(), model.ErrTopUpQuotaLimitExceeded)
 }
 
+func TestSubscriptionSelfDistinguishesReadFailureFromNoPlans(t *testing.T) {
+	db := setupManageUserTestDB(t)
+	user := model.User{Username: "subscriber"}
+	require.NoError(t, db.Create(&user).Error)
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Set("id", user.Id)
+	ctx := fuegoBind[any, any](c, nil, nil)
+
+	// The fixture has user settings but no subscription table yet.
+	failed, err := GetSubscriptionSelf(ctx)
+	require.NoError(t, err)
+	assert.False(t, failed.Success)
+	assert.Equal(t, "Please try again later.", failed.Message)
+
+	require.NoError(t, db.AutoMigrate(&model.UserSubscription{}))
+	empty, err := GetSubscriptionSelf(ctx)
+	require.NoError(t, err)
+	require.True(t, empty.Success, empty.Message)
+	assert.Equal(t, []model.SubscriptionSummary{}, empty.Data.Subscriptions)
+	assert.Equal(t, []model.SubscriptionSummary{}, empty.Data.AllSubscriptions)
+}
+
 func TestEnterpriseVerificationAdminAndSelf(t *testing.T) {
 	db := setupManageUserTestDB(t)
 	require.NoError(t, db.AutoMigrate(&model.SystemTask{}))

@@ -212,6 +212,7 @@ type UserSelfData struct {
 	Permissions               any     `json:"permissions"`
 	// False for OAuth-only accounts that never set a local password.
 	HasPassword bool `json:"has_password"`
+	HasPaid     bool `json:"has_paid"`
 	// Set only when the current access token is past halfway through its life,
 	// so a client that keeps polling /self never reaches the hard expiry. Empty
 	// otherwise, and absent for callers that authenticate with an API key.

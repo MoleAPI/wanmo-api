@@ -3,13 +3,16 @@ package controller
 import (
 	"strings"
 	"testing"
+
+	"github.com/QuantumNous/new-api/common"
+	"github.com/stretchr/testify/require"
 )
 
 func TestEmailLinkMail(t *testing.T) {
 	const base = "https://example.com/gateway"
 	const secret = "sample_link-01"
 	const code = "012345"
-	englishSubject, englishBody := emailLinkMail("en", base, secret, code)
+	englishSubject, englishBody := emailLinkMail("en", base, secret, code, false)
 	for locale, button := range map[string]string{
 		"en": "Sign in", "de": "Anmelden", "fr": "Se connecter",
 		"it": "Accedi", "es": "Iniciar sesión", "pt-BR": "Entrar",
@@ -19,7 +22,7 @@ func TestEmailLinkMail(t *testing.T) {
 		"ru": "Войти", "ar": "تسجيل الدخول", "he": "כניסה",
 	} {
 		t.Run(locale, func(t *testing.T) {
-			subject, body := emailLinkMail(locale, base, secret, code)
+			subject, body := emailLinkMail(locale, base, secret, code, false)
 			if subject == "" || (locale != "en" && subject == englishSubject) {
 				t.Error("missing localized subject")
 			}
@@ -34,7 +37,7 @@ func TestEmailLinkMail(t *testing.T) {
 		})
 	}
 	for _, locale := range []string{"", "../unknown", "en/other"} {
-		subject, body := emailLinkMail(locale, base, secret, code)
+		subject, body := emailLinkMail(locale, base, secret, code, false)
 		if subject != englishSubject || body != englishBody {
 			t.Errorf("expected English fallback for %q", locale)
 		}
@@ -42,8 +45,27 @@ func TestEmailLinkMail(t *testing.T) {
 }
 
 func TestEmailLinkMailEscaping(t *testing.T) {
-	_, body := emailLinkMail("en", "https://example.com", `a&b"#`, "<b>&")
+	_, body := emailLinkMail("en", "https://example.com", `a&b"#`, "<b>&", false)
 	if !strings.Contains(body, `#l=a%26b%22%23"`) || !strings.Contains(body, "&lt;b&gt;&amp;") {
 		t.Error("expected a URL-encoded fragment value and HTML-escaped code")
+	}
+}
+
+func TestEmailLinkSignupBonus(t *testing.T) {
+	old, unit := common.QuotaForNewUser, common.QuotaPerUnit
+	t.Cleanup(func() { common.QuotaForNewUser, common.QuotaPerUnit = old, unit })
+	common.QuotaPerUnit = 500000
+	for locale := range emailLinkTexts {
+		common.QuotaForNewUser = 25000
+		subject, body := emailLinkMail(locale, "", "", "", true)
+		require.Contains(t, subject, "$0.05")
+		require.Contains(t, body, "$0.05")
+		existing, original := emailLinkMail(locale, "", "", "", false)
+		require.Equal(t, emailLinkTexts[locale].Subject, existing)
+		require.NotContains(t, original, "$0.05")
+		common.QuotaForNewUser = 0
+		subject, body = emailLinkMail(locale, "", "", "", true)
+		require.Equal(t, existing, subject)
+		require.Equal(t, original, body)
 	}
 }

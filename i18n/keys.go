@@ -107,6 +107,10 @@ const (
 
 // Low-quota notices, in the recipient's saved language
 const (
+	MsgWalletRejected                  = "quota.wallet_rejected"
+	MsgFreeFallbackRejected            = "quota.free_fallback_rejected"
+	MsgWalletRejectedTitle             = "notify.wallet_rejected_title"
+	MsgWalletRejectedBody              = "notify.wallet_rejected_body"
 	MsgNotifyQuotaLowTitle             = "notify.quota_low_title"
 	MsgNotifySubscriptionQuotaLowTitle = "notify.subscription_quota_low_title"
 	MsgNotifyQuotaLowBark              = "notify.quota_low_bark"

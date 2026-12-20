@@ -81,7 +81,12 @@ func GetStatus(c fuego.ContextNoBody) (*dto.Response[dto.StatusData], error) {
 		TurnstileSiteKey:         common.TurnstileSiteKey,
 		TopUpLink:                common.TopUpLink,
 		DocsLink:                 operation_setting.GetGeneralSetting().DocsLink,
-		QuotaPerUnit:             common.QuotaPerUnit,
+		// Public signup rewards are expressed in quota units.
+		QuotaForNewUser:           common.QuotaForNewUser,
+		QuotaForInvitee:           common.QuotaForInvitee,
+		QuotaForInviter:           common.QuotaForInviter,
+		ReferralCommissionPercent: common.ReferralCommissionPercent,
+		QuotaPerUnit:              common.QuotaPerUnit,
 		// 兼容旧前端：保留 display_in_currency，同时提供新的 quota_display_type
 		DisplayInCurrency:              operation_setting.IsCurrencyDisplay(),
 		QuotaDisplayType:               operation_setting.GetQuotaDisplayType(),

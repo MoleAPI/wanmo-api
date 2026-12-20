@@ -141,6 +141,7 @@ func TestEmailLinkLogin(t *testing.T) {
 	require.Equal(t, "email_link_disabled", verify(dto.EmailLinkVerifyRequest{}).Error.Code)
 	common.EmailLinkLoginEnabled = true
 	first := start(email, true)
+	require.Contains(t, mail, "$0.50")
 	var count int64
 	require.NoError(t, db.Model(&model.User{}).Count(&count).Error)
 	require.Zero(t, count)
@@ -166,6 +167,7 @@ func TestEmailLinkLogin(t *testing.T) {
 	require.NoError(t, db.First(&user, id).Error)
 	require.Empty(t, user.Password)
 	require.Equal(t, 250000, user.Quota)
+	require.True(t, user.GetSetting().QuotaWarningEnabled)
 	require.Equal(t, email, user.Email)
 	require.Empty(t, user.RegisterIp)
 	require.True(t, user.RegisterIpHash == common.RegisterIpHash(requestedIP))
@@ -175,6 +177,7 @@ func TestEmailLinkLogin(t *testing.T) {
 	require.Equal(t, "email_link", attribution.SignupMethod)
 	common.RegisterEnabled = false
 	second := start(email, true)
+	require.NotContains(t, mail, "$0.50")
 	require.Equal(t, id, checkSession(verify(viaCode(second))))
 	require.Equal(t, "email_link_invalid", verify(viaCode(second)).Error.Code)
 	require.NoError(t, db.Create(&model.TwoFA{UserId: id, IsEnabled: true, Secret: common.GetRandomString(32)}).Error)
@@ -257,7 +260,7 @@ func TestEmailLinkConcurrentAttempts(t *testing.T) {
 	email := strings.ToLower(common.GetRandomString(10)) + "@example.com"
 	token, _, err := model.StartEmailLink(email)
 	require.NoError(t, err)
-	link, _, err := service.PrepareEmailLink(token, dto.EmailLinkRequest{Email: email}, "", true)
+	link, _, _, err := service.PrepareEmailLink(token, dto.EmailLinkRequest{Email: email}, "", true)
 	require.NoError(t, err)
 	var wg sync.WaitGroup
 	failures := make(chan error, 8)
@@ -289,7 +292,7 @@ func TestEmailLinkConcurrentAttempts(t *testing.T) {
 	require.NoError(t, db.AutoMigrate(&model.UserAttribution{}))
 	token, _, err = model.StartEmailLink(email)
 	require.NoError(t, err)
-	link, code, err := service.PrepareEmailLink(token, dto.EmailLinkRequest{Email: email}, "", true)
+	link, code, _, err := service.PrepareEmailLink(token, dto.EmailLinkRequest{Email: email}, "", true)
 	require.NoError(t, err)
 	results := make(chan error, 2)
 	for _, proof := range []dto.EmailLinkVerifyRequest{{FlowToken: token, LinkSecret: link}, {FlowToken: token, Code: code}} {
@@ -309,7 +312,7 @@ func TestEmailLinkConcurrentAttempts(t *testing.T) {
 		address := strings.ToLower(common.GetRandomString(12)) + "@example.com"
 		tok, _, err := model.StartEmailLink(address)
 		require.NoError(t, err)
-		_, otp, err := service.PrepareEmailLink(tok, dto.EmailLinkRequest{Email: address}, common.RegisterIpHash("shared"), true)
+		_, otp, _, err := service.PrepareEmailLink(tok, dto.EmailLinkRequest{Email: address}, common.RegisterIpHash("shared"), true)
 		require.NoError(t, err)
 		go func() {
 			<-start
@@ -350,7 +353,7 @@ func TestEmailLinkCodeLimitAcrossFlows(t *testing.T) {
 			start := func(email string) dto.EmailLinkVerifyRequest {
 				token, _, err := model.StartEmailLink(email)
 				require.NoError(t, err)
-				link, code, err := service.PrepareEmailLink(token, dto.EmailLinkRequest{Email: email}, "", false)
+				link, code, _, err := service.PrepareEmailLink(token, dto.EmailLinkRequest{Email: email}, "", false)
 				require.NoError(t, err)
 				return dto.EmailLinkVerifyRequest{FlowToken: token, LinkSecret: link, Code: code}
 			}
@@ -409,5 +412,20 @@ func TestEmailLinkCodeLimitAcrossFlows(t *testing.T) {
 				require.NoError(t, verify(after, after.Code))
 			}
 		})
+	}
+}
+
+func TestStatusSignupRewards(t *testing.T) {
+	a, b, c, d := common.QuotaForNewUser, common.QuotaForInvitee, common.QuotaForInviter, common.ReferralCommissionPercent
+	t.Cleanup(func() {
+		common.QuotaForNewUser, common.QuotaForInvitee, common.QuotaForInviter, common.ReferralCommissionPercent = a, b, c, d
+	})
+	common.QuotaForNewUser, common.QuotaForInvitee, common.QuotaForInviter, common.ReferralCommissionPercent = 110, 0, 330, 12.5
+	status, err := GetStatus(fuego.NewMockContext[any, any](nil, nil))
+	require.NoError(t, err)
+	data, err := common.Marshal(status.Data)
+	require.NoError(t, err)
+	for _, want := range []string{`"quota_for_new_user":110`, `"quota_for_invitee":0`, `"quota_for_inviter":330`, `"referral_commission_percent":12.5`} {
+		require.Contains(t, string(data), want)
 	}
 }

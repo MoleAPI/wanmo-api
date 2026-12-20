@@ -21,7 +21,7 @@ import (
 func TestGatewayPolicy(t *testing.T) {
 	setupRelayRouterTestDB(t)
 	require.NoError(t, i18n.Init())
-	require.NoError(t, model.DB.AutoMigrate(&model.UserSession{}, &model.AuditLog{}, &model.Channel{}, &model.CasbinRule{}, &model.AuthzRole{}))
+	require.NoError(t, model.DB.AutoMigrate(&model.UserSession{}, &model.AuditLog{}, &model.Channel{}, &model.CasbinRule{}, &model.AuthzRole{}, &model.TopUp{}, &model.SubscriptionOrder{}))
 	master, secure, origins, issuer := common.IsMasterNode, common.SessionCookieSecure, common.SessionCookieTrustedURLs, setting.OAuthIssuerUrl
 	t.Cleanup(func() {
 		common.IsMasterNode, common.SessionCookieSecure, common.SessionCookieTrustedURLs, setting.OAuthIssuerUrl = master, secure, origins, issuer

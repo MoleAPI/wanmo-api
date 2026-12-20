@@ -903,7 +903,7 @@ func GetSelf(c fuego.ContextNoBody) (*dto.Response[dto.UserSelfData], error) {
 
 	userSetting := user.GetSetting()
 
-	hasPassword, err := model.UserHasPassword(id)
+	hasPassword, hasPaid, err := model.SelfAccountFlags(id)
 	if err != nil {
 		return dto.Fail[dto.UserSelfData](err.Error())
 	}
@@ -942,6 +942,7 @@ func GetSelf(c fuego.ContextNoBody) (*dto.Response[dto.UserSelfData], error) {
 		SidebarModules:            userSetting.SidebarModules,
 		Permissions:               permissions,
 		HasPassword:               hasPassword,
+		HasPaid:                   hasPaid,
 	}
 
 	// Hand back a fresh token once the current one is past half its life. The

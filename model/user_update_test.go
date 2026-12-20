@@ -294,11 +294,15 @@ func TestInsertKeepsBlankPasswordForPasswordlessUser(t *testing.T) {
 		Status:   common.UserStatusEnabled,
 	}
 
+	user.SetSetting(types.UserSetting{UnvouchedGitHub: true})
 	require.NoError(t, user.Insert(0))
 
 	var stored User
 	require.NoError(t, DB.Where("username = ?", user.Username).First(&stored).Error)
 	assert.Empty(t, stored.Password)
+	assert.True(t, stored.GetSetting().UnvouchedGitHub)
+	assert.True(t, stored.GetSetting().QuotaWarningEnabled)
+	assert.Empty(t, stored.GetSetting().NotifyType)
 }
 
 func TestUpdateUserBindColumnOnlyTouchesTheBindingColumn(t *testing.T) {

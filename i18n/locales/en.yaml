@@ -88,6 +88,10 @@ email.security_event.login_unlinked: "Login account unlinked"
 email.security_event.wechat_linked: "WeChat account linked"
 
 # Low-quota notices
+quota.wallet_rejected: "Insufficient balance. Top up at {{.Link}}"
+quota.free_fallback_rejected: "Free capacity is busy and your balance is too low. Top up at {{.Link}}"
+notify.wallet_rejected_title: "Insufficient balance"
+notify.wallet_rejected_body: "Your last request was not sent because your balance was too low. Top up and try again."
 notify.quota_low_title: "Your quota is running low"
 notify.subscription_quota_low_title: "Your subscription quota is running low"
 notify.quota_low_bark: "{{.Prompt}}, remaining quota: {{.Quota}}. Please top up soon"

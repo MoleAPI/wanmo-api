@@ -119,19 +119,22 @@ func GetSubscriptionPlans(c fuego.ContextNoBody) (*dto.Response[[]SubscriptionPl
 
 func GetSubscriptionSelf(c fuego.ContextNoBody) (*dto.Response[SubscriptionSelfData], error) {
 	userId := dto.UserID(c)
-	settingMap, _ := model.GetUserSetting(userId, false)
+	settingMap, err := model.GetUserSetting(userId, false)
+	if err != nil {
+		return dto.Fail[SubscriptionSelfData]("Please try again later.")
+	}
 	pref := common.NormalizeBillingPreference(settingMap.BillingPreference)
 
 	// Get all subscriptions (including expired)
 	allSubscriptions, err := model.GetAllUserSubscriptions(userId)
 	if err != nil {
-		allSubscriptions = []model.SubscriptionSummary{}
+		return dto.Fail[SubscriptionSelfData]("Please try again later.")
 	}
 
 	// Get active subscriptions for backward compatibility
 	activeSubscriptions, err := model.GetAllActiveUserSubscriptions(userId)
 	if err != nil {
-		activeSubscriptions = []model.SubscriptionSummary{}
+		return dto.Fail[SubscriptionSelfData]("Please try again later.")
 	}
 
 	return dto.Ok(SubscriptionSelfData{

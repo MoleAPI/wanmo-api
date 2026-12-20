@@ -85,7 +85,7 @@ func GetStatus(c fuego.ContextNoBody) (*dto.Response[dto.StatusData], error) {
 		QuotaForNewUser:           common.QuotaForNewUser,
 		QuotaForInvitee:           common.QuotaForInvitee,
 		QuotaForInviter:           common.QuotaForInviter,
-		ReferralCommissionPercent: common.ReferralCommissionPercent,
+		ReferralCommissionPercent: effectiveCommissionRate(nil),
 		QuotaPerUnit:              common.QuotaPerUnit,
 		// 兼容旧前端：保留 display_in_currency，同时提供新的 quota_display_type
 		DisplayInCurrency:              operation_setting.IsCurrencyDisplay(),

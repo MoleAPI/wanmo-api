@@ -908,6 +908,11 @@ func GetSelf(c fuego.ContextNoBody) (*dto.Response[dto.UserSelfData], error) {
 		return dto.Fail[dto.UserSelfData](err.Error())
 	}
 
+	common.OptionMapRWMutex.RLock()
+	commissionRate := effectiveCommissionRate(user.ReferralCommissionPercent)
+	maxRecharges := common.ReferralCommissionMaxRecharges
+	common.OptionMapRWMutex.RUnlock()
+
 	data := dto.UserSelfData{
 		Id:                        user.Id,
 		Username:                  user.Username,
@@ -929,10 +934,10 @@ func GetSelf(c fuego.ContextNoBody) (*dto.Response[dto.UserSelfData], error) {
 		AffCount:                  user.AffCount,
 		AffQuota:                  user.AffQuota,
 		AffHistoryQuota:           user.AffHistoryQuota,
-		AffCommissionRate:         effectiveCommissionRate(user.ReferralCommissionPercent),
+		AffCommissionRate:         commissionRate,
 		TopUpBonusPercent:         effectiveTopUpBonus(user.TopUpBonusPercent),
 		EnterpriseVerified:        user.EnterpriseVerified,
-		AffCommissionMaxRecharges: common.ReferralCommissionMaxRecharges,
+		AffCommissionMaxRecharges: maxRecharges,
 		InviterId:                 user.InviterId,
 		LinuxDOId:                 user.LinuxDOId,
 		Setting:                   user.AccountHolderSetting(),
@@ -964,6 +969,9 @@ func GetSelf(c fuego.ContextNoBody) (*dto.Response[dto.UserSelfData], error) {
 }
 
 func effectiveCommissionRate(perUser *float64) float64 {
+	if !common.ReferralCommissionEnabled {
+		return 0
+	}
 	if perUser != nil {
 		return *perUser
 	}

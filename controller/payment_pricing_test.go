@@ -556,6 +556,46 @@ func TestStripeTenThousandDollarCheckout(t *testing.T) {
 	})
 }
 
+func TestReferralCommissionVisibility(t *testing.T) {
+	db := setupManageUserTestDB(t)
+	require.NoError(t, db.AutoMigrate(&model.TopUp{}, &model.SubscriptionOrder{}))
+	enabled, rate := common.ReferralCommissionEnabled, common.ReferralCommissionPercent
+	t.Cleanup(func() { common.ReferralCommissionEnabled, common.ReferralCommissionPercent = enabled, rate })
+	common.ReferralCommissionPercent = 12.5
+	personal := 7.5
+	user := model.User{Username: "member", Role: common.RoleCommonUser, ReferralCommissionPercent: &personal}
+	require.NoError(t, db.Create(&user).Error)
+	g, _ := gin.CreateTestContext(httptest.NewRecorder())
+	g.Set("id", user.Id)
+	g.Set("role", user.Role)
+	g.Request = httptest.NewRequest(http.MethodGet, "/api/user/self", nil)
+	ctx := fuego.NewMockContext[any, any](nil, nil)
+	ctx.CommonCtx = g
+	check := func(on bool, global, override float64) {
+		t.Helper()
+		common.ReferralCommissionEnabled = on
+		status, err := GetStatus(ctx)
+		require.NoError(t, err)
+		require.True(t, status.Success, status.Message)
+		assert.Equal(t, global, status.Data.ReferralCommissionPercent)
+		self, err := GetSelf(ctx)
+		require.NoError(t, err)
+		require.True(t, self.Success, self.Message)
+		assert.Equal(t, override, self.Data.AffCommissionRate)
+	}
+	check(true, 12.5, personal)
+	assert.Zero(t, effectiveCommissionRate(new(float64)))
+	check(false, 0, 0)
+
+	// Admin edits must still load the saved override when payouts are off.
+	g.Set("role", common.RoleAdminUser)
+	ctx.PathParams = map[string]string{"id": fmt.Sprint(user.Id)}
+	admin, err := GetUser(ctx)
+	require.NoError(t, err)
+	require.True(t, admin.Success, admin.Message)
+	assert.Equal(t, &personal, admin.Data.ReferralCommissionPercent)
+}
+
 func TestSelfPaymentHistory(t *testing.T) {
 	testPaymentDatabaseMatrix(t, func(t *testing.T) {
 		db := model.DB

@@ -416,6 +416,9 @@ func TestEmailLinkCodeLimitAcrossFlows(t *testing.T) {
 }
 
 func TestStatusSignupRewards(t *testing.T) {
+	enabled := common.ReferralCommissionEnabled
+	t.Cleanup(func() { common.ReferralCommissionEnabled = enabled })
+	common.ReferralCommissionEnabled = true
 	a, b, c, d := common.QuotaForNewUser, common.QuotaForInvitee, common.QuotaForInviter, common.ReferralCommissionPercent
 	t.Cleanup(func() {
 		common.QuotaForNewUser, common.QuotaForInvitee, common.QuotaForInviter, common.ReferralCommissionPercent = a, b, c, d

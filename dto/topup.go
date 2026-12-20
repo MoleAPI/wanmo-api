@@ -18,6 +18,7 @@ type EpayPayResponse struct {
 }
 
 type TopUpInfoData struct {
+	GuestTopUp              bool `json:"guest_topup"`
 	EnableOnlineTopup       bool `json:"enable_online_topup"`
 	EnableStripeTopup       bool `json:"enable_stripe_topup"`
 	EnableCreemTopup        bool `json:"enable_creem_topup"`

@@ -104,9 +104,20 @@ var (
 )
 
 func (topUp *TopUp) Insert() error {
+	quota, err := topUp.prepareQuota()
+	if err != nil {
+		return err
+	}
+	if err := ValidateTopUpQuotaCapacity(topUp.UserId, quota, topUp.PublicBonusRate); err != nil {
+		return err
+	}
+	return DB.Create(topUp).Error
+}
+
+func (topUp *TopUp) prepareQuota() (int, error) {
 	if common.QuotaPerUnit <= 0 || math.IsNaN(common.QuotaPerUnit) || math.IsInf(common.QuotaPerUnit, 0) ||
 		topUp.Amount <= 0 || topUp.Money <= 0 || math.IsNaN(topUp.Money) || math.IsInf(topUp.Money, 0) {
-		return ErrInvalidTopUpQuota
+		return 0, ErrInvalidTopUpQuota
 	}
 	// All wallet checkout providers use this entry point; subscription ledger rows do not.
 	amountUSD := topUp.Amount
@@ -120,17 +131,15 @@ func (topUp *TopUp) Insert() error {
 	}
 	rate, err := operation_setting.GetTopupBonusRateChecked(amountUSD)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	topUp.PublicBonusRate = rate
 	quota, err := common.WalletQuotaFromDecimalStrict(base)
 	if err != nil || quota <= 0 {
-		return ErrInvalidTopUpQuota
+		return 0, ErrInvalidTopUpQuota
 	}
-	if err := ValidateTopUpQuotaCapacity(topUp.UserId, quota, rate); err != nil {
-		return err
-	}
-	return DB.Create(topUp).Error
+
+	return quota, nil
 }
 
 func publicTopUpQuota(baseQuota int, rate float64) (int, error) {
@@ -428,6 +437,11 @@ func UpdatePendingTopUpStatus(tradeNo string, expectedPaymentProvider string, ta
 		}
 
 		topUp.Status = targetStatus
+		if topUp.UserId == 0 && (targetStatus == common.TopUpStatusFailed || targetStatus == common.TopUpStatusExpired) {
+			if err := tx.Where("trade_no = ?", tradeNo).Delete(&GuestTopUp{}).Error; err != nil {
+				return err
+			}
+		}
 		return tx.Save(topUp).Error
 	})
 }
@@ -517,7 +531,10 @@ func rechargeAmountTopUp(tradeNo, provider, actualPaymentMethod, providerPayment
 	return false, nil
 }
 
-func Recharge(referenceId string, customerId string, callerIp string) (err error) {
+func Recharge(referenceId, customerId, callerIp string, notify func(string, string)) (err error) {
+	var signup EmailSignup
+	var created User
+	var locale string
 	if referenceId == "" {
 		return errors.New("payment order number not provided")
 	}
@@ -548,6 +565,18 @@ func Recharge(referenceId string, customerId string, callerIp string) (err error
 			return errors.New("top-up order status error")
 		}
 
+		updates := map[string]any{"stripe_customer": customerId}
+		if topUp.UserId == 0 {
+			if notify == nil || topUp.CheckoutID == "" || topUp.ProviderPaymentId == "" || topUp.PaidAmount <= 0 {
+				return ErrTopUpStatusInvalid
+			}
+			signup, created, locale, err = resolveGuestTopUp(tx, topUp)
+			if err != nil {
+				return err
+			}
+			// A guest payer does not own the recipient's payment profile.
+			updates = nil
+		}
 		topUp.CompleteTime = common.GetTimestamp()
 		topUp.Status = common.TopUpStatusSuccess
 
@@ -563,9 +592,7 @@ func Recharge(referenceId string, customerId string, callerIp string) (err error
 		if err := tx.Save(topUp).Error; err != nil {
 			return err
 		}
-		return creditTopUpQuota(tx, topUp.UserId, quota, map[string]any{
-			"stripe_customer": customerId,
-		})
+		return creditTopUpQuota(tx, topUp.UserId, quota, updates)
 	})
 
 	if err != nil {
@@ -576,6 +603,10 @@ func Recharge(referenceId string, customerId string, callerIp string) (err error
 		return nil
 	}
 	syncCreditUserQuotaCache(topUp.UserId, quota, common.LogText("stripe topup"))
+	if created.Id != 0 {
+		signup.Finish(&created)
+		notify(signup.Email, locale)
+	}
 
 	RecordTopupLog(topUp.UserId, withTopUpBonus(common.NewMessage("Online top-up succeeded, amount added: {{quota}}, payment amount: {{amount}}", map[string]any{"quota": logger.FormatQuota(quota), "amount": topUp.Amount}), bonusPercent), callerIp, topUp.PaymentMethod, PaymentMethodStripe)
 	common.CapturePaymentSuccess(topUp.UserId, topUp.Money, "stripe", topUp.Id)
@@ -753,6 +784,9 @@ func ManualCompleteTopUp(tradeNo string, callerIp string) error {
 			return errors.New("order status is not pending payment, cannot reprocess order")
 		}
 
+		if topUp.UserId == 0 {
+			return ErrTopUpStatusInvalid
+		}
 		// 计算应充值额度：
 		// - Stripe 订单：Money 代表经分组倍率换算后的美元数量，直接 * QuotaPerUnit
 		// - 其他订单（如易支付）：Amount 为美元数量，* QuotaPerUnit
@@ -1064,8 +1098,12 @@ func resolveReversalTopUp(tx *gorm.DB, in TopUpReversalInput) (*TopUp, int, erro
 // CardMoneyCommitted sums what an account has put through card processors:
 // top-ups that landed, plus checkouts opened in the last hour that may still land.
 func CardMoneyCommitted(userId int) (float64, error) {
+	return cardMoneyCommitted(DB, userId)
+}
+
+func cardMoneyCommitted(tx *gorm.DB, userId int) (float64, error) {
 	var total float64
-	err := DB.Model(&TopUp{}).Select("coalesce(sum(money),0)").
+	err := tx.Model(&TopUp{}).Select("coalesce(sum(money),0)").
 		Where("user_id = ? AND payment_provider IN ? AND (status = ? OR (status = ? AND create_time >= ?))",
 			userId, []string{PaymentProviderCreem, PaymentProviderStripe}, common.TopUpStatusSuccess, common.TopUpStatusPending, common.GetTimestamp()-3600).
 		Scan(&total).Error

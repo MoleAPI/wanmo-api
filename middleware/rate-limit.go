@@ -211,6 +211,10 @@ func GlobalAPIRateLimit() func(c *gin.Context) {
 	return defNext
 }
 
+func GuestOrderRateLimit() gin.HandlerFunc {
+	return rateLimitFactory(EmailVerificationMaxRequests, EmailVerificationDuration, "guestOrder")
+}
+
 func WaitlistRateLimit() gin.HandlerFunc {
 	return rateLimitFactory(5, 60, "waitlist")
 }

@@ -247,7 +247,10 @@ func WaitForAccountEmails(ctx context.Context) error {
 // of the HTTP response, so the answer never reveals whether an address is
 // registered. Never pass a pooled Gin context or the original request to the worker.
 func dispatchAccountEmail(c *gin.Context, email string, deliver func(email, lang, requestID string)) (dto.MessageResponse, error) {
-	lang, requestID := i18n.StatedLang(c), c.GetString(common.RequestIdKey)
+	return queueAccountEmail(email, i18n.StatedLang(c), c.GetString(common.RequestIdKey), deliver)
+}
+
+func queueAccountEmail(email, lang, requestID string, deliver func(string, string, string)) (dto.MessageResponse, error) {
 	if !accountEmailSlots.TryAcquire(1) {
 		return dto.FailMsg("Please try again later.")
 	}

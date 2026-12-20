@@ -18,6 +18,8 @@ type EpayPayResponse struct {
 }
 
 type TopUpInfoData struct {
+	GuestTopUpMaxUSD float64 `json:"guest_topup_max_usd"`
+
 	GuestTopUp              bool `json:"guest_topup"`
 	EnableOnlineTopup       bool `json:"enable_online_topup"`
 	EnableStripeTopup       bool `json:"enable_stripe_topup"`

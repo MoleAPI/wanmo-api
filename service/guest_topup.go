@@ -11,12 +11,13 @@ import (
 )
 
 // ClaimGuestTopUp returns payment status only to the holder of the original order secret.
-func ClaimGuestTopUp(ref, token, ip, agent string) (status string, paid bool, login *EmailLinkResult, err error) {
+func ClaimGuestTopUp(ref, token, ip, agent string, expire func(string) bool) (status string, paid bool, login *EmailLinkResult, err error) {
 	status = "login_required"
 	if ref == "" || len(ref) > 64 || len(token) != 43 {
 		return
 	}
 	var result EmailLinkResult
+	var checkoutID string
 	err = model.DB.Transaction(func(tx *gorm.DB) error {
 		var guest model.GuestTopUp
 		var order model.TopUp
@@ -33,9 +34,18 @@ func ClaimGuestTopUp(ref, token, ip, agent string) (status string, paid bool, lo
 		}
 		if order.Status == common.TopUpStatusPending {
 			status = "pending"
+			if expire != nil && order.UserId == 0 && order.PaymentProvider == model.PaymentProviderStripe && order.ProviderPaymentId == "" && order.PaidAmount == 0 {
+				checkoutID = order.CheckoutID
+			}
 			return nil
 		}
 		paid = order.Status == common.TopUpStatusSuccess && order.CompleteTime > 0
+		if expire != nil {
+			if paid {
+				status = "pending"
+			}
+			return nil
+		}
 		now := time.Now().Unix()
 		if !paid || guest.CreatedUserID == 0 || order.UserId != guest.CreatedUserID || guest.ClaimedAt != 0 ||
 			now < order.CompleteTime || now-order.CompleteTime >= 1800 || !EmailLinkEnabled() {
@@ -65,6 +75,20 @@ func ClaimGuestTopUp(ref, token, ip, agent string) (status string, paid bool, lo
 		}
 		return result.startSession(tx, state, "guest_topup", ip, agent)
 	})
+	// Do not hold a row lock across Stripe I/O. Settlement can win the race.
+	if err == nil && checkoutID != "" && expire(checkoutID) {
+		err = model.UpdatePendingTopUpStatus(ref, model.PaymentProviderStripe, common.TopUpStatusExpired)
+		if errors.Is(err, model.ErrTopUpStatusInvalid) {
+			// The expiration webhook may have already released this order.
+			order, lookupErr := model.FindTopUpByTradeNo(ref)
+			if lookupErr == nil && order.Status == common.TopUpStatusExpired {
+				err = nil
+			}
+		}
+		if err == nil {
+			status = "cancelled"
+		}
+	}
 	if err == nil && result.Bundle != nil {
 		return "ok", true, &result, nil
 	}

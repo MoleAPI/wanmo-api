@@ -196,6 +196,7 @@ func GetTopUpInfo(c fuego.ContextNoBody) (*dto.Response[dto.TopUpInfoData], erro
 		EnableOnlineTopup:             enableEpay,
 		EnableStripeTopup:             stripeEnabled,
 		GuestTopUp:                    guestTopUpEnabled(),
+		GuestTopUpMaxUSD:              max(0, setting.CardTopUpNewAccountCapUSD),
 		EnableCreemTopup:              isCreemTopUpEnabled(),
 		EnableLanTuTopup:              enableLanTu,
 		EnableWaffoTopup:              enableWaffo,

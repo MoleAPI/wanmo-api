@@ -66,6 +66,11 @@ func main() {
 		return
 	}
 
+	defer func() {
+		if err := logger.CloseLogger(); err != nil {
+			common.SysError(common.LogText("failed to close log file: %s", err))
+		}
+	}()
 	common.SysLog(common.LogText("New API %s started", common.Version))
 	if os.Getenv("GIN_MODE") != "debug" {
 		gin.SetMode(gin.ReleaseMode)

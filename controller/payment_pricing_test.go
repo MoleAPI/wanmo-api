@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service/authz"
@@ -501,6 +502,80 @@ func TestEnterpriseVerificationAdminAndSelf(t *testing.T) {
 	detail, err := model.GetSelfUserById(user.Id)
 	require.NoError(t, err)
 	assert.True(t, detail.EnterpriseVerified)
+}
+
+func TestStripeSubscriptionCheckoutReturns(t *testing.T) {
+	db := setupManageUserTestDB(t)
+	require.NoError(t, db.AutoMigrate(&model.SubscriptionPlan{}, &model.UserSubscription{}, &model.SubscriptionOrder{}))
+	user := model.User{Username: "subscriber", Group: "default"}
+	plan := model.SubscriptionPlan{Enabled: true, PriceAmount: 12, Currency: "USD", StripePriceId: "price_plan"}
+	require.NoError(t, db.Create(&user).Error)
+	require.NoError(t, db.Create(&plan).Error)
+	require.NoError(t, model.PurgeSubscriptionPlanCache())
+	t.Cleanup(func() { assert.NoError(t, model.PurgeSubscriptionPlanCache()) })
+
+	confirmPaymentComplianceForTest(t)
+	enabled, key, webhook := setting.StripeEnabled, setting.StripeApiSecret, setting.StripeWebhookSecret
+	domains, frontend := constant.TrustedRedirectDomains, system_setting.FrontendAddress
+	backend := stripe.GetBackend(stripe.APIBackend)
+	t.Cleanup(func() {
+		setting.StripeEnabled, setting.StripeApiSecret, setting.StripeWebhookSecret = enabled, key, webhook
+		constant.TrustedRedirectDomains, system_setting.FrontendAddress = domains, frontend
+		stripe.SetBackend(stripe.APIBackend, backend)
+	})
+	setting.StripeEnabled, setting.StripeApiSecret, setting.StripeWebhookSecret = true, "sk_", "unused"
+	constant.TrustedRedirectDomains = []string{"app.example.com"}
+	system_setting.FrontendAddress = "https://app.example.com"
+	var checkout url.Values
+	stripe.SetBackend(stripe.APIBackend, stripe.GetBackendWithConfig(stripe.APIBackend, &stripe.BackendConfig{
+		HTTPClient: &http.Client{Transport: lanTuTestTransport(func(r *http.Request) (*http.Response, error) {
+			require.Equal(t, "/v1/checkout/sessions", r.URL.Path)
+			require.NoError(t, r.ParseForm())
+			checkout = r.PostForm
+			body := `{"id":"checkout","object":"checkout.session","url":"https://checkout.example.com/pay","currency":"usd","amount_subtotal":1200}`
+			return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}, nil
+		})},
+	}))
+
+	const wallet = "https://app.example.com/billing"
+	const success, cancel = wallet + "?subscription=success", wallet + "?subscription=cancel"
+	for _, tc := range []struct {
+		name, successURL, cancelURL, wantSuccess, wantCancel string
+	}{
+		{"trusted", success, cancel, success, cancel},
+		{"legacy", "", "", wallet, wallet},
+		{"success only", success, "", success, wallet},
+		{"cancel only", "", cancel, wallet, cancel},
+		{"external domain", "https://other.example.com/", cancel, "", ""},
+		{"wrong scheme", success, "ftp://app.example.com/", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checkout = nil
+			c := ctxWithReturnBase("")
+			c.Set("id", user.Id)
+			req := dto.SubscriptionStripePayRequest{PlanId: plan.Id, SuccessURL: tc.successURL, CancelURL: tc.cancelURL}
+			result, err := SubscriptionRequestStripePay(fuegoBind[dto.SubscriptionStripePayRequest, any](c, req, nil))
+			require.NoError(t, err)
+			if tc.wantSuccess == "" {
+				assert.False(t, result.Success)
+				assert.Nil(t, checkout)
+				return
+			}
+			require.True(t, result.Success, result.Message)
+			assert.Equal(t, tc.wantSuccess, checkout.Get("success_url"))
+			assert.Equal(t, tc.wantCancel, checkout.Get("cancel_url"))
+			assert.Equal(t, "https://checkout.example.com/pay", result.Data.PayLink)
+			require.NotEmpty(t, result.Data.TradeNo)
+			assert.Equal(t, checkout.Get("client_reference_id"), result.Data.TradeNo)
+
+			orders, err := GetUserSubscriptionOrders(fuegoBind[any, any](c, nil, nil))
+			require.NoError(t, err)
+			require.True(t, orders.Success, orders.Message)
+			require.NotEmpty(t, orders.Data.Items)
+			assert.Equal(t, result.Data.TradeNo, orders.Data.Items[0].TradeNo)
+			assert.Equal(t, common.TopUpStatusPending, orders.Data.Items[0].Status)
+		})
+	}
 }
 
 func TestStripeTenThousandDollarCheckout(t *testing.T) {

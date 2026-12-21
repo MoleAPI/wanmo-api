@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"cmp"
 	"fmt"
 	"net/http"
 	"strings"
@@ -45,6 +46,14 @@ func SubscriptionRequestStripePay(c fuego.ContextWithBody[dto.SubscriptionStripe
 	req, err := c.Body()
 	if err != nil || req.PlanId <= 0 {
 		return dto.Fail[dto.StripePayLinkData]("Invalid parameters")
+	}
+
+	if req.SuccessURL != "" && common.ValidateRedirectURL(req.SuccessURL) != nil {
+		return dto.Fail[dto.StripePayLinkData]("Success redirect URL is not in the trusted domain list")
+	}
+
+	if req.CancelURL != "" && common.ValidateRedirectURL(req.CancelURL) != nil {
+		return dto.Fail[dto.StripePayLinkData]("Cancel redirect URL is not in the trusted domain list")
 	}
 
 	plan, err := model.GetSubscriptionPlanById(req.PlanId)
@@ -92,7 +101,7 @@ func SubscriptionRequestStripePay(c fuego.ContextWithBody[dto.SubscriptionStripe
 	reference := fmt.Sprintf("sub-stripe-ref-%d-%d-%s", user.Id, time.Now().UnixMilli(), randstr.String(4))
 	referenceId := "sub_ref_" + common.Sha1([]byte(reference))
 
-	checkout, err := genStripeSubscriptionLink(ginCtx, referenceId, user.StripeCustomer, user.Email, plan.StripePriceId)
+	checkout, err := genStripeSubscriptionLink(ginCtx, referenceId, user.StripeCustomer, user.Email, plan.StripePriceId, req)
 	if err != nil || checkout == nil || checkout.ID == "" || checkout.URL == "" || checkout.AmountSubtotal <= 0 {
 		return dto.Fail[dto.StripePayLinkData]("Failed to start payment")
 	}
@@ -120,14 +129,15 @@ func SubscriptionRequestStripePay(c fuego.ContextWithBody[dto.SubscriptionStripe
 		return dto.Fail[dto.StripePayLinkData]("Failed to create order")
 	}
 
-	return dto.Ok(dto.StripePayLinkData{PayLink: checkout.URL})
+	return dto.Ok(dto.StripePayLinkData{PayLink: checkout.URL, TradeNo: order.TradeNo})
 }
 
-func genStripeSubscriptionLink(c *gin.Context, referenceId string, customerId string, email string, priceId string) (*stripe.CheckoutSession, error) {
+func genStripeSubscriptionLink(c *gin.Context, referenceId string, customerId string, email string, priceId string, req dto.SubscriptionStripePayRequest) (*stripe.CheckoutSession, error) {
+	wallet := paymentReturnPath(c, "/wallet")
 	params := &stripe.CheckoutSessionParams{
 		ClientReferenceID: stripe.String(referenceId),
-		SuccessURL:        stripe.String(paymentReturnPath(c, "/wallet")),
-		CancelURL:         stripe.String(paymentReturnPath(c, "/wallet")),
+		SuccessURL:        stripe.String(cmp.Or(req.SuccessURL, wallet)),
+		CancelURL:         stripe.String(cmp.Or(req.CancelURL, wallet)),
 		LineItems: []*stripe.CheckoutSessionLineItemParams{
 			{
 				Price:    stripe.String(priceId),

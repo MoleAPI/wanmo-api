@@ -34,7 +34,9 @@ type SubscriptionActionData struct {
 
 // SubscriptionStripePayRequest is the request body for POST /api/subscription/stripe/pay.
 type SubscriptionStripePayRequest struct {
-	PlanId int `json:"plan_id"`
+	PlanId     int    `json:"plan_id"`
+	SuccessURL string `json:"success_url,omitempty"`
+	CancelURL  string `json:"cancel_url,omitempty"`
 }
 
 // SubscriptionCreemPayRequest is the request body for POST /api/subscription/creem/pay.

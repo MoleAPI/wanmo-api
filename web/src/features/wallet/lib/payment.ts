@@ -157,6 +157,18 @@ export function isDeloPayPayment(paymentType: string): boolean {
   return paymentType === PAYMENT_TYPES.DELOPAY
 }
 
+export function getPresetPriceRatio(
+  paymentType: string,
+  status: { [key: string]: unknown } | null
+): number {
+  const rate = isStripePayment(paymentType)
+    ? status?.stripe_unit_price
+    : status?.price
+  return typeof rate === 'number' && Number.isFinite(rate) && rate > 0
+    ? rate
+    : 1
+}
+
 /**
  * Get default payment type from topup info
  */

@@ -38,6 +38,10 @@ func applyStripeManagedPayments(params *stripe.CheckoutSessionParams) {
 	params.Headers.Set("Stripe-Version", stripeManagedPaymentsAPIVersion)
 }
 
+func stripeSandbox() bool {
+	return strings.HasPrefix(setting.StripeApiSecret, "rk_test_") || strings.HasPrefix(setting.StripeApiSecret, "sk_test_")
+}
+
 func SubscriptionRequestStripePay(c fuego.ContextWithBody[dto.SubscriptionStripePayRequest]) (*dto.Response[dto.StripePayLinkData], error) {
 	ginCtx := dto.GinCtx(c)
 	if !operation_setting.IsPaymentComplianceConfirmed() || !setting.StripeEnabled {
@@ -48,6 +52,9 @@ func SubscriptionRequestStripePay(c fuego.ContextWithBody[dto.SubscriptionStripe
 		return dto.Fail[dto.StripePayLinkData]("Invalid parameters")
 	}
 
+	if req.Embedded && !stripeSandbox() {
+		return dto.Fail[dto.StripePayLinkData]("Embedded subscriptions require sandbox mode")
+	}
 	if req.SuccessURL != "" && common.ValidateRedirectURL(req.SuccessURL) != nil {
 		return dto.Fail[dto.StripePayLinkData]("Success redirect URL is not in the trusted domain list")
 	}
@@ -102,7 +109,7 @@ func SubscriptionRequestStripePay(c fuego.ContextWithBody[dto.SubscriptionStripe
 	referenceId := "sub_ref_" + common.Sha1([]byte(reference))
 
 	checkout, err := genStripeSubscriptionLink(ginCtx, referenceId, user.StripeCustomer, user.Email, plan.StripePriceId, req)
-	if err != nil || checkout == nil || checkout.ID == "" || checkout.URL == "" || checkout.AmountSubtotal <= 0 {
+	if err != nil || checkout == nil || checkout.ID == "" || (req.Embedded && checkout.ClientSecret == "") || (!req.Embedded && checkout.URL == "") || checkout.AmountSubtotal <= 0 {
 		return dto.Fail[dto.StripePayLinkData]("Failed to start payment")
 	}
 	scale := stripeCurrencyScale(checkout.Currency)
@@ -129,6 +136,9 @@ func SubscriptionRequestStripePay(c fuego.ContextWithBody[dto.SubscriptionStripe
 		return dto.Fail[dto.StripePayLinkData]("Failed to create order")
 	}
 
+	if req.Embedded {
+		return dto.Ok(dto.StripePayLinkData{ClientSecret: checkout.ClientSecret, TradeNo: order.TradeNo})
+	}
 	return dto.Ok(dto.StripePayLinkData{PayLink: checkout.URL, TradeNo: order.TradeNo})
 }
 
@@ -151,6 +161,10 @@ func genStripeSubscriptionLink(c *gin.Context, referenceId string, customerId st
 		AdaptivePricing: &stripe.CheckoutSessionAdaptivePricingParams{Enabled: stripe.Bool(false)},
 	}
 
+	if req.Embedded {
+		params.UIMode = stripe.String(string(stripe.CheckoutSessionUIModeEmbedded))
+		params.ReturnURL, params.SuccessURL, params.CancelURL = params.SuccessURL, nil, nil
+	}
 	if "" == customerId {
 		if "" != email {
 			params.CustomerEmail = stripe.String(email)

@@ -408,7 +408,12 @@ func calcPlanEndTime(start time.Time, plan *SubscriptionPlan) (int64, error) {
 	case SubscriptionDurationYear:
 		return start.AddDate(plan.DurationValue, 0, 0).Unix(), nil
 	case SubscriptionDurationMonth:
-		return start.AddDate(0, plan.DurationValue, 0).Unix(), nil
+		end := start.AddDate(0, plan.DurationValue, 0)
+		if end.Day() != start.Day() {
+			// Calendar billing clamps a month-end anchor to the last valid day.
+			end = end.AddDate(0, 0, -end.Day())
+		}
+		return end.Unix(), nil
 	case SubscriptionDurationDay:
 		return start.Add(time.Duration(plan.DurationValue) * 24 * time.Hour).Unix(), nil
 	case SubscriptionDurationHour:
@@ -446,6 +451,11 @@ func calcNextResetTime(base time.Time, plan *SubscriptionPlan, endUnix int64) in
 		next = base.AddDate(0, 0, 1)
 	case SubscriptionResetWeekly:
 		next = base.AddDate(0, 0, 7)
+		// A monthly plan has four grants. Days 29–31 share the fourth.
+		if plan.DurationUnit == SubscriptionDurationMonth && plan.DurationValue == 1 &&
+			endUnix > 0 && next.AddDate(0, 0, 4).Unix() > endUnix {
+			return 0
+		}
 	case SubscriptionResetMonthly:
 		next = base.AddDate(0, 1, 0)
 	case SubscriptionResetCustom:
@@ -648,6 +658,17 @@ func refreshSubscriptionUserGroupCache(userId int, operation string) {
 // expectedPaymentProvider guards against cross-gateway callback attacks (empty skips the check).
 // actualPaymentMethod updates the order's PaymentMethod to reflect the real payment type used (empty skips update).
 func CompleteSubscriptionOrder(tradeNo string, providerPayload string, expectedPaymentProvider string, actualPaymentMethod string) error {
+	return completeSubscriptionOrder(tradeNo, providerPayload, expectedPaymentProvider, actualPaymentMethod, "", "")
+}
+
+func CompleteStripeSubscription(tradeNo, payload, subscriptionID, customerID string) error {
+	if subscriptionID == "" || customerID == "" {
+		return errors.New("missing Stripe subscription or customer")
+	}
+	return completeSubscriptionOrder(tradeNo, payload, PaymentProviderStripe, "", subscriptionID, customerID)
+}
+
+func completeSubscriptionOrder(tradeNo, providerPayload, expectedPaymentProvider, actualPaymentMethod, stripeSub, stripeCustomer string) error {
 	if tradeNo == "" {
 		return errors.New("tradeNo is empty")
 	}
@@ -692,6 +713,15 @@ func CompleteSubscriptionOrder(tradeNo string, providerPayload string, expectedP
 		subscription, err := CreateUserSubscriptionFromPlanTx(tx, order.UserId, plan, "order")
 		if err != nil {
 			return err
+		}
+		if stripeSub != "" {
+			order.ProviderPaymentId = stripeSub
+			if err := tx.Model(subscription).Update("provider_subscription_id", stripeSub).Error; err != nil {
+				return err
+			}
+			if err := tx.Model(&userRow).Update("stripe_customer", stripeCustomer).Error; err != nil {
+				return err
+			}
 		}
 		if subscription.PrevUserGroup != "" {
 			upgradeGroup = strings.TrimSpace(subscription.UpgradeGroup)
@@ -1850,6 +1880,10 @@ func maybeResetUserSubscriptionWithPlanTx(tx *gorm.DB, sub *UserSubscription, pl
 		next = calcNextResetTime(base, plan, sub.EndTime)
 	}
 	if !advanced {
+		if next == 0 && sub.NextResetTime > 0 {
+			sub.NextResetTime = 0
+			return tx.Save(sub).Error
+		}
 		if sub.NextResetTime == 0 && next > 0 {
 			sub.NextResetTime = next
 			sub.LastResetTime = base.Unix()

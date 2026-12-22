@@ -199,3 +199,24 @@ func TestAdminResetPlanSubscriptionsNoMatchSucceeds(t *testing.T) {
 	assert.Zero(t, result.UserCount)
 	assert.Empty(t, result.AffectedUserIds)
 }
+
+func TestMonthlyWeeklyGrants(t *testing.T) {
+	plan := &SubscriptionPlan{DurationUnit: SubscriptionDurationMonth, DurationValue: 1, QuotaResetPeriod: SubscriptionResetWeekly}
+	for _, date := range []string{"2026-01-31", "2026-02-01", "2028-02-01", "2026-04-01", "2026-12-01"} {
+		start, err := time.Parse("2006-01-02", date)
+		require.NoError(t, err)
+		end, err := calcPlanEndTime(start, plan)
+		require.NoError(t, err)
+		if date == "2026-01-31" {
+			require.Equal(t, "2026-02-28", time.Unix(end, 0).UTC().Format("2006-01-02"))
+		}
+		for i := 0; i < 4; i++ {
+			next := calcNextResetTime(start.AddDate(0, 0, i*7), plan, end)
+			if i == 3 {
+				require.Zero(t, next, date)
+			} else {
+				require.Equal(t, start.AddDate(0, 0, (i+1)*7).Unix(), next, date)
+			}
+		}
+	}
+}

@@ -207,6 +207,12 @@ func StripeWebhook(c *gin.Context) {
 				return
 			}
 		}
+	case stripe.EventTypeInvoicePaid, stripe.EventTypeCustomerSubscriptionDeleted:
+		if err := stripeSubscriptionEvent(event); err != nil {
+			logger.LogError(ctx, fmt.Sprintf("Stripe subscription event %s failed: %v", event.ID, err))
+			c.Status(http.StatusServiceUnavailable)
+			return
+		}
 	case stripe.EventTypeCheckoutSessionExpired:
 		sessionExpired(ctx, event)
 	case stripe.EventTypeCheckoutSessionAsyncPaymentSucceeded:
@@ -458,7 +464,10 @@ func fulfillStripeOrder(ctx context.Context, event stripe.Event, callerIP string
 			return nil
 		}
 		payload := map[string]any{"checkout_session": checkout.ID, "amount_total": checkout.AmountTotal, "currency": checkout.Currency}
-		if err := model.CompleteSubscriptionOrder(ref, common.GetJsonString(payload), model.PaymentProviderStripe, ""); err != nil {
+		if checkout.Subscription == nil {
+			return errors.New("missing Stripe subscription")
+		}
+		if err := model.CompleteStripeSubscription(ref, common.GetJsonString(payload), checkout.Subscription.ID, customerID); err != nil {
 			return err
 		}
 		persistStripeInvoiceUrl(ctx, event, ref)

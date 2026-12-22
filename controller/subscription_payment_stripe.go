@@ -136,8 +136,11 @@ func genStripeSubscriptionLink(c *gin.Context, referenceId string, customerId st
 	wallet := paymentReturnPath(c, "/wallet")
 	params := &stripe.CheckoutSessionParams{
 		ClientReferenceID: stripe.String(referenceId),
-		SuccessURL:        stripe.String(cmp.Or(req.SuccessURL, wallet)),
-		CancelURL:         stripe.String(cmp.Or(req.CancelURL, wallet)),
+		SubscriptionData: &stripe.CheckoutSessionSubscriptionDataParams{
+			Metadata: map[string]string{"wanmo_order": referenceId},
+		},
+		SuccessURL: stripe.String(cmp.Or(req.SuccessURL, wallet)),
+		CancelURL:  stripe.String(cmp.Or(req.CancelURL, wallet)),
 		LineItems: []*stripe.CheckoutSessionLineItemParams{
 			{
 				Price:    stripe.String(priceId),

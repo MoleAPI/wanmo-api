@@ -27,6 +27,7 @@ func guestTopUpEnabled() bool {
 type guestPayRequest struct {
 	dto.StripePayRequest
 	dto.EmailLinkRequest
+	Embedded bool `json:"embedded"`
 }
 
 func RequestGuestStripePay(c *gin.Context) {
@@ -45,6 +46,9 @@ func createGuestCheckout(c *gin.Context, req guestPayRequest) gin.H {
 	if req.PaymentMethod != PaymentMethodStripe || len(req.Locale) > 35 || len(req.AffCode) > 64 ||
 		(req.SuccessURL != "" && common.ValidateRedirectURL(req.SuccessURL) != nil) ||
 		(req.CancelURL != "" && common.ValidateRedirectURL(req.CancelURL) != nil) {
+		return nil
+	}
+	if req.Embedded && !(strings.HasPrefix(setting.StripeApiSecret, "rk_test_") || strings.HasPrefix(setting.StripeApiSecret, "sk_test_")) {
 		return nil
 	}
 	credit, err := stripeTopUpCredit(req.Amount)
@@ -109,7 +113,7 @@ func createGuestCheckout(c *gin.Context, req guestPayRequest) gin.H {
 	if err := guest.Reserve(order, capUSD); err != nil {
 		return nil
 	}
-	checkout, err := startStripeCheckout(c, order, req.StripePayRequest, "", email, price, subtotal)
+	checkout, err := startStripeCheckout(c, order, req.StripePayRequest, "", email, price, subtotal, req.Embedded)
 	if err != nil {
 		if err := model.UpdatePendingTopUpStatus(order.TradeNo, order.PaymentProvider, common.TopUpStatusFailed); err != nil {
 			common.SysError("Could not release failed checkout")
@@ -119,6 +123,9 @@ func createGuestCheckout(c *gin.Context, req guestPayRequest) gin.H {
 	bound := model.DB.Model(order).Where("status = ?", common.TopUpStatusPending).Update("checkout_id", checkout.ID)
 	if bound.Error != nil || bound.RowsAffected != 1 {
 		return nil
+	}
+	if req.Embedded {
+		return gin.H{"trade_no": order.TradeNo, "client_secret": checkout.ClientSecret, "claim_token": token}
 	}
 	return gin.H{"trade_no": order.TradeNo, "pay_link": checkout.URL, "claim_token": token}
 }

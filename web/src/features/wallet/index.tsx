@@ -50,6 +50,7 @@ import {
 } from './hooks'
 import {
   getDefaultPaymentType,
+  getPresetPriceRatio,
   getMinTopupAmount,
   dispatchSelectedPayment,
   isNowPaymentsPayment,
@@ -342,7 +343,7 @@ export function Wallet(props: WalletProps) {
                   redeeming={redeeming}
                   topupLink={topupInfo?.topup_link}
                   loading={topupLoading}
-                  priceRatio={(status?.price as number) || 1}
+                  priceRatio={getPresetPriceRatio(getCurrentPaymentType(), status)}
                   usdExchangeRate={effectiveUsdExchangeRate}
                   onOpenBilling={() => setBillingDialogOpen(true)}
                   creemProducts={topupInfo?.creem_products}

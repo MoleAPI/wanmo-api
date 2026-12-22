@@ -21,6 +21,7 @@ import { describe, expect, test } from 'vitest'
 import { PAYMENT_TYPES } from '../constants'
 import {
   dispatchSelectedPayment,
+  getPresetPriceRatio,
   isStripePayment,
   isWaffoPayment,
   isWaffoPancakePayment,
@@ -33,6 +34,18 @@ describe('payment type classification', () => {
     expect(isWaffoPancakePayment(PAYMENT_TYPES.WAFFO_PANCAKE)).toBe(true)
     expect(isWaffoPancakePayment(PAYMENT_TYPES.WAFFO)).toBe(false)
     expect(isStripePayment(PAYMENT_TYPES.STRIPE)).toBe(true)
+  })
+})
+
+describe('wallet preset pricing', () => {
+  test('uses the active payment rate without falling back to another gateway', () => {
+    const status = { price: 7.3, stripe_unit_price: 1 }
+    expect(getPresetPriceRatio('stripe', status)).toBe(1)
+    expect(
+      getPresetPriceRatio('stripe', { ...status, stripe_unit_price: 2 })
+    ).toBe(2)
+    expect(getPresetPriceRatio('stripe', { price: 7.3 })).toBe(1)
+    expect(getPresetPriceRatio('alipay', status)).toBe(7.3)
   })
 })
 

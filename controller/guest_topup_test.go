@@ -150,7 +150,14 @@ func TestGuestStripeTopUp(t *testing.T) {
 						assert.Equal(t, "1000", req.PostForm.Get("line_items[0][price_data][unit_amount]"))
 						assert.Empty(t, req.PostForm.Get("customer"))
 						assert.Equal(t, email, req.PostForm.Get("customer_email"))
-						body = `{"id":"checkout","object":"checkout.session","url":"pay","currency":"usd","amount_subtotal":1000}`
+						if scenario == "new" {
+							assert.Equal(t, "embedded", req.PostForm.Get("ui_mode"))
+							assert.NotEmpty(t, req.PostForm.Get("return_url"))
+							assert.False(t, req.PostForm.Has("success_url") || req.PostForm.Has("cancel_url"))
+							body = `{"id":"checkout","client_secret":"fixture","currency":"usd","amount_subtotal":1000}`
+						} else {
+							body = `{"id":"checkout","object":"checkout.session","url":"pay","currency":"usd","amount_subtotal":1000}`
+						}
 					}
 					return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}, nil
 				})},
@@ -217,9 +224,20 @@ func TestGuestStripeTopUp(t *testing.T) {
 				assert.Zero(t, mails)
 				return
 			}
+			if scenario == "new" {
+				request["embedded"] = true
+				postGuestTopUp(t, RequestGuestStripePay, request, false)
+				setting.StripeApiSecret = "sk_test_" + "fixture"
+				t.Cleanup(func() { setting.StripeApiSecret = "sk_" })
+			}
 			data := postGuestTopUp(t, RequestGuestStripePay, request, true)
 			require.Equal(t, 3, len(data))
-			require.True(t, data["pay_link"] == "pay" && reference != "" && data["trade_no"] == reference)
+			require.True(t, reference != "" && data["trade_no"] == reference)
+			if scenario == "new" {
+				require.Equal(t, "fixture", data["client_secret"])
+			} else {
+				require.Equal(t, "pay", data["pay_link"])
+			}
 			token, _ := data["claim_token"].(string)
 			require.True(t, token != "")
 			claim := func(proof, want string) gin.H {

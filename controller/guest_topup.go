@@ -48,7 +48,7 @@ func createGuestCheckout(c *gin.Context, req guestPayRequest) gin.H {
 		(req.CancelURL != "" && common.ValidateRedirectURL(req.CancelURL) != nil) {
 		return nil
 	}
-	if req.Embedded && !(strings.HasPrefix(setting.StripeApiSecret, "rk_test_") || strings.HasPrefix(setting.StripeApiSecret, "sk_test_")) {
+	if req.Embedded && !stripeSandbox() {
 		return nil
 	}
 	credit, err := stripeTopUpCredit(req.Amount)

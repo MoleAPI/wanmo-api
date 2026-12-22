@@ -533,6 +533,9 @@ func TestStripeSubscriptionCheckoutReturns(t *testing.T) {
 			require.NoError(t, r.ParseForm())
 			checkout = r.PostForm
 			body := `{"id":"checkout","object":"checkout.session","url":"https://checkout.example.com/pay","currency":"usd","amount_subtotal":1200}`
+			if checkout.Get("ui_mode") == "embedded" {
+				body = `{"id":"inline","object":"checkout.session","client_secret":"fixture","currency":"usd","amount_subtotal":1200}`
+			}
 			return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}, nil
 		})},
 	}))
@@ -576,6 +579,23 @@ func TestStripeSubscriptionCheckoutReturns(t *testing.T) {
 			assert.Equal(t, common.TopUpStatusPending, orders.Data.Items[0].Status)
 		})
 	}
+	c := ctxWithReturnBase("")
+	c.Set("id", user.Id)
+	req := dto.SubscriptionStripePayRequest{PlanId: plan.Id, Embedded: true, SuccessURL: success}
+	run := func() *dto.Response[dto.StripePayLinkData] {
+		result, err := SubscriptionRequestStripePay(fuegoBind[dto.SubscriptionStripePayRequest, any](c, req, nil))
+		require.NoError(t, err)
+		return result
+	}
+	require.False(t, run().Success)
+	setting.StripeApiSecret = "sk_test_" + "fixture"
+	res := run()
+	require.True(t, res.Success, res.Message)
+	assert.Equal(t, "fixture", res.Data.ClientSecret)
+	assert.Empty(t, res.Data.PayLink)
+	assert.Equal(t, success, checkout.Get("return_url"))
+	assert.False(t, checkout.Has("success_url") || checkout.Has("cancel_url"))
+	assert.Equal(t, res.Data.TradeNo, checkout.Get("subscription_data[metadata][wanmo_order]"))
 }
 
 func TestStripeTenThousandDollarCheckout(t *testing.T) {

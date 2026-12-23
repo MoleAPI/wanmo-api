@@ -630,7 +630,7 @@ func TestBackgroundScanRefreshesOnlyWhatExpiresSoon(t *testing.T) {
 	now := time.Now()
 	due := createProviderChannel(t, "refresh-scan", server.URL, expiringLine(t, "refresh-scan", "due", "a", now.Add(5*time.Minute).Unix()), false)
 	disabled := createProviderChannel(t, "refresh-scan", server.URL, expiringLine(t, "refresh-scan", "disabled", "b", now.Add(5*time.Minute).Unix()), false)
-	require.NoError(t, model.DB.Model(&model.Channel{}).Where("id = ?", disabled.Id).Update("status", common.ChannelStatusManuallyDisabled).Error)
+	require.NoError(t, model.DB.Model(&model.Channel{}).Where("id = ?", disabled.Id).Updates(map[string]any{"status": common.ChannelStatusManuallyDisabled, "status_version": 1}).Error)
 	later := createProviderChannel(t, "refresh-scan", server.URL, expiringLine(t, "refresh-scan", "later", "c", now.Add(2*time.Hour).Unix()), false)
 	never := createProviderChannel(t, "refresh-scan", server.URL, expiringLine(t, "refresh-scan", "never", "d", 0), false)
 	needsLogin := jsplugin.Credential{Plugin: "refresh-scan", Data: json.RawMessage(`{"refresh":"login"}`), ExpiresAt: 1, NeedsLogin: true}

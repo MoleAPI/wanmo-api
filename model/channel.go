@@ -72,6 +72,10 @@ type Channel struct {
 	// BalanceDetail is the last balance query in channel responses; see
 	// GetBalanceDetail.
 	BalanceDetail *ChannelBalanceDetail `json:"balance_detail,omitempty" gorm:"-"`
+
+	// StatusVersion goes up by one in every write that changes Status; see
+	// channel_status_version.go.
+	StatusVersion int64 `json:"status_version" gorm:"type:bigint;not null;default:0"`
 }
 
 const ChannelStatusReasonAllKeysDisabled = "All keys are disabled"
@@ -377,7 +381,9 @@ const channelOtherInfoAttempts = 5
 
 // UpdateChannelOtherInfo runs update on the stored channel and writes the
 // other_info it leaves, with the columns update returns, only while the
-// stored other_info is still the one read. When another writer, on any node,
+// stored other_info and status_version are still the ones read. A changed
+// status raises status_version; update raises it itself when a write by hand
+// takes over a status that stays the same. When another writer, on any node,
 // changed it in between, the channel is read again and update runs on that,
 // so neither change is lost: update may run more than once and must not wait
 // on the network. It returns nil to write nothing, and written reports a
@@ -396,13 +402,25 @@ func UpdateChannelOtherInfo(channelID int, update func(channel *Channel) (map[st
 		if err := DB.First(&channel, "id = ?", channelID).Error; err != nil {
 			return false, err
 		}
-		read := channel.OtherInfo
+		read, status, version, operation := channel.OtherInfo, channel.Status, channel.StatusVersion, channel.GetStatusOperation()
+		// A changed status keeps only the operation update names.
+		channel.setStatusOperation("")
 		updates, err := update(&channel)
 		if err != nil || updates == nil {
+			channel.setStatusOperation(operation)
 			return false, err
 		}
+		if channel.Status != status && channel.StatusVersion == version {
+			channel.StatusVersion++
+		}
+		if channel.StatusVersion != version {
+			updates["status"], updates["status_version"] = channel.Status, channel.StatusVersion
+		} else {
+			delete(updates, "status")
+			channel.setStatusOperation(operation)
+		}
 		updates["other_info"] = channel.OtherInfo
-		query := DB.Model(&Channel{}).Where("id = ?", channelID)
+		query := DB.Model(&Channel{}).Where("id = ? AND status_version = ?", channelID, version)
 		if read == "" {
 			query = query.Where("(other_info IS NULL OR other_info = ?)", "")
 		} else {
@@ -415,14 +433,15 @@ func UpdateChannelOtherInfo(channelID int, update func(channel *Channel) (map[st
 		if result.RowsAffected > 0 {
 			return true, nil
 		}
-		// MySQL counts changed rows only: when other_info is still the one
-		// read, the row matched and already held every value written.
+		// MySQL counts changed rows only: when other_info and status_version are
+		// still the ones read, the row matched and already held every value
+		// written.
 		if common.UsingMainDatabase(common.DatabaseTypeMySQL) && channel.OtherInfo == read {
 			var stored Channel
-			if err := DB.Select("other_info").First(&stored, "id = ?", channelID).Error; err != nil {
+			if err := DB.Select("other_info", "status_version").First(&stored, "id = ?", channelID).Error; err != nil {
 				return false, err
 			}
-			if stored.OtherInfo == read {
+			if stored.OtherInfo == read && stored.StatusVersion == version {
 				return true, nil
 			}
 		}
@@ -664,8 +683,27 @@ func (channel *Channel) Update() error {
 			}
 		}
 	}
-	var err error
-	err = DB.Model(channel).Omit("key", "key_enc").Updates(channel).Error
+	err := DB.Transaction(func(tx *gorm.DB) error {
+		var stored Channel
+		if err := lockForUpdate(tx).Select("id", "status", "status_version", "other_info").First(&stored, "id = ?", channel.Id).Error; err != nil {
+			return err
+		}
+		// The version and the operation are the server's: an edit that changes
+		// the status raises one and drops the other, any other keeps both.
+		if channel.Status != 0 && channel.Status != stored.Status {
+			channel.StatusVersion = stored.StatusVersion + 1
+			if channel.OtherInfo == "" {
+				channel.OtherInfo = stored.OtherInfo
+			}
+			channel.setStatusOperation("")
+		} else {
+			channel.Status, channel.StatusVersion = 0, 0
+			if channel.OtherInfo != "" {
+				channel.setStatusOperation(stored.GetStatusOperation())
+			}
+		}
+		return tx.Model(channel).Omit("key", "key_enc").Updates(channel).Error
+	})
 	if err != nil {
 		return err
 	}
@@ -1064,6 +1102,9 @@ func UpdateChannelStatus(channelId int, usingKey string, status int, reason stri
 		}
 
 		fromStatus = channel.Status
+		if channel.Status == status {
+			channel.StatusVersion++ // the operator takes over the exhaustion disable
+		}
 		if channel.ChannelInfo.IsMultiKey {
 			beforeStatus := channel.Status
 			if !handlerMultiKeyUpdate(channel, usingKey, status, reason, meta.triggerSource) {
@@ -1127,36 +1168,11 @@ func channelPluginHasHook(ch *Channel, hook string) bool {
 }
 
 func EnableChannelByTag(tag string) error {
-	err := DB.Model(&Channel{}).Where("tag = ?", tag).Update("status", common.ChannelStatusEnabled).Error
-	if err != nil {
-		return err
-	}
-	defer BumpSyncTopic(SyncTopicChannels)
-	err = UpdateAbilityStatusByTag(tag, true)
-	return err
+	return setChannelStatusByTag(tag, common.ChannelStatusEnabled)
 }
 
 func DisableChannelByTag(tag string) error {
-	// Explicit tag-level disable also cancels automatic restoration for
-	// channels that were already disabled because all keys were unavailable.
-	var channels []Channel
-	if err := DB.Where("tag = ?", tag).Find(&channels).Error; err != nil {
-		return err
-	}
-	for _, channel := range channels {
-		if channel.ChannelInfo.IsMultiKey && channel.GetOtherInfo()["status_reason"] == ChannelStatusReasonAllKeysDisabled {
-			if !UpdateChannelStatus(channel.Id, "", common.ChannelStatusManuallyDisabled, "manual tag operation") {
-				return fmt.Errorf("failed to disable channel #%d by tag", channel.Id)
-			}
-		}
-	}
-	err := DB.Model(&Channel{}).Where("tag = ?", tag).Update("status", common.ChannelStatusManuallyDisabled).Error
-	if err != nil {
-		return err
-	}
-	defer BumpSyncTopic(SyncTopicChannels)
-	err = UpdateAbilityStatusByTag(tag, false)
-	return err
+	return setChannelStatusByTag(tag, common.ChannelStatusManuallyDisabled)
 }
 
 func EditChannelByTag(tag string, newTag *string, modelMapping *string, models *string, group *string, priority *int64, weight *uint, paramOverride *string, headerOverride *string) error {

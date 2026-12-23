@@ -481,7 +481,7 @@ func TestScheduledChannelDatabaseRowLock(t *testing.T) {
 			if err != nil {
 				return err
 			}
-			return tx.Model(&Channel{}).Where("id = ?", channel.Id).Updates(map[string]any{"key_enc": sealed, "status": common.ChannelStatusEnabled}).Error
+			return tx.Model(&Channel{}).Where("id = ?", channel.Id).Updates(map[string]any{"key_enc": sealed, "status": common.ChannelStatusEnabled, "status_version": gorm.Expr("status_version + 1")}).Error
 		})
 	}()
 	<-entered

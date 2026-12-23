@@ -628,7 +628,7 @@ func TestProviderChannelManagementDatabaseMatrix(t *testing.T) {
 
 			deleted := insertPluginChannel(t, pluginKey, server.URL, pluginCredentialLine(t, pluginKey, "batch-deleted"), false)
 			disabled := insertPluginChannel(t, pluginKey, server.URL, pluginCredentialLine(t, pluginKey, "disabled-deleted"), false)
-			require.NoError(t, db.Model(&model.Channel{}).Where("id = ?", disabled.Id).Update("status", common.ChannelStatusManuallyDisabled).Error)
+			require.NoError(t, db.Model(&model.Channel{}).Where("id = ?", disabled.Id).Updates(map[string]any{"status": common.ChannelStatusManuallyDisabled, "status_version": 1}).Error)
 
 			response, raw = callChannelAPI(t, fuegoWithBody(DeleteChannelBatch), http.MethodPost, "/api/channel/batch", fmt.Sprintf(`{"ids":[%d]}`, deleted.Id))
 			require.True(t, response.Success, raw)

@@ -144,7 +144,7 @@ func TestSaveProbeStateHoldsManualDisables(t *testing.T) {
 	assert.Equal(t, map[string]bool{"default/model-a": false, "vip/model-a": false, "default/model-b": false, "vip/model-b": false}, abilityEnabled(t, channel.Id))
 	assert.Empty(t, routedModels(channel.Id))
 
-	require.NoError(t, DB.Model(&Channel{}).Where("id = ?", channel.Id).Update("status", common.ChannelStatusManuallyDisabled).Error)
+	require.NoError(t, DB.Model(&Channel{}).Where("id = ?", channel.Id).Updates(map[string]any{"status": common.ChannelStatusManuallyDisabled, "status_version": 1}).Error)
 	before, _ := storedProbeState(t, channel.Id)
 	_, err = SaveProbeState(channel.Id, ProbeStateAutomatic, func(state *channelprobe.State) error {
 		state.RecordAutoProbe("model-b", true, channelprobe.OutcomePass, 170, nil, policy)
@@ -211,7 +211,7 @@ func TestAbilityRecomputationKeepsBlockedModels(t *testing.T) {
 	}
 
 	// A disabled channel keeps every ability off whatever its probe state.
-	require.NoError(t, DB.Model(&Channel{}).Where("id = ?", channel.Id).Update("status", common.ChannelStatusAutoDisabled).Error)
+	require.NoError(t, DB.Model(&Channel{}).Where("id = ?", channel.Id).Updates(map[string]any{"status": common.ChannelStatusAutoDisabled, "status_version": 2}).Error)
 	require.NoError(t, UpdateAbilityStatus(channel.Id, true))
 	assert.Equal(t, disabled, abilityEnabled(t, channel.Id))
 

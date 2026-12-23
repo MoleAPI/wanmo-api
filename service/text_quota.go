@@ -406,7 +406,6 @@ func calculateTextQuotaSummary(ctx *gin.Context, relayInfo *relaycommon.RelayInf
 			}
 		}
 		quotaCalculateDecimal := effectivePrice.Mul(dQuotaPerUnit).Mul(dGroupRatio)
-		quotaCalculateDecimal = quotaCalculateDecimal.Add(summary.ToolCallSurchargeQuota)
 		quotaCalculateDecimal = quotaCalculateDecimal.Add(audioInputQuota)
 		// The image-count ratio scales a PER-IMAGE flat price up to the batch. A reported
 		// upstream cost is already the sum over every image in the batch, so applying the

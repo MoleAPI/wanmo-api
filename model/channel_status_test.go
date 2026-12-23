@@ -233,7 +233,7 @@ func TestChannelOtherInfoWritesKeepConcurrentChanges(t *testing.T) {
 			info := stored.GetOtherInfo()
 			info["status_reason"] = "other node"
 			stored.SetOtherInfo(info)
-			return map[string]any{"other_info": stored.OtherInfo, "status": common.ChannelStatusManuallyDisabled}
+			return map[string]any{"other_info": stored.OtherInfo, "status": common.ChannelStatusManuallyDisabled, "status_version": 1}
 		})
 		amount := 3.5
 		detail, err := UpdateChannelBalanceDetail(channel.Id, func(*ChannelBalanceDetail) (*ChannelBalanceDetail, *float64) {
@@ -390,8 +390,9 @@ func TestAutomaticEnableKeepsManualDisable(t *testing.T) {
 					storedKeys = tc.keyStatus
 				}
 				require.NoError(t, DB.Model(&Channel{}).Where("id = ?", channel.Id).Updates(map[string]any{
-					"status":       tc.storedStatus,
-					"channel_info": ChannelInfo{IsMultiKey: tc.multiKey, MultiKeySize: channel.ChannelInfo.MultiKeySize, MultiKeyStatusList: storedKeys},
+					"status":         tc.storedStatus,
+					"status_version": 1,
+					"channel_info":   ChannelInfo{IsMultiKey: tc.multiKey, MultiKeySize: channel.ChannelInfo.MultiKeySize, MultiKeyStatusList: storedKeys},
 				}).Error)
 
 				var opts []ChannelStatusChangeOpt

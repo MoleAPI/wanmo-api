@@ -76,7 +76,8 @@ func UpdateChannelLocked(channelID int, update func(channel *Channel) error) (*C
 			updates["key_enc"], keyChanged = keyEnc, true
 		}
 		if channel.Status != status {
-			updates["status"], statusChanged = channel.Status, true
+			channel.addStatusChange(updates)
+			statusChanged = true
 		}
 		if channel.OtherInfo != otherInfo {
 			updates["other_info"] = channel.OtherInfo
@@ -188,10 +189,12 @@ func UpdateTaskPluginChannelLocked(channelID int, update func(channel *Channel, 
 		}
 		updates := map[string]any{
 			"key_enc":      keyEnc,
-			"status":       target.Status,
-			"other_info":   target.OtherInfo,
 			"channel_info": target.ChannelInfo,
 		}
+		if statusChanged {
+			target.addStatusChange(updates)
+		}
+		updates["other_info"] = target.OtherInfo
 		return tx.Model(&Channel{}).Where("id = ?", channelID).Updates(updates).Error
 	})
 	if err != nil {
@@ -282,7 +285,8 @@ func UpdateScheduledChannelLocked(ctx context.Context, channelID int, update fun
 			updates["key_enc"], keyChanged = keyEnc, true
 		}
 		if channel.Status != status {
-			updates["status"], statusChanged = channel.Status, true
+			channel.addStatusChange(updates)
+			statusChanged = true
 		}
 		if channel.OtherInfo != otherInfo {
 			updates["other_info"], otherChanged = channel.OtherInfo, true

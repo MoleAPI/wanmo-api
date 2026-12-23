@@ -300,7 +300,7 @@ func TestJevChannelManagement(t *testing.T) {
 			channel := createJevChannel(t, upstream.URL, "upstream-test-key", false, "")
 			if tc.override != "" {
 				channel.ParamOverride = &tc.override
-				require.NoError(t, model.DB.Save(channel).Error)
+				require.NoError(t, model.DB.Model(channel).Update("param_override", channel.ParamOverride).Error)
 			}
 			engine := gin.New()
 			// Existing admin authentication is unchanged; supply an authenticated user.

@@ -179,6 +179,9 @@ const (
 type IMSCapabilities struct {
 	APIVersion string   `json:"api_version"`
 	Features   []string `json:"features"`
+	// ChannelStatusCAS reports that the channel status route takes
+	// expected_version and operation_id.
+	ChannelStatusCAS bool `json:"channel_status_cas"`
 }
 
 type IMSGroupTier struct {
@@ -202,6 +205,8 @@ func GetIMSCapabilities(c fuego.ContextNoBody) (*dto.Response[IMSCapabilities], 
 	return dto.Ok(IMSCapabilities{
 		APIVersion: IMSAPIVersion,
 		Features:   []string{IMSFeatureAtomicOptionBatch, IMSFeatureChannelStatusRoute, IMSFeatureGroupTiers, IMSFeatureFreeTierInvariant, IMSFeatureLaneCachePricingV1, IMSFeatureModelMetadataOnlyCASV1, IMSFeatureModelMetadataEnsureV1, IMSFeatureModelMetadataDescriptionV1},
+
+		ChannelStatusCAS: true,
 	})
 }
 

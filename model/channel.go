@@ -72,6 +72,10 @@ type Channel struct {
 	// BalanceDetail is the last balance query in channel responses; see
 	// GetBalanceDetail.
 	BalanceDetail *ChannelBalanceDetail `json:"balance_detail,omitempty" gorm:"-"`
+
+	// StatusVersion goes up by one in every write that changes Status; see
+	// channel_status_version.go.
+	StatusVersion int64 `json:"status_version" gorm:"type:bigint;not null;default:0"`
 }
 
 const ChannelStatusReasonAllKeysDisabled = "All keys are disabled"
@@ -377,7 +381,10 @@ const channelOtherInfoAttempts = 5
 
 // UpdateChannelOtherInfo runs update on the stored channel and writes the
 // other_info it leaves, with the columns update returns, only while the
-// stored other_info is still the one read. When another writer, on any node,
+// stored other_info and status_version are still the ones read. A changed
+// status raises status_version and drops the status operation; an update that
+// raises it itself, to name an operation or to take over a status that stays
+// the same, decides on the operation too. When another writer, on any node,
 // changed it in between, the channel is read again and update runs on that,
 // so neither change is lost: update may run more than once and must not wait
 // on the network. It returns nil to write nothing, and written reports a
@@ -396,13 +403,22 @@ func UpdateChannelOtherInfo(channelID int, update func(channel *Channel) (map[st
 		if err := DB.First(&channel, "id = ?", channelID).Error; err != nil {
 			return false, err
 		}
-		read := channel.OtherInfo
+		read, status, version := channel.OtherInfo, channel.Status, channel.StatusVersion
 		updates, err := update(&channel)
 		if err != nil || updates == nil {
 			return false, err
 		}
+		if channel.Status != status && channel.StatusVersion == version {
+			channel.setStatusOperation("")
+			channel.StatusVersion++
+		}
+		if channel.StatusVersion != version {
+			updates["status"], updates["status_version"] = channel.Status, channel.StatusVersion
+		} else {
+			delete(updates, "status")
+		}
 		updates["other_info"] = channel.OtherInfo
-		query := DB.Model(&Channel{}).Where("id = ?", channelID)
+		query := DB.Model(&Channel{}).Where("id = ? AND status_version = ?", channelID, version)
 		if read == "" {
 			query = query.Where("(other_info IS NULL OR other_info = ?)", "")
 		} else {
@@ -415,14 +431,15 @@ func UpdateChannelOtherInfo(channelID int, update func(channel *Channel) (map[st
 		if result.RowsAffected > 0 {
 			return true, nil
 		}
-		// MySQL counts changed rows only: when other_info is still the one
-		// read, the row matched and already held every value written.
+		// MySQL counts changed rows only: when other_info and status_version are
+		// still the ones read, the row matched and already held every value
+		// written.
 		if common.UsingMainDatabase(common.DatabaseTypeMySQL) && channel.OtherInfo == read {
 			var stored Channel
-			if err := DB.Select("other_info").First(&stored, "id = ?", channelID).Error; err != nil {
+			if err := DB.Select("other_info", "status_version").First(&stored, "id = ?", channelID).Error; err != nil {
 				return false, err
 			}
-			if stored.OtherInfo == read {
+			if stored.OtherInfo == read && stored.StatusVersion == version {
 				return true, nil
 			}
 		}
@@ -664,8 +681,28 @@ func (channel *Channel) Update() error {
 			}
 		}
 	}
-	var err error
-	err = DB.Model(channel).Omit("key", "key_enc").Updates(channel).Error
+	err := DB.Transaction(func(tx *gorm.DB) error {
+		var stored Channel
+		if err := lockForUpdate(tx).Select("id", "status", "status_version", "other_info").First(&stored, "id = ?", channel.Id).Error; err != nil {
+			return err
+		}
+		// The version and the operation are the server's: an edit that changes
+		// the status, or takes over a disable, raises one and drops the other;
+		// any other keeps both.
+		if (channel.Status != 0 && channel.Status != stored.Status) || stored.isStatusTakeover(channel.Status) {
+			channel.StatusVersion = stored.StatusVersion + 1
+			if channel.OtherInfo == "" {
+				channel.OtherInfo = stored.OtherInfo
+			}
+			channel.setStatusOperation("")
+		} else {
+			channel.Status, channel.StatusVersion = 0, 0
+			if channel.OtherInfo != "" {
+				channel.setStatusOperation(stored.GetStatusOperation())
+			}
+		}
+		return tx.Model(channel).Omit("key", "key_enc").Updates(channel).Error
+	})
 	if err != nil {
 		return err
 	}
@@ -968,6 +1005,7 @@ func UpdateChannelStatus(channelId int, usingKey string, status int, reason stri
 	// each bump reloads the whole channel cache on every node.
 	bump := usingKey == "" && status != common.ChannelStatusAutoDisabled
 	automatic := isAutomaticChannelStatusChange(meta.triggerSource, usingKey)
+	byHand := usingKey == "" && meta.triggerSource == ChannelStatusTriggerManual
 	// Runs after the ability update deferred below.
 	defer func() {
 		if changed && bump {
@@ -1012,7 +1050,8 @@ func UpdateChannelStatus(channelId int, usingKey string, status int, reason stri
 			}
 		} else {
 			// 如果缓存渠道存在，且状态已是目标状态，直接返回
-			if channelCache.Status == status {
+			// Only the stored row tells whether a disable by hand takes over.
+			if channelCache.Status == status && !(byHand && status == common.ChannelStatusManuallyDisabled) {
 				return false
 			}
 			CacheUpdateChannelStatus(channelId, status)
@@ -1058,12 +1097,16 @@ func UpdateChannelStatus(channelId int, usingKey string, status int, reason stri
 		overridesKeyExhaustion := channel.ChannelInfo.IsMultiKey && usingKey == "" &&
 			status == common.ChannelStatusManuallyDisabled && reason != ChannelStatusReasonAllKeysDisabled &&
 			channel.GetOtherInfo()["status_reason"] == ChannelStatusReasonAllKeysDisabled
-		if channel.Status == status && !overridesKeyExhaustion {
+		if channel.Status == status && !overridesKeyExhaustion && !(byHand && channel.isStatusTakeover(status)) {
 			alreadyInStatus = true
 			return nil, nil
 		}
 
 		fromStatus = channel.Status
+		if channel.Status == status {
+			channel.setStatusOperation("")
+			channel.StatusVersion++ // the operator takes over the disable
+		}
 		if channel.ChannelInfo.IsMultiKey {
 			beforeStatus := channel.Status
 			if !handlerMultiKeyUpdate(channel, usingKey, status, reason, meta.triggerSource) {
@@ -1080,7 +1123,7 @@ func UpdateChannelStatus(channelId int, usingKey string, status int, reason stri
 			info["status_time"] = common.GetTimestamp()
 			channel.SetOtherInfo(info)
 			channel.Status = status
-			statusChanged = true
+			statusChanged = fromStatus != status
 			shouldUpdateAbilities = true
 		}
 		diagChannel = channel
@@ -1127,36 +1170,11 @@ func channelPluginHasHook(ch *Channel, hook string) bool {
 }
 
 func EnableChannelByTag(tag string) error {
-	err := DB.Model(&Channel{}).Where("tag = ?", tag).Update("status", common.ChannelStatusEnabled).Error
-	if err != nil {
-		return err
-	}
-	defer BumpSyncTopic(SyncTopicChannels)
-	err = UpdateAbilityStatusByTag(tag, true)
-	return err
+	return setChannelStatusByTag(tag, common.ChannelStatusEnabled)
 }
 
 func DisableChannelByTag(tag string) error {
-	// Explicit tag-level disable also cancels automatic restoration for
-	// channels that were already disabled because all keys were unavailable.
-	var channels []Channel
-	if err := DB.Where("tag = ?", tag).Find(&channels).Error; err != nil {
-		return err
-	}
-	for _, channel := range channels {
-		if channel.ChannelInfo.IsMultiKey && channel.GetOtherInfo()["status_reason"] == ChannelStatusReasonAllKeysDisabled {
-			if !UpdateChannelStatus(channel.Id, "", common.ChannelStatusManuallyDisabled, "manual tag operation") {
-				return fmt.Errorf("failed to disable channel #%d by tag", channel.Id)
-			}
-		}
-	}
-	err := DB.Model(&Channel{}).Where("tag = ?", tag).Update("status", common.ChannelStatusManuallyDisabled).Error
-	if err != nil {
-		return err
-	}
-	defer BumpSyncTopic(SyncTopicChannels)
-	err = UpdateAbilityStatusByTag(tag, false)
-	return err
+	return setChannelStatusByTag(tag, common.ChannelStatusManuallyDisabled)
 }
 
 func EditChannelByTag(tag string, newTag *string, modelMapping *string, models *string, group *string, priority *int64, weight *uint, paramOverride *string, headerOverride *string) error {

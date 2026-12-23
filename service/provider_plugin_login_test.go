@@ -79,7 +79,7 @@ func (f loginFixture) start(t *testing.T) PluginLoginResult {
 func TestPluginLoginRedirect(t *testing.T) {
 	f := newLoginFixture(t, "login-redirect", "redirect")
 	PluginLoginNeededStatus(f.channel)
-	require.NoError(t, model.DB.Model(f.channel).Updates(map[string]any{"status": f.channel.Status, "other_info": f.channel.OtherInfo}).Error)
+	require.NoError(t, model.DB.Model(f.channel).Updates(map[string]any{"status": f.channel.Status, "status_version": 1, "other_info": f.channel.OtherInfo}).Error)
 
 	started := f.start(t)
 
@@ -656,7 +656,7 @@ func TestPluginLoginAddAccountKeepsAKeyThatNeedsLoginDisabled(t *testing.T) {
 	line := credentialLine(t, jsplugin.Credential{Plugin: "login-add-relogin", Data: json.RawMessage(`{}`), AccountID: "acct-a", NeedsLogin: true})
 	channel := createProviderChannel(t, "login-add-relogin", "https://vendor.example", line, false)
 	channel.SetOtherInfo(map[string]any{"status_reason": model.ChannelStatusReasonPluginNeedsLogin})
-	require.NoError(t, model.DB.Model(&model.Channel{}).Where("id = ?", channel.Id).Updates(map[string]any{"status": common.ChannelStatusAutoDisabled, "other_info": channel.OtherInfo}).Error)
+	require.NoError(t, model.DB.Model(&model.Channel{}).Where("id = ?", channel.Id).Updates(map[string]any{"status": common.ChannelStatusAutoDisabled, "status_version": 1, "other_info": channel.OtherInfo}).Error)
 
 	_, err := StorePluginLoginCredential(channel.Id, "login-add-relogin", nil, true, jsplugin.CredentialResult{Credential: json.RawMessage(`{}`), AccountID: "acct-b"})
 
@@ -686,7 +686,7 @@ func TestPluginLoginEnablesOnlyWhatTheHostDisabled(t *testing.T) {
 			f := newLoginFixture(t, "login-enable", "redirect")
 			f.channel.Status = tc.status
 			f.channel.SetOtherInfo(map[string]any{"status_reason": tc.reason})
-			require.NoError(t, model.DB.Model(&model.Channel{}).Where("id = ?", f.channel.Id).Updates(map[string]any{"status": tc.status, "other_info": f.channel.OtherInfo}).Error)
+			require.NoError(t, model.DB.Model(&model.Channel{}).Where("id = ?", f.channel.Id).Updates(map[string]any{"status": tc.status, "status_version": 1, "other_info": f.channel.OtherInfo}).Error)
 			require.NoError(t, model.UpdateAbilityStatus(f.channel.Id, false))
 
 			_, err := StorePluginLoginCredential(f.channel.Id, "login-enable", nil, false, jsplugin.CredentialResult{Credential: json.RawMessage(`{}`)})
@@ -698,6 +698,11 @@ func TestPluginLoginEnablesOnlyWhatTheHostDisabled(t *testing.T) {
 				want = common.ChannelStatusEnabled
 			}
 			assert.Equal(t, want, after.Status)
+			wantVersion := int64(1)
+			if tc.enabled {
+				wantVersion = 2
+			}
+			assert.Equal(t, wantVersion, after.StatusVersion)
 			var enabledAbilities int64
 			require.NoError(t, model.DB.Model(&model.Ability{}).Where("channel_id = ? AND enabled = ?", f.channel.Id, true).Count(&enabledAbilities).Error)
 			assert.Equal(t, tc.enabled, enabledAbilities > 0)

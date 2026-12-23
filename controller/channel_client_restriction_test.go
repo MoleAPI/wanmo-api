@@ -280,7 +280,7 @@ func TestPricingGroupClientRestrictionsAggregation(t *testing.T) {
 	chC1.SetSetting(relaydto.ChannelSettings{AllowedClients: []string{"gemini_cli"}, RequireStream: false})
 	require.NoError(t, model.DB.Model(chC1).Update("setting", chC1.Setting).Error)
 	chC2 := modelHealthChannel(t, "lane-c2", modelName, "s03-agg", "https://c2.example.com")
-	require.NoError(t, model.DB.Model(chC2).Update("status", common.ChannelStatusManuallyDisabled).Error)
+	require.NoError(t, model.DB.Model(chC2).Updates(map[string]any{"status": common.ChannelStatusManuallyDisabled, "status_version": 1}).Error)
 
 	// Group D: restricted, NOT in UserUsableGroups -> must not leak
 	chD1 := modelHealthChannel(t, "lane-d1", modelName, "s04-hidden", "https://d1.example.com")

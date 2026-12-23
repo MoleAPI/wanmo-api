@@ -3,8 +3,9 @@ package dto
 // --- Topup response types ---
 
 type StripePayLinkData struct {
-	TradeNo string `json:"trade_no"`
-	PayLink string `json:"pay_link"`
+	ClientSecret string `json:"client_secret,omitempty"`
+	TradeNo      string `json:"trade_no"`
+	PayLink      string `json:"pay_link"`
 }
 
 type CreemPayData struct {
@@ -85,6 +86,7 @@ type AmountRequest struct {
 
 // StripePayRequest represents a payment request for Stripe checkout.
 type StripePayRequest struct {
+	Embedded bool `json:"embedded,omitempty"`
 	// Amount is the quantity of units to purchase.
 	Amount int64 `json:"amount"`
 	// PaymentMethod specifies the payment method (e.g., "stripe").

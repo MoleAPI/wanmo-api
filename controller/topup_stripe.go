@@ -77,6 +77,12 @@ func RequestStripePay(c fuego.ContextWithBody[dto.StripePayRequest]) (*dto.Respo
 	if err != nil {
 		return dto.Fail[dto.StripePayLinkData]("Invalid parameters")
 	}
+	if req.Embedded {
+		setAuthNoStore(ginCtx)
+		if !stripeEmbeddedEnabled() {
+			return dto.Fail[dto.StripePayLinkData]("Stripe checkout is unavailable")
+		}
+	}
 	if req.PaymentMethod != PaymentMethodStripe {
 		return dto.Fail[dto.StripePayLinkData]("Payment channel is not supported")
 	}
@@ -132,6 +138,9 @@ func RequestStripePay(c fuego.ContextWithBody[dto.StripePayRequest]) (*dto.Respo
 	if err != nil {
 		return dto.Fail[dto.StripePayLinkData]("Failed to create order")
 	}
+	if req.Embedded {
+		return dto.Ok(dto.StripePayLinkData{ClientSecret: checkout.ClientSecret, TradeNo: referenceId})
+	}
 	return dto.Ok(dto.StripePayLinkData{PayLink: checkout.URL, TradeNo: referenceId})
 }
 
@@ -157,8 +166,9 @@ func stripeTopUpOrder(id int, referenceId string, credit int64, currency stripe.
 }
 
 func startStripeCheckout(c *gin.Context, order *model.TopUp, req dto.StripePayRequest, customer, email string, price *stripe.Price, subtotal int64) (*stripe.CheckoutSession, error) {
-	checkout, err := genStripeLink(c, order.TradeNo, customer, email, price, subtotal, order.CheckoutMode == "payment_promo", req.SuccessURL, req.CancelURL)
-	if err != nil || checkout == nil || checkout.ID == "" || checkout.URL == "" || checkout.Currency != price.Currency || checkout.AmountSubtotal != subtotal {
+	embedded := req.Embedded
+	checkout, err := genStripeLink(c, order.TradeNo, customer, email, price, subtotal, order.CheckoutMode == "payment_promo", req.SuccessURL, req.CancelURL, embedded)
+	if err != nil || checkout == nil || checkout.ID == "" || (embedded && checkout.ClientSecret == "") || (!embedded && checkout.URL == "") || checkout.Currency != price.Currency || checkout.AmountSubtotal != subtotal {
 		logger.LogWarn(c.Request.Context(), fmt.Sprintf("Stripe checkout creation failed trade_no=%s", order.TradeNo))
 		return nil, errors.New("failed to start payment")
 	}
@@ -206,6 +216,12 @@ func StripeWebhook(c *gin.Context) {
 				c.Status(http.StatusServiceUnavailable)
 				return
 			}
+		}
+	case stripe.EventTypeInvoicePaid, stripe.EventTypeCustomerSubscriptionDeleted:
+		if err := stripeSubscriptionEvent(event); err != nil {
+			logger.LogError(ctx, fmt.Sprintf("Stripe subscription event %s failed: %v", event.ID, err))
+			c.Status(http.StatusServiceUnavailable)
+			return
 		}
 	case stripe.EventTypeCheckoutSessionExpired:
 		sessionExpired(ctx, event)
@@ -458,7 +474,10 @@ func fulfillStripeOrder(ctx context.Context, event stripe.Event, callerIP string
 			return nil
 		}
 		payload := map[string]any{"checkout_session": checkout.ID, "amount_total": checkout.AmountTotal, "currency": checkout.Currency}
-		if err := model.CompleteSubscriptionOrder(ref, common.GetJsonString(payload), model.PaymentProviderStripe, ""); err != nil {
+		if checkout.Subscription == nil {
+			return errors.New("missing Stripe subscription")
+		}
+		if err := model.CompleteStripeSubscription(ref, common.GetJsonString(payload), checkout.Subscription.ID, customerID); err != nil {
 			return err
 		}
 		persistStripeInvoiceUrl(ctx, event, ref)
@@ -561,7 +580,7 @@ func sessionExpired(ctx context.Context, event stripe.Event) {
 }
 
 // genStripeLink generates a Stripe Checkout session URL for payment.
-func genStripeLink(c *gin.Context, referenceId string, customerId string, email string, price *stripe.Price, subtotal int64, promotions bool, successURL string, cancelURL string) (*stripe.CheckoutSession, error) {
+func genStripeLink(c *gin.Context, referenceId string, customerId string, email string, price *stripe.Price, subtotal int64, promotions bool, successURL, cancelURL string, embedded bool) (*stripe.CheckoutSession, error) {
 	if !strings.HasPrefix(setting.StripeApiSecret, "sk_") && !strings.HasPrefix(setting.StripeApiSecret, "rk_") {
 		return nil, fmt.Errorf("invalid Stripe API key")
 	}
@@ -596,6 +615,11 @@ func genStripeLink(c *gin.Context, referenceId string, customerId string, email 
 		InvoiceCreation: &stripe.CheckoutSessionInvoiceCreationParams{
 			Enabled: stripe.Bool(true),
 		},
+	}
+
+	if embedded {
+		params.UIMode = stripe.String(string(stripe.CheckoutSessionUIModeEmbedded))
+		params.ReturnURL, params.SuccessURL, params.CancelURL = params.SuccessURL, nil, nil
 	}
 
 	if setting.StripeRequest3DS && !setting.StripeManagedPayments {

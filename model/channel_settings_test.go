@@ -164,7 +164,7 @@ func TestInferencePresetSettingsAndDatabaseRoundTrip(t *testing.T) {
 					settings := dto.ChannelOtherSettings{AdvancedCustom: &dto.AdvancedCustomConfig{Routes: []dto.AdvancedCustomRoute{{IncomingPath: "/v1/chat/completions", UpstreamPath: "/custom/chat", Models: []string{"allowed"}, Auth: &dto.AdvancedCustomRouteAuth{Type: "none"}}}}}
 					channel.SetOtherSettings(settings)
 					require.NoError(t, channel.ValidateSettings())
-					require.NoError(t, table.Save(channel).Error)
+					require.NoError(t, table.Where("id = ?", channel.Id).Update("settings", channel.OtherSettings).Error)
 					for range 2 {
 						var loaded Channel
 						require.NoError(t, table.First(&loaded, channel.Id).Error)

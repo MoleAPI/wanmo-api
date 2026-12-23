@@ -47,6 +47,9 @@ func createGuestCheckout(c *gin.Context, req guestPayRequest) gin.H {
 		(req.CancelURL != "" && common.ValidateRedirectURL(req.CancelURL) != nil) {
 		return nil
 	}
+	if req.Embedded && !stripeEmbeddedEnabled() {
+		return nil
+	}
 	credit, err := stripeTopUpCredit(req.Amount)
 	if err != nil {
 		return nil
@@ -119,6 +122,9 @@ func createGuestCheckout(c *gin.Context, req guestPayRequest) gin.H {
 	bound := model.DB.Model(order).Where("status = ?", common.TopUpStatusPending).Update("checkout_id", checkout.ID)
 	if bound.Error != nil || bound.RowsAffected != 1 {
 		return nil
+	}
+	if req.Embedded {
+		return gin.H{"trade_no": order.TradeNo, "client_secret": checkout.ClientSecret, "claim_token": token}
 	}
 	return gin.H{"trade_no": order.TradeNo, "pay_link": checkout.URL, "claim_token": token}
 }

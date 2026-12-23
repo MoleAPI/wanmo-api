@@ -34,6 +34,7 @@ type SubscriptionActionData struct {
 
 // SubscriptionStripePayRequest is the request body for POST /api/subscription/stripe/pay.
 type SubscriptionStripePayRequest struct {
+	Embedded   bool   `json:"embedded,omitempty"`
 	PlanId     int    `json:"plan_id"`
 	SuccessURL string `json:"success_url,omitempty"`
 	CancelURL  string `json:"cancel_url,omitempty"`

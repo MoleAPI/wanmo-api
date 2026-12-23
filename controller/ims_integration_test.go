@@ -276,7 +276,7 @@ func setupIMSIntegrationTest(t *testing.T, options map[string]string) (*gorm.DB,
 	t.Setenv("SQL_DSN", os.Getenv("TEST_CHANNEL_SQL_DSN"))
 	t.Setenv("LOG_SQL_DSN", "")
 	common.IsMasterNode, common.MemoryCacheEnabled, common.RedisEnabled = false, false, false
-	common.SQLitePath = filepath.Join(t.TempDir(), "ims.db")
+	common.SQLitePath = filepath.Join(t.TempDir(), "ims.db") + "?_pragma=busy_timeout(30000)&_pragma=journal_mode(WAL)&_txlock=immediate"
 	require.NoError(t, model.InitDB())
 	database := model.DB
 	sqlDB, err := database.DB()
@@ -284,7 +284,7 @@ func setupIMSIntegrationTest(t *testing.T, options map[string]string) (*gorm.DB,
 	t.Cleanup(func() { require.NoError(t, sqlDB.Close()) })
 	model.LOG_DB = database
 	common.SetLogDatabaseType(common.MainDatabaseType())
-	require.NoError(t, database.AutoMigrate(&model.Channel{}, &model.Ability{}, &model.User{}, &model.Log{}, &model.AuditLog{}, &model.Model{}, &model.Vendor{}, &model.Option{}, &model.SystemTask{}, &model.PerfMetric{}, &model.ModelStatusComponent{}))
+	require.NoError(t, database.AutoMigrate(&model.Channel{}, &model.Ability{}, &model.User{}, &model.Log{}, &model.AuditLog{}, &model.Model{}, &model.Vendor{}, &model.Option{}, &model.SystemTask{}, &model.PerfMetric{}, &model.ModelStatusComponent{}, &model.ChannelDiagnostic{}))
 	for _, table := range []string{"abilities", "channels", "audit_logs", "models", "vendors"} {
 		require.NoError(t, database.Exec("DELETE FROM "+table).Error)
 	}
@@ -303,7 +303,7 @@ func setupIMSIntegrationTest(t *testing.T, options map[string]string) (*gorm.DB,
 		c.Set("role", admin.Role)
 		c.Next()
 	})
-	engine.POST("/api/channel/:id/status", fuegoWithBody(SetChannelStatus))
+	dto.PostB(dto.NewRouter(nil, engine.Group("/api/channel"), "Channel"), "/:id/status", SetChannelStatus)
 	engine.PUT("/api/channel/", fuegoWithBody(UpdateChannel))
 	engine.GET("/api/ims/v1/capabilities", fuegoNoBody(GetIMSCapabilities))
 	engine.GET("/api/ims/v1/group-tiers", fuegoNoBody(GetIMSGroupTiers))
@@ -437,6 +437,8 @@ func TestIMSGroupTiersContract(t *testing.T) {
 	assert.Equal(t, map[string]any{"success": true, "message": "", "data": map[string]any{
 		"api_version": "1",
 		"features":    []any{"atomic_option_batch", "channel_status_route", "group_tiers", "free_tier_invariant", "lane_cache_pricing_v1", "model_metadata_only_cas_v1", "model_metadata_ensure_v1", "model_metadata_description_v1"},
+
+		"channel_status_cas": true,
 	}}, capabilities)
 
 	response := serveIMSRequest(t, engine, http.MethodGet, "/api/ims/v1/group-tiers", nil)

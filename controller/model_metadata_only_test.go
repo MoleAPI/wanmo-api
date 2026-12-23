@@ -713,7 +713,7 @@ func TestModelMetadataEnsureEligibilityAndStrictContract(t *testing.T) {
 	}
 	// A stale enabled ability alone cannot make a disabled channel eligible.
 	channel := addMetadataPublicChannel(t, db, "gpt-stale-ability", "default", common.ChannelStatusEnabled)
-	require.NoError(t, db.Model(&model.Channel{}).Where("id = ?", channel.Id).Update("status", common.ChannelStatusManuallyDisabled).Error)
+	require.NoError(t, db.Model(&model.Channel{}).Where("id = ?", channel.Id).Updates(map[string]any{"status": common.ChannelStatusManuallyDisabled, "status_version": 1}).Error)
 	response := metadataEnsureRequest(engine, metadataEnsureBody(t, channel.Models, []string{}, map[string]any{}), "")
 	assert.Equal(t, 404, response.Code)
 	assert.Contains(t, response.Body.String(), "MODEL_METADATA_NOT_FOUND")

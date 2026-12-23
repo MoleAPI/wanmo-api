@@ -73,6 +73,13 @@ func (channel *Channel) setStatusOperation(operation string) {
 	channel.SetOtherInfo(info)
 }
 
+// isStatusTakeover reports that a request by hand for status would keep the
+// stored disable of a conditional write. It counts as a change, so that the
+// writer of the disable cannot lift it anymore.
+func (channel *Channel) isStatusTakeover(status int) bool {
+	return status == common.ChannelStatusManuallyDisabled && channel.Status == status && channel.GetStatusOperation() != ""
+}
+
 // addStatusChange puts the changed status of a channel whose row is locked
 // into updates. Call it before comparing OtherInfo with the stored one.
 func (channel *Channel) addStatusChange(updates map[string]any) {
@@ -113,6 +120,7 @@ func SetChannelStatusAtVersion(channelID, status int, reason string, expectedVer
 		channel.SetOtherInfo(info)
 		channel.setStatusOperation(operationID)
 		channel.Status = status
+		channel.StatusVersion++
 		return map[string]any{"status": status}, nil
 	})
 	if err != nil {

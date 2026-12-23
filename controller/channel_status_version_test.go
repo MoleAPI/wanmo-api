@@ -23,7 +23,8 @@ import (
 const versionTestReason = "manual:before"
 
 // newVersionedChannel stores a channel at status_version 5 whose last status
-// change was a conditional write named op-before.
+// change was a conditional write named op-before. A channel that brings the key
+// status_operation_id is stored without one, as after a change by hand.
 func newVersionedChannel(t *testing.T, channel model.Channel) *model.Channel {
 	t.Helper()
 	channel.Name, channel.Type, channel.Models, channel.Group = t.Name(), max(channel.Type, 1), "version-model", "default"
@@ -34,7 +35,12 @@ func newVersionedChannel(t *testing.T, channel model.Channel) *model.Channel {
 	if info["status_reason"] == nil {
 		info["status_reason"] = versionTestReason
 	}
-	info["status_operation_id"], info["source"] = "op-before", "kept"
+	info["source"] = "kept"
+	if _, ok := info["status_operation_id"]; !ok {
+		info["status_operation_id"] = "op-before"
+	} else {
+		delete(info, "status_operation_id")
+	}
 	channel.SetOtherInfo(info)
 	require.NoError(t, channel.Insert())
 	t.Cleanup(func() { require.NoError(t, channel.Delete()) })
@@ -74,6 +80,8 @@ func postChannelStatus(t *testing.T, engine *gin.Engine, id int, body map[string
 // while the database still holds that version, whatever this node has cached.
 func TestSetChannelStatusAtExpectedVersion(t *testing.T) {
 	database, engine, admin := setupIMSIntegrationTest(t, nil)
+	require.NoError(t, database.Model(admin).Update("role", common.RoleRootUser).Error)
+	admin.Role = common.RoleRootUser
 	const enabled, disabled = common.ChannelStatusEnabled, common.ChannelStatusManuallyDisabled
 	for _, cacheEnabled := range []bool{false, true} {
 		t.Run("cache="+strconv.FormatBool(cacheEnabled), func(t *testing.T) {
@@ -145,6 +153,31 @@ func TestSetChannelStatusAtExpectedVersion(t *testing.T) {
 			})
 		})
 	}
+
+	t.Run("a disable by hand takes over from the sync client", func(t *testing.T) {
+		for name, disable := range map[string]func(id int){
+			"status route": func(id int) { postChannelStatus(t, engine, id, map[string]any{"status": disabled}) },
+			"edit": func(id int) {
+				response := serveIMSRequest(t, engine, http.MethodPut, "/api/channel/", map[string]any{"id": id, "status": disabled})
+				require.Equal(t, true, response["success"], response)
+			},
+		} {
+			for _, cacheEnabled := range []bool{false, true} {
+				common.MemoryCacheEnabled = cacheEnabled
+				channel := newVersionedChannel(t, model.Channel{Status: enabled})
+				code, _ := postChannelStatus(t, engine, channel.Id, map[string]any{"status": disabled, "expected_version": 5, "operation_id": "op-sync"})
+				require.Equal(t, http.StatusOK, code)
+
+				disable(channel.Id)
+
+				code, response := postChannelStatus(t, engine, channel.Id, map[string]any{"status": enabled, "expected_version": 6, "operation_id": "op-reopen"})
+				assert.Equal(t, http.StatusConflict, code, name)
+				assert.Equal(t, map[string]any{"id": float64(channel.Id), "status": float64(disabled), "status_version": float64(7)}, response["data"], name)
+				assert.Equal(t, disabled, storedVersionedChannel(t, channel.Id).Status, name)
+				assert.Zero(t, enabledAbilityCount(t, channel.Id), name)
+			}
+		}
+	})
 
 	t.Run("the database decides, not a stale cache", func(t *testing.T) {
 		common.MemoryCacheEnabled = true
@@ -282,6 +315,12 @@ func TestEveryChannelStatusPathRaisesTheVersion(t *testing.T) {
 			require.Equal(t, true, response["success"], response)
 		}
 	}
+	consoleStatus := func(status int) func(*testing.T, *model.Channel) {
+		return func(t *testing.T, channel *model.Channel) {
+			response := serveIMSRequest(t, engine, http.MethodPut, "/api/channel/", map[string]any{"id": channel.Id, "status": status})
+			require.Equal(t, true, response["success"], response)
+		}
+	}
 	update := func(usingKey string, status int, trigger string) func(*testing.T, *model.Channel) {
 		return func(t *testing.T, channel *model.Channel) {
 			model.UpdateChannelStatus(channel.Id, usingKey, status, "changed", model.WithChannelStatusTrigger(trigger))
@@ -325,10 +364,13 @@ func TestEveryChannelStatusPathRaisesTheVersion(t *testing.T) {
 		run        func(t *testing.T, channel *model.Channel)
 		wantStatus int
 		unchanged  bool
+		byHand     bool // the stored status names no operation
 	}{
 		{name: "status route disables", status: enabled, run: status(manual), wantStatus: manual},
 		{name: "status route enables", status: manual, run: status(enabled), wantStatus: enabled},
-		{name: "status route repeats", status: manual, run: status(manual), wantStatus: manual, unchanged: true},
+		{name: "status route takes over a disable of a sync client", status: manual, run: status(manual), wantStatus: manual},
+		{name: "status route repeats a disable by hand", status: manual, byHand: true, run: status(manual), wantStatus: manual, unchanged: true},
+		{name: "status route repeats an enable", status: enabled, run: status(enabled), wantStatus: enabled, unchanged: true},
 		{name: "status route takes over key exhaustion", status: manual, multiKey: true, reason: exhausted, run: status(manual), wantStatus: manual},
 		{name: "tag disable", status: enabled, run: tagged(false), wantStatus: manual},
 		{name: "tag disable of a disabled channel", status: manual, run: tagged(false), wantStatus: manual},
@@ -341,6 +383,13 @@ func TestEveryChannelStatusPathRaisesTheVersion(t *testing.T) {
 			delete(body, "other_info")
 		}), wantStatus: manual},
 		{name: "edit with the same status", status: enabled, run: edit(func(body map[string]any) { body["priority"] = 3 }), wantStatus: enabled, unchanged: true},
+		{name: "edit takes over a disable of a sync client", status: manual, run: edit(func(map[string]any) {}), wantStatus: manual},
+		// The body the console sends for each channel of a batch disable.
+		{name: "console disable takes over a disable of a sync client", status: manual, run: consoleStatus(manual), wantStatus: manual},
+		{name: "console disable repeats a disable by hand", status: manual, byHand: true, run: consoleStatus(manual), wantStatus: manual, unchanged: true},
+		{name: "console disable", status: enabled, run: consoleStatus(manual), wantStatus: manual},
+		{name: "system disable of a disabled channel", status: manual, run: update("", manual, ""), wantStatus: manual, unchanged: true},
+		{name: "live request disable of a disabled channel", status: manual, run: update("", manual, model.ChannelStatusTriggerLiveRequest), wantStatus: manual, unchanged: true},
 		{name: "edit without a status", status: manual, run: edit(func(body map[string]any) { delete(body, "status") }), wantStatus: manual, unchanged: true},
 		{name: "automatic disable", status: enabled, run: update("key-one", auto, model.ChannelStatusTriggerLiveRequest), wantStatus: auto},
 		{name: "automatic disable repeats", status: auto, run: update("key-one", auto, model.ChannelStatusTriggerLiveRequest), wantStatus: auto, unchanged: true},
@@ -387,6 +436,11 @@ func TestEveryChannelStatusPathRaisesTheVersion(t *testing.T) {
 				if tc.reason != "" {
 					channel.SetOtherInfo(map[string]any{"status_reason": tc.reason})
 				}
+				operation := any("op-before")
+				if tc.byHand {
+					operation = nil
+					channel.SetOtherInfo(map[string]any{"status_operation_id": ""})
+				}
 				before := newVersionedChannel(t, channel)
 
 				tc.run(t, before)
@@ -397,7 +451,7 @@ func TestEveryChannelStatusPathRaisesTheVersion(t *testing.T) {
 				assert.Equal(t, "kept", info["source"])
 				if tc.unchanged {
 					assert.Equal(t, int64(5), after.StatusVersion)
-					assert.Equal(t, "op-before", info["status_operation_id"])
+					assert.Equal(t, operation, info["status_operation_id"])
 				} else {
 					assert.Equal(t, int64(6), after.StatusVersion)
 					assert.NotContains(t, info, "status_operation_id")

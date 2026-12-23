@@ -588,7 +588,7 @@ func TestStripeSubscriptionCheckoutReturns(t *testing.T) {
 		return result
 	}
 	require.False(t, run().Success)
-	setting.StripeApiSecret = "sk_test_" + "fixture"
+	setting.StripeApiSecret = "rk_" + "live_" + "fixture"
 	res := run()
 	require.True(t, res.Success, res.Message)
 	assert.Equal(t, "fixture", res.Data.ClientSecret)
@@ -622,7 +622,10 @@ func TestStripeTenThousandDollarCheckout(t *testing.T) {
 			if req.URL.Path == "/v1/checkout/sessions" {
 				require.NoError(t, req.ParseForm())
 				assert.Equal(t, "1000000", req.PostForm.Get("line_items[0][price_data][unit_amount]"))
-				body = `{"id":"checkout","object":"checkout.session","url":"https://checkout.example/pay","currency":"usd","amount_subtotal":1000000}`
+				assert.Equal(t, "embedded", req.PostForm.Get("ui_mode"))
+				assert.NotEmpty(t, req.PostForm.Get("return_url"))
+				assert.False(t, req.PostForm.Has("success_url") || req.PostForm.Has("cancel_url"))
+				body = `{"id":"checkout","object":"checkout.session","client_secret":"fixture","currency":"usd","amount_subtotal":1000000}`
 			}
 			return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}, nil
 		})},
@@ -630,7 +633,7 @@ func TestStripeTenThousandDollarCheckout(t *testing.T) {
 	testPaymentDatabaseMatrix(t, func(t *testing.T) {
 		user := model.User{Username: "large-stripe", Group: "default", CreatedAt: common.GetTimestamp() - 172800}
 		require.NoError(t, model.DB.Create(&user).Error)
-		ctx := fuego.NewMockContext[dto.StripePayRequest, any](dto.StripePayRequest{Amount: 10000, PaymentMethod: model.PaymentMethodStripe}, nil)
+		ctx := fuego.NewMockContext[dto.StripePayRequest, any](dto.StripePayRequest{Embedded: true, Amount: 10000, PaymentMethod: model.PaymentMethodStripe}, nil)
 		ginCtx, _ := gin.CreateTestContext(httptest.NewRecorder())
 		ginCtx.Set("id", user.Id)
 		ginCtx.Request = httptest.NewRequest(http.MethodPost, "/api/user/stripe/pay", nil)
@@ -643,6 +646,8 @@ func TestStripeTenThousandDollarCheckout(t *testing.T) {
 		require.NoError(t, model.DB.First(&order, "user_id = ?", user.Id).Error)
 		require.NotEmpty(t, result.Data.TradeNo)
 		assert.Equal(t, order.TradeNo, result.Data.TradeNo)
+		assert.Equal(t, "fixture", result.Data.ClientSecret)
+		assert.Empty(t, result.Data.PayLink)
 		assert.EqualValues(t, 10000, order.Amount)
 		assert.Equal(t, 0.1, order.PublicBonusRate)
 		require.NoError(t, model.Recharge(order.TradeNo, "customer", "", nil))

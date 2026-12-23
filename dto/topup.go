@@ -86,6 +86,7 @@ type AmountRequest struct {
 
 // StripePayRequest represents a payment request for Stripe checkout.
 type StripePayRequest struct {
+	Embedded bool `json:"embedded,omitempty"`
 	// Amount is the quantity of units to purchase.
 	Amount int64 `json:"amount"`
 	// PaymentMethod specifies the payment method (e.g., "stripe").

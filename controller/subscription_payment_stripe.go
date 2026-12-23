@@ -38,8 +38,13 @@ func applyStripeManagedPayments(params *stripe.CheckoutSessionParams) {
 	params.Headers.Set("Stripe-Version", stripeManagedPaymentsAPIVersion)
 }
 
-func stripeSandbox() bool {
-	return strings.HasPrefix(setting.StripeApiSecret, "rk_test_") || strings.HasPrefix(setting.StripeApiSecret, "sk_test_")
+func stripeEmbeddedEnabled() bool {
+	for _, prefix := range []string{"rk_test_", "sk_test_", "rk_live_", "sk_live_"} {
+		if strings.HasPrefix(setting.StripeApiSecret, prefix) && len(setting.StripeApiSecret) > len(prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 func SubscriptionRequestStripePay(c fuego.ContextWithBody[dto.SubscriptionStripePayRequest]) (*dto.Response[dto.StripePayLinkData], error) {
@@ -52,8 +57,8 @@ func SubscriptionRequestStripePay(c fuego.ContextWithBody[dto.SubscriptionStripe
 		return dto.Fail[dto.StripePayLinkData]("Invalid parameters")
 	}
 
-	if req.Embedded && !stripeSandbox() {
-		return dto.Fail[dto.StripePayLinkData]("Embedded subscriptions require sandbox mode")
+	if req.Embedded && !stripeEmbeddedEnabled() {
+		return dto.Fail[dto.StripePayLinkData]("Stripe checkout is unavailable")
 	}
 	if req.SuccessURL != "" && common.ValidateRedirectURL(req.SuccessURL) != nil {
 		return dto.Fail[dto.StripePayLinkData]("Success redirect URL is not in the trusted domain list")

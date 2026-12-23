@@ -77,6 +77,12 @@ func RequestStripePay(c fuego.ContextWithBody[dto.StripePayRequest]) (*dto.Respo
 	if err != nil {
 		return dto.Fail[dto.StripePayLinkData]("Invalid parameters")
 	}
+	if req.Embedded {
+		setAuthNoStore(ginCtx)
+		if !stripeEmbeddedEnabled() {
+			return dto.Fail[dto.StripePayLinkData]("Stripe checkout is unavailable")
+		}
+	}
 	if req.PaymentMethod != PaymentMethodStripe {
 		return dto.Fail[dto.StripePayLinkData]("Payment channel is not supported")
 	}
@@ -124,13 +130,16 @@ func RequestStripePay(c fuego.ContextWithBody[dto.StripePayRequest]) (*dto.Respo
 		return dto.Fail[dto.StripePayLinkData](err.Error())
 	}
 	topUp := stripeTopUpOrder(id, referenceId, credit, price.Currency, subtotal)
-	checkout, err := startStripeCheckout(ginCtx, topUp, req, user.StripeCustomer, user.Email, price, subtotal, false)
+	checkout, err := startStripeCheckout(ginCtx, topUp, req, user.StripeCustomer, user.Email, price, subtotal)
 	if err != nil {
 		return dto.Fail[dto.StripePayLinkData]("Failed to start payment")
 	}
 	err = topUp.Insert()
 	if err != nil {
 		return dto.Fail[dto.StripePayLinkData]("Failed to create order")
+	}
+	if req.Embedded {
+		return dto.Ok(dto.StripePayLinkData{ClientSecret: checkout.ClientSecret, TradeNo: referenceId})
 	}
 	return dto.Ok(dto.StripePayLinkData{PayLink: checkout.URL, TradeNo: referenceId})
 }
@@ -156,7 +165,8 @@ func stripeTopUpOrder(id int, referenceId string, credit int64, currency stripe.
 	}
 }
 
-func startStripeCheckout(c *gin.Context, order *model.TopUp, req dto.StripePayRequest, customer, email string, price *stripe.Price, subtotal int64, embedded bool) (*stripe.CheckoutSession, error) {
+func startStripeCheckout(c *gin.Context, order *model.TopUp, req dto.StripePayRequest, customer, email string, price *stripe.Price, subtotal int64) (*stripe.CheckoutSession, error) {
+	embedded := req.Embedded
 	checkout, err := genStripeLink(c, order.TradeNo, customer, email, price, subtotal, order.CheckoutMode == "payment_promo", req.SuccessURL, req.CancelURL, embedded)
 	if err != nil || checkout == nil || checkout.ID == "" || (embedded && checkout.ClientSecret == "") || (!embedded && checkout.URL == "") || checkout.Currency != price.Currency || checkout.AmountSubtotal != subtotal {
 		logger.LogWarn(c.Request.Context(), fmt.Sprintf("Stripe checkout creation failed trade_no=%s", order.TradeNo))

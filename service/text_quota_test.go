@@ -17,6 +17,7 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	hosttypes "github.com/QuantumNous/new-api/types"
 
 	"github.com/gin-gonic/gin"
@@ -1569,6 +1570,50 @@ func TestCalculateTextQuotaSummaryDoesNotApplyRequestMultipliersToToolSurcharge(
 	expected := decimal.NewFromFloat(10.0 / 1000).Mul(decimal.NewFromFloat(common.QuotaPerUnit))
 	assert.True(t, expected.Equal(summary.ToolCallSurchargeQuota))
 	assert.Equal(t, common.QuotaFromDecimal(expected), summary.Quota)
+}
+
+func TestCalculateTextQuotaSummaryFixedPriceBillsToolSurchargeOnce(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	// One web_search_preview call costs $0.01, doubled by the group ratio of 2.
+	tests := []struct {
+		name            string
+		ratios          map[string]float64
+		upstreamCostUSD float64
+		wantBaseUSD     float64
+	}{
+		{name: "no other ratio", wantBaseUSD: 0.04 * 2},
+		{name: "image count", ratios: map[string]float64{"n": 3}, wantBaseUSD: 0.04 * 2 * 3},
+		// The upstream cost already covers the batch, so only "size" scales it.
+		{name: "upstream cost", ratios: map[string]float64{"n": 3, "size": 2}, upstreamCostUSD: 0.5, wantBaseUSD: 0.5 * ratio_setting.GetUpstreamCostMarkup("o1") * 2 * 2},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+			relayInfo := &relaycommon.RelayInfo{
+				OriginModelName: "o1",
+				UpstreamCostUSD: tt.upstreamCostUSD,
+				PriceData: hosttypes.PriceData{
+					UsePrice:       true,
+					ModelPrice:     0.04,
+					GroupRatioInfo: hosttypes.GroupRatioInfo{GroupRatio: 2},
+				},
+				ResponsesUsageInfo: &relaycommon.ResponsesUsageInfo{
+					BuiltInTools: map[string]*relaycommon.BuildInToolInfo{
+						dto.BuildInToolWebSearchPreview: {CallCount: 1},
+					},
+				},
+			}
+			for key, ratio := range tt.ratios {
+				relayInfo.PriceData.AddOtherRatio(key, ratio)
+			}
+
+			summary := calculateTextQuotaSummary(ctx, relayInfo, &dto.Usage{PromptTokens: 10, CompletionTokens: 5, TotalTokens: 15})
+
+			want := decimal.NewFromFloat(tt.wantBaseUSD + 0.02).Mul(decimal.NewFromFloat(common.QuotaPerUnit))
+			assert.Equal(t, common.QuotaFromDecimal(want), summary.Quota)
+		})
+	}
 }
 
 func TestCalculateTextToolCallSurchargeGeminiGoogleSearch(t *testing.T) {

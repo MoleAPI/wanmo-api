@@ -2,6 +2,7 @@ package billingexpr
 
 import (
 	"math"
+	"slices"
 
 	"github.com/expr-lang/expr/ast"
 	"github.com/expr-lang/expr/parser"
@@ -14,6 +15,8 @@ type FlatPrice struct {
 	Fixed    *float64
 	PerImage bool
 }
+
+var flatTokenVars = []string{"p", "c", "cr", "cc"}
 
 func QuoteFlatPrice(expression string) (FlatPrice, bool) {
 	if _, err := CompileFromCache(expression); err != nil {
@@ -47,7 +50,7 @@ func QuoteFlatPrice(expression string) (FlatPrice, bool) {
 		}
 	}
 	tokens := make(map[string]float64, 4)
-	if perImage || !flatTokenRates(node, tokens) {
+	if perImage || !tokenRates(node, tokens, flatTokenVars) {
 		return FlatPrice{}, false
 	}
 	return FlatPrice{Tokens: tokens}, true
@@ -60,12 +63,12 @@ func flatPriceIdentifier(node ast.Node) string {
 	return ""
 }
 
-func flatTokenRates(node ast.Node, tokens map[string]float64) bool {
+func tokenRates(node ast.Node, tokens map[string]float64, vars []string) bool {
 	name, price := flatPriceIdentifier(node), 1.0
 	if term, ok := node.(*ast.BinaryNode); ok {
 		switch term.Operator {
 		case "+":
-			return flatTokenRates(term.Left, tokens) && flatTokenRates(term.Right, tokens)
+			return tokenRates(term.Left, tokens, vars) && tokenRates(term.Right, tokens, vars)
 		case "*":
 			factor := term.Right
 			name = flatPriceIdentifier(term.Left)
@@ -79,10 +82,9 @@ func flatTokenRates(node ast.Node, tokens map[string]float64) bool {
 			}
 		}
 	}
-	switch name {
-	case "p", "c", "cr", "cc":
-		tokens[name] += price
-		return price >= 0 && !math.IsInf(tokens[name], 0)
+	if !slices.Contains(vars, name) {
+		return false
 	}
-	return false
+	tokens[name] += price
+	return price >= 0 && !math.IsInf(tokens[name], 0)
 }

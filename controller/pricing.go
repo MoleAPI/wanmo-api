@@ -170,6 +170,7 @@ func toPricingModels(src []model.Pricing, groupRatio map[string]float64, public 
 			IsFree:                 modelIsFree(m, groupRatio),
 			PublicPrice:            publicPrice,
 			PublicOffers:           publicOffers,
+			PublicTiers:            publicPriceTiers(m),
 		}
 	}
 	return out

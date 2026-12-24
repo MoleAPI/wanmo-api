@@ -16,6 +16,7 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/config"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
@@ -56,17 +57,21 @@ func TestPublicPricingContract(t *testing.T) {
 				ratio_setting.GroupTierOptionKey:                 groupTiers,
 				"billing_setting.billing_mode": `{
 					"contract-expr":"tiered_expr","contract-expr-flat":"tiered_expr",
-					"contract-expr-call":"tiered_expr","dall-e-contract-expr":"tiered_expr"
+					"contract-expr-call":"tiered_expr","dall-e-contract-expr":"tiered_expr",
+					"contract-expr-context":"tiered_expr","contract-expr-time":"tiered_expr","contract-expr-unreadable":"tiered_expr"
 				}`,
 				"billing_setting.billing_expr": `{
 					"contract-expr":"len < 100 ? p * 2 : p * 3",
 					"contract-expr-flat":"tier(\"base\", p * 2 + 3 * c + cr * 0)",
 					"contract-expr-call":"tier(\"call\", fixed(0.5))",
-					"dall-e-contract-expr":"tier(\"image\", fixed(0.25)) * image_count"
+					"dall-e-contract-expr":"tier(\"image\", fixed(0.25)) * image_count",
+					"contract-expr-context":"len <= 272000 ? tier(\"standard\", p * 8 + c * 40 + cr * 0.4 + cc * 10 + cc12h * 20) : tier(\"long_context\", p * 16 + c * 60 + cr * 0.8 + cc * 20 + cc12h * 40)",
+					"contract-expr-time":"weekday(\"Asia/Shanghai\") >= 1 && hour(\"Asia/Shanghai\") >= 9 ? tier(\"peak\", p * 1.32 + c * 3.96) : tier(\"off_peak\", p * 0.66 + c * 1.98)",
+					"contract-expr-unreadable":"p < 100 ? tier(\"small\", p * 2 + c * 4) : tier(\"large\", p * 3 + c * 6)"
 				}`,
 			}))
 			require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(`{"default":"Standard","discount":"Discount","temp":"Temp","hidden":"Hidden","inactive":"Inactive","unpriced":"Unpriced","custom":"Custom","free":"Free"}`))
-			require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"contract-text":2,"contract-expr":2,"contract-no-baseline":2,"contract-wildcard":2,"contract-offline":2,"contract-floor":2,"contract-plugin":2,"contract-policy":2}`))
+			require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"contract-text":2,"contract-expr":2,"contract-no-baseline":2,"contract-wildcard":2,"contract-offline":2,"contract-floor":2,"contract-plugin":2,"contract-policy":2,"contract-expr-context":3,"contract-expr-unreadable":3}`))
 			require.NoError(t, ratio_setting.UpdateCompletionRatioByJSONString(`{"contract-text":3}`))
 			require.NoError(t, ratio_setting.UpdateCacheRatioByJSONString(`{"contract-no-baseline":0}`))
 			require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"dall-e-contract":0.25,"contract-fixed":0.125}`))
@@ -75,7 +80,7 @@ func TestPublicPricingContract(t *testing.T) {
 				{Name: "contract-text", Models: "contract-text,contract-expr", Group: "default,discount,temp,relay,hidden,unpriced,custom"},
 				{Name: "contract-nobase", Models: "contract-no-baseline", Group: "discount"},
 				{Name: "contract-free", Models: "contract-text:free", Group: "free,discount,default"},
-				{Name: "contract-fixed", Models: "dall-e-contract,contract-fixed,contract-expr-flat,contract-expr-call,dall-e-contract-expr", Group: "default,temp"},
+				{Name: "contract-fixed", Models: "dall-e-contract,contract-fixed,contract-expr-flat,contract-expr-call,dall-e-contract-expr,contract-expr-context,contract-expr-time,contract-expr-unreadable", Group: "default,temp"},
 				{Name: "contract-wildcard", Models: "contract-wildcard", Group: "all"},
 				{Name: "contract-floor", Models: "contract-floor", Group: "discount", Setting: new(floor)},
 				{Name: "contract-floor-standard", Models: "contract-floor", Group: "default"},
@@ -210,11 +215,79 @@ func TestPublicPricingContract(t *testing.T) {
 			assert.NotContains(t, policies[0], "training_policy")
 			assert.Equal(t, "may_train", policies[1].(map[string]any)["training_policy"])
 			assert.Equal(t, "no_training", policies[2].(map[string]any)["training_policy"])
-			for _, name := range []string{"contract-expr", "contract-offline"} {
+			for _, name := range []string{"contract-expr", "contract-expr-unreadable", "contract-offline"} {
 				row := detail(name, false)
 				assert.NotContains(t, row, "public_price")
 				assert.NotContains(t, row, "public_offers")
 			}
+
+			savedOriginal, savedOfficial := operation_setting.ShowOriginalPriceEnabled, ratio_setting.OfficialModelPricingJSON()
+			operation_setting.ShowOriginalPriceEnabled = true
+			t.Cleanup(func() {
+				operation_setting.ShowOriginalPriceEnabled = savedOriginal
+				require.NoError(t, ratio_setting.UpdateOfficialModelPricing(savedOfficial))
+			})
+			require.NoError(t, ratio_setting.UpdateOfficialModelPricing(`{"contract-expr-context":{"input":8,"output":40,"cache_read":0.4,"cache_write":10,"source_url":"https://maker.example/pricing"}}`))
+			model.InvalidatePricingCache()
+			contextTiers := []any{
+				map[string]any{"label": "standard", "max_len": 272000.0, "time_based": false, "standard": true, "rates": map[string]any{"input": 8.0, "output": 40.0, "cache_read": 0.4, "cache_write": 10.0}},
+				map[string]any{"label": "long_context", "min_len": 272000.0, "time_based": false, "standard": false, "rates": map[string]any{"input": 16.0, "output": 60.0, "cache_read": 0.8, "cache_write": 20.0}},
+			}
+			timeTiers := []any{
+				map[string]any{"label": "peak", "time_based": true, "standard": true, "rates": map[string]any{"input": 1.32, "output": 3.96}},
+				map[string]any{"label": "off_peak", "time_based": true, "standard": false, "rates": map[string]any{"input": 0.66, "output": 1.98}},
+			}
+			for _, tt := range []struct {
+				name          string
+				input, output float64
+				tiers         []any
+			}{
+				{"contract-expr-context", 8, 40, contextTiers},
+				{"contract-expr-time", 1.32, 3.96, timeTiers},
+				{"contract-expr-flat", 2, 3, nil},
+				{"contract-expr-unreadable", 0, 0, nil},
+				{"contract-expr-call", 0, 0, nil},
+				{"contract-text", 4, 12, nil},
+			} {
+				t.Run("tiers "+tt.name, func(t *testing.T) {
+					legacy := find(fetch("/api/pricing", false), "data", tt.name)
+					listed := find(fetch("/api/pricing/catalog", false), "models", tt.name)
+					single := detail(tt.name, false)
+					assert.Equal(t, tt.name != "contract-text", single["is_tiered"])
+					if tt.name == "contract-text" {
+						assert.NotContains(t, listed, "is_tiered")
+					} else {
+						assert.Equal(t, true, listed["is_tiered"])
+					}
+					for _, row := range []map[string]any{legacy, listed, single} {
+						if tt.tiers == nil {
+							assert.NotContains(t, row, "public_tiers")
+						} else {
+							assert.Equal(t, tt.tiers, row["public_tiers"])
+						}
+						assert.Equal(t, single["public_price"], row["public_price"])
+						assert.Equal(t, false, row["is_free"])
+					}
+					ratio := 0.25
+					if tt.name == "contract-text" {
+						ratio = 0.02 // its cheapest group
+					}
+					for _, row := range []map[string]any{listed, single} {
+						assert.InDelta(t, tt.input*ratio, row["input_price"], 1e-12)
+						assert.InDelta(t, tt.output*ratio, row["output_price"], 1e-12)
+						if tt.input == 0 {
+							assert.NotContains(t, row, "original_input_price")
+							assert.NotContains(t, row, "original_output_price")
+						} else {
+							assert.Equal(t, tt.input, row["original_input_price"])
+							assert.Equal(t, tt.output, row["original_output_price"])
+						}
+					}
+				})
+			}
+			contextPrice := detail("contract-expr-context", false)["public_price"].(map[string]any)
+			assert.Equal(t, map[string]any{"input": 2.0, "output": 10.0, "cache_read": 0.1, "cache_write": 2.5}, contextPrice["rates"])
+			assert.Equal(t, map[string]any{"input": 8.0, "output": 40.0, "cache_read": 0.4, "cache_write": 10.0}, contextPrice["comparison"].(map[string]any)["rates"])
 
 			start := time.Now().UTC()
 			require.NoError(t, model.UpdateModelPricing([]model.ModelPricingChange{{

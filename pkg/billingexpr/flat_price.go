@@ -2,6 +2,7 @@ package billingexpr
 
 import (
 	"math"
+	"slices"
 
 	"github.com/expr-lang/expr/ast"
 	"github.com/expr-lang/expr/parser"
@@ -15,6 +16,10 @@ type FlatPrice struct {
 	PerImage bool
 }
 
+var tokenPriceVars = []string{"p", "c", "cr", "cc", "cc1h", "cc12h", "img", "img_cr", "img_o", "ai", "ao"}
+
+// QuoteFlatPrice reads a single-tier expression. A token price must name both
+// the input and the output rate, since a missing one is unknown and not free.
 func QuoteFlatPrice(expression string) (FlatPrice, bool) {
 	if _, err := CompileFromCache(expression); err != nil {
 		return FlatPrice{}, false
@@ -46,11 +51,25 @@ func QuoteFlatPrice(expression string) (FlatPrice, bool) {
 			return FlatPrice{Fixed: &amount, PerImage: perImage}, true
 		}
 	}
-	tokens := make(map[string]float64, 4)
-	if perImage || !flatTokenRates(node, tokens) {
+	if perImage {
 		return FlatPrice{}, false
 	}
-	return FlatPrice{Tokens: tokens}, true
+	tokens, ok := tokenPrice(node)
+	return FlatPrice{Tokens: tokens}, ok
+}
+
+// tokenPrice reads a sum of token variables times constants.
+func tokenPrice(node ast.Node) (map[string]float64, bool) {
+	tokens := make(map[string]float64, 4)
+	if !addTokenRates(node, tokens) {
+		return nil, false
+	}
+	_, input := tokens["p"]
+	_, output := tokens["c"]
+	if !input || !output {
+		return nil, false
+	}
+	return tokens, true
 }
 
 func flatPriceIdentifier(node ast.Node) string {
@@ -60,12 +79,12 @@ func flatPriceIdentifier(node ast.Node) string {
 	return ""
 }
 
-func flatTokenRates(node ast.Node, tokens map[string]float64) bool {
+func addTokenRates(node ast.Node, tokens map[string]float64) bool {
 	name, price := flatPriceIdentifier(node), 1.0
 	if term, ok := node.(*ast.BinaryNode); ok {
 		switch term.Operator {
 		case "+":
-			return flatTokenRates(term.Left, tokens) && flatTokenRates(term.Right, tokens)
+			return addTokenRates(term.Left, tokens) && addTokenRates(term.Right, tokens)
 		case "*":
 			factor := term.Right
 			name = flatPriceIdentifier(term.Left)
@@ -79,10 +98,9 @@ func flatTokenRates(node ast.Node, tokens map[string]float64) bool {
 			}
 		}
 	}
-	switch name {
-	case "p", "c", "cr", "cc":
-		tokens[name] += price
-		return price >= 0 && !math.IsInf(tokens[name], 0)
+	if !slices.Contains(tokenPriceVars, name) {
+		return false
 	}
-	return false
+	tokens[name] += price
+	return price >= 0 && !math.IsInf(tokens[name], 0)
 }

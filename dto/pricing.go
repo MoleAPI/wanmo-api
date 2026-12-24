@@ -32,6 +32,21 @@ type PublicPriceOffer struct {
 	EndsAt         string                 `json:"ends_at,omitempty"`
 }
 
+// PublicPriceTier is one rate table of a model whose price depends on the
+// context length or the time. Rates are US dollars per million tokens before any
+// group ratio.
+type PublicPriceTier struct {
+	Label string `json:"label"`
+	// Exclusive lower bound of the context length. Absent when there is none.
+	MinLen *int64 `json:"min_len,omitempty"`
+	// Inclusive upper bound of the context length. Absent when there is none.
+	MaxLen    *int64 `json:"max_len,omitempty"`
+	TimeBased bool   `json:"time_based"`
+	// Marks the tier that public_price quotes.
+	Standard bool             `json:"standard"`
+	Rates    PublicPriceRates `json:"rates"`
+}
+
 // PricingModel mirrors model.Pricing for OpenAPI schema generation.
 // Defined here to avoid an import cycle (dto → model → relay/common → dto).
 type PricingModel struct {
@@ -65,6 +80,8 @@ type PricingModel struct {
 	IsFree       bool               `json:"is_free"`
 	PublicPrice  *PublicPriceOffer  `json:"public_price,omitempty"`
 	PublicOffers []PublicPriceOffer `json:"public_offers,omitempty"`
+	// Present only when the price has several tiers that can all be read.
+	PublicTiers []PublicPriceTier `json:"public_tiers,omitempty"`
 }
 
 // PricingCatalogModel is the row a model PICKER needs: enough to list, group,
@@ -88,6 +105,12 @@ type PricingCatalogModel struct {
 	Online       bool               `json:"online"`
 	PublicPrice  *PublicPriceOffer  `json:"public_price,omitempty"`
 	PublicOffers []PublicPriceOffer `json:"public_offers,omitempty"`
+	// Present only when the price has several tiers that can all be read.
+	PublicTiers []PublicPriceTier `json:"public_tiers,omitempty"`
+
+	// True when the model bills through an expression. With no public_price it has
+	// no single price, and zero display prices do not mean free.
+	IsTiered bool `json:"is_tiered,omitempty"`
 
 	// Display prices in USD per million tokens, already multiplied by the
 	// cheapest servable group ratio. Derived here because the inputs (ratios,

@@ -135,13 +135,23 @@ func catalogPricing(m model.Pricing, groupRatio map[string]float64, showOriginal
 	ratio := minGroupRatio(m.EnableGroup, groupRatio)
 	discounted := showOriginal && ratio < 1
 
+	if isTieredPricing(m) {
+		// The ratios do not bill this model. Without a standard tier the token
+		// prices stay zero and is_tiered tells callers that zero is not free.
+		if rates, _ := expressionBaseRates(m); rates.Input != nil {
+			p.input, p.output = *rates.Input*ratio, *rates.Output*ratio
+			if discounted {
+				p.origInput, p.origOutput = rates.Input, rates.Output
+			}
+		}
+	}
 	if isFixedPriceQuota(m.QuotaType) {
 		p.fixed = m.ModelPrice * ratio
 		if discounted && m.ModelPrice > 0 {
 			sticker := m.ModelPrice
 			p.origFixed = &sticker
 		}
-	} else {
+	} else if !isTieredPricing(m) {
 		p.input = m.ModelRatio * quotaToUSD * ratio
 		p.output = p.input * m.CompletionRatio
 		if discounted {
@@ -507,6 +517,8 @@ func catalogRow(
 		IsFree:                 modelIsFree(m, groupRatio),
 		PublicPrice:            publicPrice,
 		PublicOffers:           publicOffers,
+		PublicTiers:            publicPriceTiers(m),
+		IsTiered:               isTieredPricing(m),
 		Online:                 m.Online,
 		Chat:                   chat,
 		InputPrice:             price.input,
@@ -928,7 +940,7 @@ func buildPricingCatalogModel(c fuego.ContextNoBody, pricing model.Pricing) dto.
 		CreateCacheRatio:    pricing.CreateCacheRatio,
 		GridPricing:         pricing.GridPricing,
 		GridMinRatio:        minGroupRatio(pricing.EnableGroup, groupRatio),
-		IsTiered:            pricing.BillingMode == "tiered_expr" && pricing.BillingExpr != "",
+		IsTiered:            isTieredPricing(pricing),
 		CreatedTime:         pricing.CreatedTime,
 		BillingExpr:         pricing.BillingExpr,
 		Description:         pricing.Description,

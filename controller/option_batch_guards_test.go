@@ -388,7 +388,7 @@ func TestOptionGuardProcessWriter(t *testing.T) {
 	}
 	driver := map[string]gorm.Dialector{
 		"sqlite":   sqlite.Open(os.Getenv("OPTION_GUARD_SQLITE") + "?_pragma=busy_timeout(30000)"),
-		"mysql":    mysql.Open(os.Getenv("SQL_DSN") + "?parseTime=true"),
+		"mysql":    mysql.Open(os.Getenv("SQL_DSN")),
 		"postgres": postgres.Open(os.Getenv("SQL_DSN")),
 	}[dialect]
 	db, err := gorm.Open(driver, &gorm.Config{})

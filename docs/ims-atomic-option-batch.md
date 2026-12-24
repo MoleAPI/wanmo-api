@@ -15,8 +15,22 @@ Alternatively, each option may carry an optional inline `expected`; objects and
 arrays are compared structurally, with exact number precision. Non-null, non-string new
 values are stored as JSON text. Omitted expectations skip that key's comparison.
 Do not mix top-level and inline expectations. Duplicate option or expectation
-keys, expectations for keys outside `options`, and mixed single/batch requests
-are rejected. No request falls back to a partial or sequential update.
+keys and mixed single/batch requests are rejected. No request falls back to a
+partial or sequential update.
+
+Capability `option_batch_guards` means top-level `expected` may also list keys
+outside `options`. These keys are only compared: they are not written, validated,
+reloaded, audited or listed in `applied`, so built-in defaults stay built in.
+The comparison and the writes share one transaction and the option write lock,
+so no other option or model pricing save can change a compared key before the
+commit. Sensitive keys cannot be compared this way. A sync token may compare the
+keys it can write plus `GroupGroupRatio`, which it still cannot write.
+
+```json
+{"atomic":true,"options":[{"key":"GroupRatio","value":"{\"default\":1}"}],"expected":[{"key":"GroupRatio","value":"{}"},{"key":"ModelRatio","value":"{}"},{"key":"example.absent","value":null}]}
+```
+
+When several keys differ, `key` in the 409 response is the first in name order.
 
 Example using a synthetic model and a sync token (requires `curl` and `jq`):
 Run from an already trusted network; existing authentication restrictions apply.

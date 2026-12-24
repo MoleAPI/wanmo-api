@@ -379,7 +379,6 @@ func TestIMSAtomicOptionBatch(t *testing.T) {
 					`{"atomic":true,"options":[{"key":"ModelRatio","value":{}},{"key":"ModelRatio","value":{}}]}`,
 					`{"atomic":true,"options":[{"key":"ModelRatio","value":{},"expected":{}}],"expected":[]}`,
 					`{"atomic":true,"options":[{"key":"ModelRatio","value":{}}],"expected":[{"key":"ModelRatio","value":{}},{"key":"ModelRatio","value":{}}]}`,
-					`{"atomic":true,"options":[{"key":"ModelRatio","value":{}}],"expected":[{"key":"ModelPrice","value":{}}]}`,
 					`{"atomic":true,"options":[]}`,
 				} {
 					response := atomicOptionRequest(engine, body)

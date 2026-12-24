@@ -215,13 +215,12 @@ func TestPublicPricingContract(t *testing.T) {
 			assert.NotContains(t, policies[0], "training_policy")
 			assert.Equal(t, "may_train", policies[1].(map[string]any)["training_policy"])
 			assert.Equal(t, "no_training", policies[2].(map[string]any)["training_policy"])
-			for _, name := range []string{"contract-expr-unreadable", "contract-offline"} {
+			for _, name := range []string{"contract-expr", "contract-expr-unreadable", "contract-offline"} {
 				row := detail(name, false)
 				assert.NotContains(t, row, "public_price")
 				assert.NotContains(t, row, "public_offers")
 			}
 
-			assert.Equal(t, map[string]any{"input": 0.5, "output": 0.0}, detail("contract-expr", false)["public_price"].(map[string]any)["rates"])
 			savedOriginal, savedOfficial := operation_setting.ShowOriginalPriceEnabled, ratio_setting.OfficialModelPricingJSON()
 			operation_setting.ShowOriginalPriceEnabled = true
 			t.Cleanup(func() {

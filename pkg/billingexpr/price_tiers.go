@@ -21,15 +21,14 @@ type PriceTier struct {
 	Tokens   map[string]float64
 }
 
-var tierTokenVars = []string{"p", "c", "cr", "cc", "cc1h", "cc12h", "img", "img_cr", "img_o", "ai", "ao"}
-
 // maxTierLen keeps length bounds exact in a float64.
 const maxTierLen = 1 << 53
 
 // QuotePriceTiers reads an expression that branches on len and time functions
-// only and whose branches are all sums of token variables times constants. It
-// refuses anything else. Tiers keep the order of the expression, one per
-// continuous length range, and leave out branches no length can reach.
+// only and whose branches are all sums of token variables times constants, with
+// an input and an output rate. It refuses anything else. Tiers keep the order of
+// the expression, one per continuous length range, and leave out branches no
+// length can reach.
 func QuotePriceTiers(expression string) ([]PriceTier, bool) {
 	if _, err := CompileFromCache(expression); err != nil {
 		return nil, false
@@ -116,7 +115,7 @@ func (r *tierReader) read(node ast.Node) bool {
 		})
 		return r.read(branch.Exp1) && r.read(branch.Exp2)
 	}
-	leaf := PriceTier{Tokens: make(map[string]float64, 4)}
+	var leaf PriceTier
 	sum := node
 	if call, ok := node.(*ast.CallNode); ok && flatPriceIdentifier(call.Callee) == "tier" && len(call.Arguments) == 2 {
 		label, literal := call.Arguments[0].(*ast.StringNode)
@@ -125,9 +124,11 @@ func (r *tierReader) read(node ast.Node) bool {
 		}
 		leaf.Label, sum = label.Value, call.Arguments[1]
 	}
-	if !tokenRates(sum, leaf.Tokens, tierTokenVars) {
+	tokens, ok := tokenPrice(sum)
+	if !ok {
 		return false
 	}
+	leaf.Tokens = tokens
 	r.index[node] = len(r.leaves)
 	r.leaves = append(r.leaves, leaf)
 	return true

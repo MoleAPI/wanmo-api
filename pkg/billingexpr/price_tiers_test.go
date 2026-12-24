@@ -93,7 +93,7 @@ func TestQuotePriceTiersMatchesCharges(t *testing.T) {
 	for _, expression := range []string{
 		`len <= 272000 ? tier("standard", p * 8 + c * 40) : tier("long", p * 16 + c * 60)`,
 		`len < 200000 ? tier("a", p * 1 + c * 4) : len < 400000 ? tier("b", p * 2 + c * 6) : tier("c", p * 3 + c * 8)`,
-		`len != 5 && !(len >= 9.5) ? tier("a", p * 1) : tier("b", p * 2)`,
+		`len != 5 && !(len >= 9.5) ? tier("a", p * 1 + c * 1) : tier("b", p * 2 + c * 1)`,
 	} {
 		tiers, ok := billingexpr.QuotePriceTiers(expression)
 		require.True(t, ok, expression)
@@ -116,29 +116,43 @@ func TestQuotePriceTiersMatchesCharges(t *testing.T) {
 
 func TestQuotePriceTiersRefusesWhatItCannotRead(t *testing.T) {
 	for name, expression := range map[string]string{
-		"empty":                      ``,
-		"invalid":                    `len <= `,
-		"single tier":                `tier("base", p * 2 + c * 8)`,
-		"prompt tokens in condition": `p <= 200000 ? tier("a", p * 1) : tier("b", p * 2)`,
-		"output tokens in condition": `len <= 100 && c < 10 ? tier("a", p * 1) : tier("b", p * 2)`,
-		"nested condition on output": `len <= 100 ? tier("a", p * 1) : c > 5 ? tier("b", p * 2) : tier("c", p * 3)`,
-		"request parameter":          `param("service_tier") == "fast" ? tier("a", p * 2) : tier("b", p * 1)`,
-		"parameter mixed with time":  `hour("UTC") > 8 || param("fast") == true ? tier("a", p * 2) : tier("b", p * 1)`,
-		"length compared with time":  `len > hour("UTC") ? tier("a", p * 2) : tier("b", p * 1)`,
-		"length arithmetic":          `len / 1000 > 272 ? tier("a", p * 2) : tier("b", p * 1)`,
-		"constant added to a tier":   `len <= 100 ? tier("a", p * 1 + 5) : tier("b", p * 2)`,
-		"function inside a tier":     `len <= 100 ? tier("a", max(p, c) * 1) : tier("b", p * 2)`,
-		"length charged as tokens":   `len <= 100 ? tier("a", len * 1) : tier("b", p * 2)`,
-		"image count in a tier":      `len <= 100 ? tier("a", p * 1 + image_count * 3) : tier("b", p * 2)`,
-		"per-request tier":           `len <= 100 ? tier("a", fixed(0.1)) : tier("b", p * 2)`,
-		"negative rate":              `len <= 100 ? tier("a", p * -1) : tier("b", p * 2)`,
-		"multiplier outside":         `(len <= 100 ? tier("a", p * 1) : tier("b", p * 2)) * (hour("UTC") > 8 ? 2 : 1)`,
-		"computed tier name":         `len <= 100 ? tier(header("x"), p * 1) : tier("b", p * 2)`,
+		"empty":                       ``,
+		"invalid":                     `len <= `,
+		"single tier":                 `tier("base", p * 2 + c * 8)`,
+		"prompt tokens in condition":  `p <= 200000 ? tier("a", p * 1 + c * 1) : tier("b", p * 2 + c * 1)`,
+		"output tokens in condition":  `len <= 100 && c < 10 ? tier("a", p * 1 + c * 1) : tier("b", p * 2 + c * 1)`,
+		"nested condition on output":  `len <= 100 ? tier("a", p * 1 + c * 1) : c > 5 ? tier("b", p * 2 + c * 1) : tier("c", p * 3 + c * 1)`,
+		"request parameter":           `param("service_tier") == "fast" ? tier("a", p * 2 + c * 1) : tier("b", p * 1 + c * 1)`,
+		"parameter mixed with time":   `hour("UTC") > 8 || param("fast") == true ? tier("a", p * 2 + c * 1) : tier("b", p * 1 + c * 1)`,
+		"length compared with time":   `len > hour("UTC") ? tier("a", p * 2 + c * 1) : tier("b", p * 1 + c * 1)`,
+		"length arithmetic":           `len / 1000 > 272 ? tier("a", p * 2 + c * 1) : tier("b", p * 1 + c * 1)`,
+		"constant added to a tier":    `len <= 100 ? tier("a", p * 1 + c * 1 + 5) : tier("b", p * 2 + c * 1)`,
+		"function inside a tier":      `len <= 100 ? tier("a", p * 1 + c * 1 + max(p, c) * 1) : tier("b", p * 2 + c * 1)`,
+		"length charged as tokens":    `len <= 100 ? tier("a", p * 1 + c * 1 + len * 1) : tier("b", p * 2 + c * 1)`,
+		"image count in a tier":       `len <= 100 ? tier("a", p * 1 + c * 1 + image_count * 3) : tier("b", p * 2 + c * 1)`,
+		"per-request tier":            `len <= 100 ? tier("a", fixed(0.1)) : tier("b", p * 2 + c * 1)`,
+		"negative rate":               `len <= 100 ? tier("a", p * -1 + c * 1) : tier("b", p * 2 + c * 1)`,
+		"multiplier outside":          `(len <= 100 ? tier("a", p * 1 + c * 1) : tier("b", p * 2 + c * 1)) * (hour("UTC") > 8 ? 2 : 1)`,
+		"computed tier name":          `len <= 100 ? tier(header("x"), p * 1 + c * 1) : tier("b", p * 2 + c * 1)`,
+		"tier without output price":   `len <= 100 ? tier("a", p * 1 + c * 1) : tier("b", p * 2)`,
+		"tier without input price":    `len <= 100 ? tier("a", c * 1) : tier("b", p * 2 + c * 1)`,
+		"unreachable tier incomplete": `len <= 100 ? tier("a", p * 1 + c * 1) : len <= 50 ? tier("b", p * 2) : tier("c", p * 3 + c * 1)`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			tiers, ok := billingexpr.QuotePriceTiers(expression)
 			assert.False(t, ok)
 			assert.Nil(t, tiers)
 		})
+	}
+}
+
+func TestQuoteFlatPriceTokenRates(t *testing.T) {
+	quote, ok := billingexpr.QuoteFlatPrice(`tier("base", p * 5 + c * 30 + cr * 1.25 + cc * 6 + cc1h * 8 + cc12h * 9 + img * 8 + img_cr * 2 + img_o * 3 + ai * 4 + ao * 7)`)
+	require.True(t, ok)
+	assert.Equal(t, 5.0, quote.Tokens["p"])
+	assert.Equal(t, 30.0, quote.Tokens["c"])
+	for _, expression := range []string{`tier("base", p * 5)`, `tier("base", c * 5)`, `tier("image", p * 5 + img_o * 40)`, `tier("base", p * 5 + c * 30 + image_count * 2)`, `tier("base", p * 5 + c * 30 + len * 2)`} {
+		_, ok := billingexpr.QuoteFlatPrice(expression)
+		assert.False(t, ok, expression)
 	}
 }

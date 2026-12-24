@@ -54,9 +54,10 @@ func UpdateOptions(c fuego.ContextWithBody[dto.OptionUpdateRequest]) (any, error
 	}
 	ginCtx := dto.GinCtx(c)
 	// Authorize the complete request before inspecting any current option value.
-	for _, list := range [][]optionBatchItem{items, expectations} {
+	for i, list := range [][]optionBatchItem{items, expectations} {
 		for _, item := range list {
-			if middleware.AuthenticatedViaSyncToken(ginCtx) && !syncAllowedOptionKeys[item.Key] {
+			allowed := syncAllowedOptionKeys[item.Key] || i == 1 && item.Key == "GroupGroupRatio" // compare only, never write
+			if middleware.AuthenticatedViaSyncToken(ginCtx) && !allowed {
 				return dto.FailMsg("Unauthorized, insufficient privileges")
 			}
 			if !middleware.AuthenticatedViaSyncToken(ginCtx) && dto.UserRole(c) < common.RoleRootUser {
@@ -85,9 +86,10 @@ func UpdateOptions(c fuego.ContextWithBody[dto.OptionUpdateRequest]) (any, error
 		}
 	}
 	for _, item := range expectations {
-		_, matched := values[item.Key]
+		_, written := values[item.Key]
 		_, duplicate := expected[item.Key]
-		if !matched || duplicate || len(item.Value) == 0 || len(item.Expected) > 0 {
+		// A key that is only compared must be one GET exposes.
+		if !written && (item.Key == "" || model.IsSensitiveOptionKey(item.Key)) || duplicate || len(item.Value) == 0 || len(item.Expected) > 0 {
 			return dto.FailMsg("Invalid parameters")
 		}
 		expected[item.Key] = item.Value

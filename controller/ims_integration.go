@@ -167,6 +167,7 @@ const IMSAPIVersion = "1"
 // missing, so only what is implemented is listed.
 const (
 	IMSFeatureAtomicOptionBatch          = "atomic_option_batch"
+	IMSFeatureOptionBatchGuards          = "option_batch_guards"
 	IMSFeatureChannelStatusRoute         = "channel_status_route"
 	IMSFeatureGroupTiers                 = "group_tiers"
 	IMSFeatureFreeTierInvariant          = "free_tier_invariant"
@@ -204,7 +205,7 @@ type IMSGroupTiers struct {
 func GetIMSCapabilities(c fuego.ContextNoBody) (*dto.Response[IMSCapabilities], error) {
 	return dto.Ok(IMSCapabilities{
 		APIVersion: IMSAPIVersion,
-		Features:   []string{IMSFeatureAtomicOptionBatch, IMSFeatureChannelStatusRoute, IMSFeatureGroupTiers, IMSFeatureFreeTierInvariant, IMSFeatureLaneCachePricingV1, IMSFeatureModelMetadataOnlyCASV1, IMSFeatureModelMetadataEnsureV1, IMSFeatureModelMetadataDescriptionV1},
+		Features:   []string{IMSFeatureAtomicOptionBatch, IMSFeatureChannelStatusRoute, IMSFeatureGroupTiers, IMSFeatureFreeTierInvariant, IMSFeatureLaneCachePricingV1, IMSFeatureModelMetadataOnlyCASV1, IMSFeatureModelMetadataEnsureV1, IMSFeatureModelMetadataDescriptionV1, IMSFeatureOptionBatchGuards},
 
 		ChannelStatusCAS: true,
 	})

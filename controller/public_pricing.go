@@ -168,23 +168,7 @@ func officialComparisonApplies(offer dto.PublicPriceOffer, official ratio_settin
 
 func (view publicPricingView) baseRates(m model.Pricing) (rates dto.PublicPriceRates, unit string) {
 	if m.BillingMode == billing_setting.BillingModeTieredExpr {
-		price, ok := billingexpr.QuoteFlatPrice(m.BillingExpr)
-		if !ok || (price.PerImage && !m.PublicPerImage) {
-			return rates, ""
-		}
-		if price.Fixed != nil {
-			if price.PerImage {
-				return dto.PublicPriceRates{Fixed: price.Fixed}, "usd_per_image"
-			}
-			return dto.PublicPriceRates{Fixed: price.Fixed}, "usd_per_call"
-		}
-		input, output := price.Tokens["p"], price.Tokens["c"]
-		cacheRead, readKnown := price.Tokens["cr"]
-		cacheWrite, writeKnown := price.Tokens["cc"]
-		return dto.PublicPriceRates{
-			Input: &input, Output: &output,
-			CacheRead: optionalFloat(cacheRead, readKnown), CacheWrite: optionalFloat(cacheWrite, writeKnown),
-		}, "usd_per_million_tokens"
+		return expressionBaseRates(m)
 	}
 	if !m.HasPublicBaseRate {
 		return rates, ""
@@ -201,6 +185,66 @@ func (view publicPricingView) baseRates(m model.Pricing) (rates dto.PublicPriceR
 		Input: &input, Output: &output,
 		CacheRead: scaledPublicRate(m.CacheRatio, input), CacheWrite: scaledPublicRate(m.CreateCacheRatio, input),
 	}, "usd_per_million_tokens"
+}
+
+// expressionBaseRates quotes a billing expression, or the standard tier of a
+// branching one, before the group ratio.
+func expressionBaseRates(m model.Pricing) (rates dto.PublicPriceRates, unit string) {
+	price, ok := billingexpr.QuoteFlatPrice(m.BillingExpr)
+	if !ok {
+		tiers, _ := billingexpr.QuotePriceTiers(m.BillingExpr)
+		for _, tier := range tiers {
+			if tier.Standard {
+				return tokenPublicRates(tier.Tokens), "usd_per_million_tokens"
+			}
+		}
+		return rates, ""
+	}
+	if price.PerImage && !m.PublicPerImage {
+		return rates, ""
+	}
+	if price.Fixed != nil {
+		if price.PerImage {
+			return dto.PublicPriceRates{Fixed: price.Fixed}, "usd_per_image"
+		}
+		return dto.PublicPriceRates{Fixed: price.Fixed}, "usd_per_call"
+	}
+	return tokenPublicRates(price.Tokens), "usd_per_million_tokens"
+}
+
+func tokenPublicRates(tokens map[string]float64) dto.PublicPriceRates {
+	input, output := tokens["p"], tokens["c"]
+	cacheRead, readKnown := tokens["cr"]
+	cacheWrite, writeKnown := tokens["cc"]
+	return dto.PublicPriceRates{
+		Input: &input, Output: &output,
+		CacheRead: optionalFloat(cacheRead, readKnown), CacheWrite: optionalFloat(cacheWrite, writeKnown),
+	}
+}
+
+// isTieredPricing reports whether a model bills through an expression.
+func isTieredPricing(m model.Pricing) bool {
+	return m.BillingMode == billing_setting.BillingModeTieredExpr && m.BillingExpr != ""
+}
+
+// publicPriceTiers lists every tier of a branching expression, before the group
+// ratio. Grid pricing replaces the expression price, so it has no tiers.
+func publicPriceTiers(m model.Pricing) []dto.PublicPriceTier {
+	if !isTieredPricing(m) || len(m.GridPricing) > 0 {
+		return nil
+	}
+	tiers, _ := billingexpr.QuotePriceTiers(m.BillingExpr)
+	if len(tiers) < 2 {
+		return nil
+	}
+	out := make([]dto.PublicPriceTier, len(tiers))
+	for i, tier := range tiers {
+		out[i] = dto.PublicPriceTier{
+			Label: tier.Label, MinLen: tier.MinLen, MaxLen: tier.MaxLen,
+			TimeBased: tier.TimeBased, Standard: tier.Standard, Rates: tokenPublicRates(tier.Tokens),
+		}
+	}
+	return out
 }
 
 func scaledPublicRate(rate *float64, ratio float64) *float64 {

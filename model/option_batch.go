@@ -97,13 +97,14 @@ func UpdateOptionsAtomic(values map[string]string, expected map[string]json.RawM
 				return err
 			}
 			current, found := row.Value, err == nil
-			if !found {
-				current, found = EffectiveOptionValue(key)
-			} else if key == "billing_setting.billing_mode" || key == "billing_setting.billing_expr" {
-				// GET overlays built-in defaults on these two persisted maps.
-				var stored map[string]string
-				if err := common.UnmarshalJsonStr(current, &stored); err != nil {
-					return err
+			if key == "billing_setting.billing_mode" || key == "billing_setting.billing_expr" {
+				// GET overlays built-in defaults on these two maps, stored or not.
+				// The overlay depends on prices another instance may have just saved.
+				stored := make(map[string]string)
+				if found {
+					if err := common.UnmarshalJsonStr(current, &stored); err != nil {
+						return err
+					}
 				}
 				pricing, _, _, err := readModelPricingMaps(tx)
 				if err != nil {
@@ -135,7 +136,9 @@ func UpdateOptionsAtomic(values map[string]string, expected map[string]json.RawM
 				if err != nil {
 					return err
 				}
-				current = string(encoded)
+				current, found = string(encoded), true
+			} else if !found {
+				current, found = EffectiveOptionValue(key)
 			}
 			matches := !found && bytes.Equal(raw, []byte("null"))
 			if found && !bytes.Equal(raw, []byte("null")) {

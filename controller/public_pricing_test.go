@@ -178,3 +178,40 @@ func TestOfficialCacheWriteComparison(t *testing.T) {
 	_, err = ratio_setting.ParseOfficialModelPricing(`{"x":{"cache_write":0}}`)
 	require.NoError(t, err)
 }
+
+// The bytes were recorded before branching expressions gained a public price.
+func TestFlatExpressionPublicPriceBytes(t *testing.T) {
+	view := publicPricingView{ratios: map[string]float64{"default": .5}, usable: map[string]string{"default": "Default"}, usdPerMillion: 2}
+	for expression, want := range map[string]string{
+		`tier("base", p * 2.5 + c * 15 + cr * 0.25 + cc * 3.125)`: `[{"tier":"discount","ratio":0.5,"unit":"usd_per_million_tokens","rates":{"input":1.25,"output":7.5,"cache_read":0.125,"cache_write":1.5625}}]`,
+		`v1:p * 2 + 3 * c`:                                        `[{"tier":"discount","ratio":0.5,"unit":"usd_per_million_tokens","rates":{"input":1,"output":1.5}}]`,
+		`tier("request", fixed(0.00075))`:                         `[{"tier":"discount","ratio":0.5,"unit":"usd_per_call","rates":{"fixed":0.000375}}]`,
+		`tier("base", p * 2 + c * 4) * (hour("UTC") > 8 ? 2 : 1)`: `null`,
+	} {
+		best, offers := view.offers(model.Pricing{ModelName: "flat-bytes", Online: true, BillingMode: "tiered_expr", BillingExpr: expression, PublicPriceRoutes: map[string]model.PublicPriceRoute{"default": {FlatRate: true}}})
+		got, err := common.Marshal(offers)
+		require.NoError(t, err)
+		assert.Equal(t, want, string(got), expression)
+		assert.Equal(t, want == "null", best == nil)
+	}
+}
+
+func TestExpressionPublicPriceMatchesRatioPricing(t *testing.T) {
+	saved := ratio_setting.OfficialModelPricingJSON()
+	t.Cleanup(func() { require.NoError(t, ratio_setting.UpdateOfficialModelPricing(saved)) })
+	require.NoError(t, ratio_setting.UpdateOfficialModelPricing(`{"cache-hour":{"input":4,"output":20,"cache_read":0.4,"cache_write":5,"source_url":"https://maker.example/pricing"}}`))
+	view := publicPricingView{ratios: map[string]float64{"default": .5}, usable: map[string]string{"default": "Default"}, usdPerMillion: 2}
+	routes := map[string]model.PublicPriceRoute{"default": {FlatRate: true}}
+	read, write := .05, 1.25
+	ratio, _ := view.offers(model.Pricing{ModelName: "cache-hour", Online: true, HasPublicBaseRate: true, ModelRatio: 2, CompletionRatio: 5, CacheRatio: &read, CreateCacheRatio: &write, PublicPriceRoutes: routes})
+	expression := model.Pricing{ModelName: "cache-hour", Online: true, BillingMode: "tiered_expr", BillingExpr: `tier("base", p * 4 + c * 20 + cr * 0.2 + cc * 5 + cc1h * 8)`, PublicPriceRoutes: routes}
+	quoted, _ := view.offers(expression)
+	require.NotNil(t, quoted)
+	require.NotNil(t, quoted.Comparison)
+	assert.Equal(t, ratio, quoted)
+	assert.Nil(t, publicPriceTiers(expression))
+
+	expression.BillingExpr = `tier("image", p * 5 + img_o * 40)`
+	quoted, _ = view.offers(expression)
+	assert.Nil(t, quoted)
+}

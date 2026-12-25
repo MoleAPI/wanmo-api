@@ -215,3 +215,25 @@ func TestExpressionPublicPriceMatchesRatioPricing(t *testing.T) {
 	quoted, _ = view.offers(expression)
 	assert.Nil(t, quoted)
 }
+
+func TestReservedAutoQuotes(t *testing.T) {
+	view := publicPricingView{ratios: map[string]float64{"legacy": .1, "auto-economy": .2, "auto-standard": .8, "auto-official": 1, "auto-free": 0}, usable: map[string]string{}, tiers: map[string]ratio_setting.GroupTierEntry{}, usdPerMillion: 2}
+	m := model.Pricing{ModelName: "pool-demo", Online: true, HasPublicBaseRate: true, ModelRatio: 2, CompletionRatio: 3, PublicPriceRoutes: map[string]model.PublicPriceRoute{}}
+	for g := range view.ratios {
+		view.usable[g] = g
+		tier, _, _ := ratio_setting.AutoTier(g)
+		view.tiers[g] = ratio_setting.GroupTierEntry{Tier: tier, Public: true}
+		m.PublicPriceRoutes[g] = model.PublicPriceRoute{FlatRate: true}
+	}
+	prices := view.autoPrices(m)
+	require.Len(t, prices, 3)
+	for g, p := range prices {
+		require.InDelta(t, 4*view.ratios[g], *p.Rates.Input, 1e-9)
+	}
+	delete(view.usable, "auto-official")
+	view.ratios["auto-standard"] = .9
+	m.PublicPriceRoutes["auto-economy"] = model.PublicPriceRoute{}
+	require.Empty(t, view.autoPrices(m))
+	m.ModelName += ":free"
+	require.Contains(t, view.autoPrices(m), "auto-free")
+}

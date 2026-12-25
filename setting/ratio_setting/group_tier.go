@@ -135,6 +135,9 @@ func ValidateGroupTiers(next map[string]GroupTierEntry, groupRatio map[string]fl
 		if !ok {
 			ratio = 1
 		}
+		if _, _, reserved := AutoTier(group); reserved && (!ok || !ValidAutoTier(group, entry, ratio)) {
+			return fmt.Errorf("invalid price or tier for reserved group %s", group)
+		}
 		switch entry.Tier {
 		case TierFree:
 			if ratio != 0 {

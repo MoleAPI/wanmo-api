@@ -89,8 +89,9 @@ type PricingModel struct {
 // and no metadata unless the caller asks for it: those belong to a caller that
 // has chosen ONE model, and /pricing/catalog/model serves that in ~4KB.
 type PricingCatalogModel struct {
-	ModelName string `json:"model_name"`
-	Vendor    string `json:"vendor"`
+	AutoPrices map[string]PublicPriceOffer `json:"auto_prices,omitempty"`
+	ModelName  string                      `json:"model_name"`
+	Vendor     string                      `json:"vendor"`
 	// Grouping key. Names collide across sources, so "same vendor" is an id
 	// comparison, not a string one.
 	VendorID int      `json:"vendor_id"`

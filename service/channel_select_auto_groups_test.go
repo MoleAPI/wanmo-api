@@ -127,3 +127,33 @@ func TestCacheGetRandomSatisfiedChannelUsesTokenAutoGroupsWhenGlobalAutoIsEmpty(
 	assert.Equal(t, "default", selectedGroup)
 	assert.Equal(t, "default", common.GetContextKeyString(ctx, constant.ContextKeyAutoGroup))
 }
+
+func TestTierPoolFailover(t *testing.T) {
+	db := setupChannelSelectAutoGroupsTest(t)
+	groups := []string{"auto-free", "auto-economy", "auto-standard", "auto-official"}
+	for i, g := range groups {
+		for j := 0; j < 2; j++ {
+			createChannelSelectAutoGroupsChannel(t, db, 3101+2*i+j, g, "pool-demo")
+		}
+	}
+	model.InitChannelCache()
+	for _, g := range groups {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		common.SetContextKey(c, constant.ContextKeyUserGroup, "default")
+		common.SetContextKey(c, constant.ContextKeyTokenCrossGroupRetry, true)
+		retry := 0
+		param := &RetryParam{Ctx: c, TokenGroup: g, ModelName: "pool-demo", RequestPath: "/v1/chat/completions", Retry: &retry}
+		skipped := map[int]bool{}
+		for range 2 {
+			ch, _, err := CacheGetRandomSatisfiedChannel(param, skipped)
+			require.NoError(t, err)
+			require.NotNil(t, ch)
+			require.Equal(t, g, ch.Group)
+			require.False(t, skipped[ch.Id])
+			skipped[ch.Id] = true
+			param.IncreaseRetry()
+		}
+		ch, _, _ := CacheGetRandomSatisfiedChannel(param, skipped)
+		require.Nil(t, ch)
+	}
+}

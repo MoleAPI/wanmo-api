@@ -45,6 +45,20 @@ func Distribute() func(c *gin.Context) {
 				service.RecordRequestPolicyTermination(c, types.NewErrorWithStatusCode(errors.New("request rejected"), types.ErrorCodeInvalidRequest, c.Writer.Status(), types.ErrOptionWithSkipRetry()))
 			}
 		}()
+		keyGroup := common.GetContextKeyString(c, constant.ContextKeyTokenGroup)
+		header := c.GetHeader("X-Group")
+		_, _, locked := ratio_setting.AutoTier(keyGroup)
+		_, _, selected := ratio_setting.AutoTier(header)
+		if locked || selected {
+			if locked && header != "" && header != keyGroup {
+				abortWithOpenAiMessage(c, http.StatusForbidden, "This key is restricted to its Auto tier.")
+				return
+			}
+			if !locked {
+				keyGroup = header
+			}
+			c.Set(autoTierPin, keyGroup)
+		}
 		constraints := service.GetChannelConstraints(c)
 		constraints.AddFilter(taskdto.ChannelFilter{
 			Kind:        taskdto.FilterRequestPath,
@@ -292,7 +306,12 @@ func Distribute() func(c *gin.Context) {
 			}
 		}
 		common.SetContextKey(c, constant.ContextKeyRequestStartTime, time.Now())
-		SetupContextForSelectedChannel(c, channel, modelRequest.Model)
+		if channel != nil {
+			if err := SetupContextForSelectedChannel(c, channel, modelRequest.Model); err != nil {
+				abortWithOpenAiMessage(c, http.StatusServiceUnavailable, err.Error(), types.ErrorCodeGetChannelFailed)
+				return
+			}
+		}
 		c.Next()
 		if channel != nil && c.Writer != nil && c.Writer.Status() < http.StatusBadRequest {
 			service.RecordChannelAffinity(c, channel.Id)
@@ -927,7 +946,30 @@ func getTaskOriginModelName(c *gin.Context) string {
 	return ""
 }
 
+const autoTierPin = "wanmo_auto_tier"
+
+func acceptsAutoTier(c *gin.Context, channel *model.Channel, modelName string) bool {
+	group := c.GetString(autoTierPin)
+	if group == "" {
+		return true
+	}
+	entry, ok := ratio_setting.GetGroupTier(group)
+	userGroup := common.GetContextKeyString(c, constant.ContextKeyUserGroup)
+	_, override := ratio_setting.GetGroupGroupRatio(userGroup, group)
+	auto, _ := c.Get("auto_group")
+	return ok && !override && (auto == nil || auto == group) &&
+		common.GetContextKeyString(c, constant.ContextKeyUsingGroup) == group &&
+		common.GetContextKeyString(c, constant.ContextKeyTokenGroup) == group &&
+		service.GroupInUserUsableGroups(userGroup, group) && ratio_setting.ContainsGroupRatio(group) &&
+		ratio_setting.ValidAutoTier(group, entry, ratio_setting.GetGroupRatio(group)) &&
+		(entry.Tier != ratio_setting.TierFree || strings.HasSuffix(modelName, ":free")) &&
+		channel != nil && channel.Status == common.ChannelStatusEnabled && slices.Contains(channel.GetGroups(), group)
+}
+
 func SetupContextForSelectedChannel(c *gin.Context, channel *model.Channel, modelName string) *types.NewAPIError {
+	if !acceptsAutoTier(c, channel, modelName) {
+		return types.NewErrorWithStatusCode(errors.New("Selected Auto tier unavailable. No other tier was used."), types.ErrorCodeGetChannelFailed, http.StatusServiceUnavailable, types.ErrOptionWithSkipRetry())
+	}
 	c.Set("original_model", modelName) // for retry
 	expectedPlugin := c.GetString("expected_task_plugin_key")
 	if channel == nil {

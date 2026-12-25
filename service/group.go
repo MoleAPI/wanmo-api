@@ -81,6 +81,10 @@ func GetUserAutoGroup(userGroup string) []string {
 	autoGroups := make([]string, 0)
 	seen := make(map[string]struct{})
 	for _, group := range setting.GetAutoGroups() {
+		// Legacy Auto must not inherit new, fixed-price pools from a global refresh.
+		if _, _, reserved := ratio_setting.AutoTier(group); reserved {
+			continue
+		}
 		if !IsUserSelectableGroup(userGroup, group) {
 			continue
 		}

@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"math"
 	"slices"
+	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/dto"
@@ -26,6 +27,41 @@ func newPublicPricingView(ratios map[string]float64, usable map[string]string) p
 		ratios: ratios, usable: usable, tiers: ratio_setting.GetGroupTiersCopy(),
 		updatedAt: model.PublicPriceUpdatedAt(), usdPerMillion: 1_000_000 / common.QuotaPerUnit,
 	}
+}
+
+// Quote each reserved pool independently, even when a cheaper legacy offer shares its badge.
+func (view publicPricingView) autoPrices(m model.Pricing) map[string]dto.PublicPriceOffer {
+	if !m.Online {
+		return nil
+	}
+	var prices map[string]dto.PublicPriceOffer
+	for group, route := range m.PublicPriceRoutes {
+		ratio, priced := view.ratios[group]
+		_, usable := view.usable[group]
+		if !priced || !usable || !route.FlatRate || !ratio_setting.ValidAutoTier(group, view.tiers[group], ratio) {
+			continue
+		}
+		var offer dto.PublicPriceOffer
+		if ratio == 0 {
+			if !strings.HasSuffix(m.ModelName, ":free") {
+				continue
+			}
+			offer.Tier = "free"
+		} else {
+			single := view
+			single.ratios = map[string]float64{group: ratio}
+			price, _ := single.offers(m)
+			if price == nil {
+				continue
+			}
+			offer = *price
+		}
+		if prices == nil {
+			prices = make(map[string]dto.PublicPriceOffer)
+		}
+		prices[group] = offer
+	}
+	return prices
 }
 
 // offers quotes only rates proven to apply to every live route in a group.
